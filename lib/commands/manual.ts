@@ -28,6 +28,8 @@ const COMPRESS_TRIGGER_PROMPT = [
     "Return after compress with a brief explanation of what content was compressed.",
 ].join("\n\n")
 
+const RANGE_FOCUS_REGEX = /^(m\d{4}|b[1-9]\d*)(?:\.\.|-|\s+to\s+)(m\d{4}|b[1-9]\d*)(?:\s+(.*))?$/i
+
 function getTriggerPrompt(
     tool: "compress",
     state: SessionState,
@@ -40,7 +42,21 @@ function getTriggerPrompt(
 
     const sections = [base, compressedBlockGuidance]
     if (userFocus && userFocus.trim().length > 0) {
-        sections.push(`Additional user focus:\n${userFocus.trim()}`)
+        const trimmed = userFocus.trim()
+        const rangeMatch = trimmed.match(RANGE_FOCUS_REGEX)
+        if (rangeMatch) {
+            const startId = rangeMatch[1]!.toLowerCase()
+            const endId = rangeMatch[2]!.toLowerCase()
+            const topicHint = rangeMatch[3]?.trim()
+            sections.push(
+                [
+                    `Target range requested by user: ${startId}..${endId}`,
+                    `Call the compress tool with startId="${startId}" and endId="${endId}" in content${topicHint ? ` (topic: "${topicHint}")` : ""}.`,
+                ].join("\n"),
+            )
+        } else {
+            sections.push(`Additional user focus:\n${trimmed}`)
+        }
     }
 
     return sections.join("\n\n")

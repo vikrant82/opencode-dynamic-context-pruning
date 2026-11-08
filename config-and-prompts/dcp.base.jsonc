@@ -1,0 +1,103 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Opencode-DCP/opencode-dynamic-context-pruning/master/dcp.schema.json",
+
+  // Experimental cache-aware profile based on the DCP cache/cost study.
+  // Goal: preserve useful read/search/symbol context, avoid surprise prompt-cache
+  // resets, and keep deliberate off-topic cleanup available through /dcp commands.
+
+  "enabled": true,
+  "debug": false,
+
+  "pruneNotification": "minimal",
+  "pruneNotificationType": "toast",
+
+  "commands": {
+    "enabled": true,
+    "protectedTools": [],
+  },
+
+  // Manual-first: sessions start in manual mode so nothing mutates the outbound
+  // prompt automatically (prompt-cache friendly). /dcp manual off restores
+  // automatic behavior per session.
+  "manualMode": {
+    "enabled": true,
+    "automaticStrategies": false,
+  },
+
+  "turnProtection": {
+    "enabled": false,
+    "turns": 4,
+  },
+
+  "experimental": {
+    "allowSubAgents": true,
+    "customPrompts": true,
+  },
+
+  "protectedFilePatterns": [],
+
+  "compress": {
+    "mode": "range",
+    "model": "github-copilot/gpt-6-luna",
+
+    // Ask before compression because compression changed the outbound prompt
+    // enough to reset provider cache in the measured ZAI parity session.
+    "permission": "ask",
+
+    "showCompression": true,
+    "summaryBuffer": true,
+
+    // Nudge only under meaningful context pressure.
+    "minContextLimit": "65%",
+    "maxContextLimit": "88%",
+
+    // Avoid small compressions where cache reset cost can dominate savings.
+    "minSavingsThreshold": 25000,
+
+    "nudgeFrequency": 5,
+    "iterationNudgeThreshold": 10,
+    "nudgeForce": "soft",
+
+    // Lean enough for marathon sessions, but not so tight that summaries lose
+    // implementation decisions, changed files, commands, and blockers.
+    "summaryBudget": 6000,
+
+    // Pure semantic compression: do not append synthetic protected-tool blocks onto summaries.
+    "protectedTools": [],
+
+    "protectUserMessages": false,
+  },
+
+  "strategies": {
+    // Avoid duplicate cleanup changing the prompt independently of intentional
+    // compression. Re-enable only if duplicate tools become a proven issue.
+    "deduplication": {
+      "enabled": false,
+      "protectedTools": [],
+    },
+
+    // Error input cleanup is also off by default; failed tool inputs are usually
+    // low-value after a few turns, while the error text itself is preserved.
+    "purgeErrors": {
+      "enabled": false,
+      "turns": 5,
+      "protectedTools": [],
+    },
+
+    // Automatic stale pruning off by default (cache-friendly). Cleanup is
+    // deliberate via /dcp compress <focus> or /dcp sweep <n>; turns and
+    // protection lists are kept so it can be re-enabled.
+    "staleTools": {
+      "enabled": false,
+      "turns": 50,
+      "protectedTools": [
+        "read",
+        "grep",
+        "glob",
+        "serena_*",
+        "codebase-memory-*",
+        "task",
+      ],
+    },
+  },
+}

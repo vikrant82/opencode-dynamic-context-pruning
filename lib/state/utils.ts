@@ -7,7 +7,53 @@ import type {
 } from "./types"
 import { isIgnoredUserMessage, messageHasCompress } from "../messages/query"
 import { isMessageWithInfo } from "../messages/shape"
-import { countTokens } from "../token-utils"
+import { countTokens, getTokenCalibrationScale } from "../token-utils"
+import { estimateToolPruneDelta } from "../messages/tool-pruning"
+import { commitToolPruneDelta } from "../prune-accounting"
+
+/**
+ * Account default-only IDs already selected by a strategy or sweep. Synchronous
+ * per-session mutation: estimate and commit without yielding. Preserve historical
+ * zero-effect marks (including unavailable parts), but never charge cached sizes
+ * or authorize whole arguments. Estimation errors propagate before that ID commits.
+ */
+export function commitDefaultToolPrunes(
+    state: SessionState,
+    messages: WithParts[],
+    ids: string[],
+): number {
+    const scale = getTokenCalibrationScale(messages, state)
+    const parts = new Map(
+        messages
+            .filter((message) => !isMessageCompacted(state, message))
+            .flatMap((message) =>
+                message.parts
+                    .filter((part) => part.type === "tool")
+                    .map((part) => [part.callID, part] as const),
+            ),
+    )
+    let tokens = 0
+    for (const id of ids) {
+        if (state.prune.tools.has(id)) continue
+        const part = parts.get(id)
+        const current = {
+            defaultPruned: false,
+            argumentsPruned: state.prune.toolArguments.has(id),
+            explicitDefault: state.prune.explicitTools.has(id),
+            explicitArguments: state.prune.explicitToolArguments.has(id),
+        }
+        const target = { ...current, defaultPruned: true }
+        const delta = part ? estimateToolPruneDelta(part, current, target, scale) : undefined
+        if (delta?.defaultChanged) {
+            commitToolPruneDelta(state, id, delta, target)
+            tokens += delta.defaultTokens
+        } else {
+            state.prune.tools.set(id, 0)
+            state.prune.netToolIds.add(id)
+        }
+    }
+    return tokens
+}
 
 export const isMessageCompacted = (state: SessionState, msg: WithParts): boolean => {
     if (!isMessageWithInfo(msg)) {
@@ -328,14 +374,25 @@ export function getActiveSummaryTokenUsage(state: SessionState): number {
     return total
 }
 
+/**
+ * Clear transient selection/component marks synchronously, preserving cumulative
+ * estimates. Callers serialize access to this session; no persistence or I/O.
+ */
 export function resetOnCompaction(state: SessionState): void {
+    // The pending counter survives compaction; its signed contribution does too.
+    state.prune.pendingDefaultToolIds.clear()
+    state.prune.pendingArgumentToolIds.clear()
     state.pruneEpisode = undefined
     state.toolParameters.clear()
     state.prune.tools = new Map<string, number>()
+    state.prune.toolArguments = new Map<string, number>()
+    state.prune.netToolIds = new Set<string>()
     state.prune.reasoning = new Map<string, number>()
     state.prune.messages = createPruneMessagesState()
     state.prune.explicitTools = new Set<string>()
+    state.prune.explicitToolArguments = new Set<string>()
     state.prune.notifiedToolIds = new Set<string>()
+    state.prune.notifiedArgumentIds = new Set<string>()
     state.prune.batches = []
     state.prune.preview = null
     state.messageIds = {
@@ -353,13 +410,24 @@ export function resetOnCompaction(state: SessionState): void {
 // opencode hands over fresh message copies on every transform pass, so prune() re-reports
 // already-pruned tool ids each time; this delta keeps only the ids not yet notified and
 // marks them as notified so repeats never fire again.
+/**
+ * Consume component notification marks synchronously once per component, returning
+ * each affected call once. An argument upgrade can notify after its default mark.
+ * Callers serialize session mutation; no accounting, payload storage or I/O.
+ */
 export function takeUnnotifiedPrunedToolIds(
     state: SessionState,
     prunedToolIds: string[],
 ): string[] {
-    const unnotified = prunedToolIds.filter((id) => !state.prune.notifiedToolIds.has(id))
-    for (const id of unnotified) {
-        state.prune.notifiedToolIds.add(id)
+    const unnotified: string[] = []
+    for (const id of new Set(prunedToolIds)) {
+        const defaultNew = state.prune.tools.has(id) && !state.prune.notifiedToolIds.has(id)
+        const argumentNew =
+            state.prune.toolArguments.has(id) && !state.prune.notifiedArgumentIds.has(id)
+        if (!defaultNew && !argumentNew) continue
+        if (defaultNew) state.prune.notifiedToolIds.add(id)
+        if (argumentNew) state.prune.notifiedArgumentIds.add(id)
+        unnotified.push(id)
     }
     return unnotified
 }

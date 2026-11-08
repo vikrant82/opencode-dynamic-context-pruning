@@ -44,6 +44,7 @@ export interface BoundaryReference {
 }
 
 export interface SearchContext {
+    state?: SessionState
     rawMessages: WithParts[]
     rawMessagesById: Map<string, WithParts>
     rawIndexById: Map<string, number>

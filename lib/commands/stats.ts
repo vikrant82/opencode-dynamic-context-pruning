@@ -19,6 +19,9 @@ export interface StatsCommandContext {
     messages: WithParts[]
 }
 
+/** Format read-only signed estimates; tool contributions are subsets of mixed totals.
+ * No I/O or mutation; callers supply a consistent snapshot. Legacy totals are not repaired.
+ */
 export function formatStatsMessage(
     sessionTokens: number,
     sessionSummaryTokens: number,
@@ -26,6 +29,12 @@ export function formatStatsMessage(
     sessionMessages: number,
     sessionDurationMs: number,
     allTime: AggregatedStats,
+    toolAccounting?: {
+        defaultTokens: number
+        argumentTokens: number
+        hasArguments: boolean
+        hasLegacyEstimates: boolean
+    },
 ): string {
     const lines: string[] = []
 
@@ -33,19 +42,39 @@ export function formatStatsMessage(
     lines.push("│                    DCP Statistics                         │")
     lines.push("╰───────────────────────────────────────────────────────────╯")
     lines.push("")
-    lines.push("Compression:")
+    lines.push("Session estimates (tool reductions + compression):")
     lines.push("─".repeat(60))
     lines.push(
-        `  Tokens in|out:    ~${formatTokenCount(sessionTokens)} | ~${formatTokenCount(sessionSummaryTokens)}`,
+        `  Mixed reduction|summaries: ~${formatTokenCount(sessionTokens)} | ~${formatTokenCount(sessionSummaryTokens)}`,
     )
     lines.push(`  Ratio:            ${formatCompressionRatio(sessionTokens, sessionSummaryTokens)}`)
     lines.push(`  Time:             ${formatCompressionTime(sessionDurationMs)}`)
     lines.push(`  Messages:         ${sessionMessages}`)
     lines.push(`  Tools:            ${sessionTools}`)
+    if (toolAccounting) {
+        lines.push(
+            `  Known estimated net tool-payload reduction: ~${formatTokenCount(toolAccounting.defaultTokens + toolAccounting.argumentTokens)}`,
+        )
+        if (toolAccounting.hasArguments)
+            lines.push(
+                `  Explicit argument contribution: ~${formatTokenCount(toolAccounting.argumentTokens)} (included in total)`,
+            )
+        if (toolAccounting.hasLegacyEstimates)
+            lines.push("  Includes legacy/unverified estimates; historical totals retained.")
+    }
     lines.push("")
     lines.push("All-time:")
     lines.push("─".repeat(60))
-    lines.push(`  Tokens saved:    ~${formatTokenCount(allTime.totalTokens)}`)
+    lines.push(`  Estimated reduction (mixed): ~${formatTokenCount(allTime.totalTokens)}`)
+    lines.push(
+        `  Known estimated net tool-payload reduction: ~${formatTokenCount((allTime.toolDefaultPruneTokens ?? 0) + (allTime.toolArgumentPruneTokens ?? 0))}`,
+    )
+    if (allTime.hasArgumentPrunes)
+        lines.push(
+            `  Explicit argument contribution: ~${formatTokenCount(allTime.toolArgumentPruneTokens)} (included in total)`,
+        )
+    if (allTime.hasLegacyEstimates)
+        lines.push("  Includes legacy/unverified estimates; historical totals retained.")
     lines.push(`  Tools pruned:     ${allTime.totalTools}`)
     lines.push(`  Messages pruned:  ${allTime.totalMessages}`)
     lines.push(`  Sessions:         ${allTime.sessionCount}`)
@@ -100,6 +129,7 @@ export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void
         report.sessionMessages,
         report.sessionDurationMs,
         report.allTime,
+        report.toolAccounting,
     )
 
     const params = getCurrentParams(state, messages, logger)
@@ -128,7 +158,10 @@ export async function buildStatsReport(state: SessionState, logger: Logger) {
         0,
     )
 
-    const prunedToolIds = new Set<string>(state.prune.tools.keys())
+    const prunedToolIds = new Set<string>([
+        ...state.prune.tools.keys(),
+        ...state.prune.toolArguments.keys(),
+    ])
     for (const block of state.prune.messages.blocksById.values()) {
         if (block.active) {
             for (const toolId of block.effectiveToolIds) {
@@ -155,5 +188,14 @@ export async function buildStatsReport(state: SessionState, logger: Logger) {
         sessionMessages,
         sessionDurationMs,
         allTime,
+        toolAccounting: {
+            defaultTokens: state.stats.toolDefaultPruneTokens,
+            argumentTokens: state.stats.toolArgumentPruneTokens,
+            hasArguments:
+                state.prune.toolArguments.size > 0 || state.stats.toolArgumentPruneTokens !== 0,
+            hasLegacyEstimates:
+                state.stats.hasLegacyEstimates ||
+                [...state.prune.tools.keys()].some((id) => !state.prune.netToolIds.has(id)),
+        },
     }
 }

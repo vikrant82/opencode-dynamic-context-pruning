@@ -1,26 +1,24 @@
 {
-    "$schema": "https://json.schemastore.org/tsconfig",
-    "compilerOptions": {
-        "target": "ES2022",
-        "module": "ESNext",
-        "lib": ["ES2023"],
-        "moduleResolution": "bundler",
-        "resolveJsonModule": true,
-        "allowJs": true,
-        "checkJs": false,
-        "outDir": "./dist",
-        "rootDir": ".",
-        "strict": true,
-        "esModuleInterop": true,
-        "skipLibCheck": true,
-        "forceConsistentCasingInFileNames": true,
-        "declaration": true,
-        "declarationMap": true,
-        "sourceMap": true,
-        "jsx": "react-jsx",
-        "jsxImportSource": "@opentui/solid",
-        "types": ["node"]
-    },
-    "include": ["index.ts", "tui.tsx", "lib/**/*"],
-    "exclude": ["node_modules", "dist", "logs"]
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "jsx": "preserve",
+    "jsxImportSource": "@opentui/solid",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "paths": {
+      "@opencode-ai/plugin": ["./src/compat/opencode-ai-plugin.ts"],
+      "@opencode-ai/plugin/tui": ["./src/compat/opencode-ai-plugin-tui.ts"],
+      "@opencode-ai/sdk/v2": ["./src/compat/opencode-ai-sdk-v2.ts"]
+    }
+  },
+  "include": ["src/**/*", "lib/**/*", "test/**/*", "index.ts"],
+  "exclude": ["node_modules", "dist"]
 }

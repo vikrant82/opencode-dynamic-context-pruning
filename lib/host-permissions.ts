@@ -1,3 +1,5 @@
+import { getToolPermissionNames } from "./protected-patterns"
+
 export type PermissionAction = "ask" | "allow" | "deny"
 
 export type PermissionValue = PermissionAction | Record<string, PermissionAction>
@@ -7,6 +9,10 @@ export type PermissionConfig = Record<string, PermissionValue> | PermissionActio
 export interface HostPermissionSnapshot {
     global: PermissionConfig
     agents: Record<string, PermissionConfig>
+    mcpServers?: string[]
+    instructions?: string[]
+    agentPrompts?: Record<string, string>
+    seenToolDefinitions?: Map<string, { description: string; parameters: unknown }>
 }
 
 type PermissionRule = {
@@ -101,7 +107,44 @@ export const hasExplicitToolPermission = (
     permissionConfig: PermissionConfig,
     tool: string,
 ): boolean => {
-    return permissionConfig ? Object.prototype.hasOwnProperty.call(permissionConfig, tool) : false
+    if (!permissionConfig || typeof permissionConfig !== "object") return false
+    return getToolPermissionNames(tool).some((alias) =>
+        Object.prototype.hasOwnProperty.call(permissionConfig, alias),
+    )
+}
+
+export const isToolDisabledByPermissions = (
+    toolId: string,
+    snapshot?: HostPermissionSnapshot,
+    agentName?: string,
+): boolean => {
+    if (!snapshot) return false
+    const permissionNames = getToolPermissionNames(toolId)
+    const match = findLastMatchingRule(
+        getPermissionRules([
+            snapshot.global,
+            agentName ? snapshot.agents[agentName] : undefined,
+        ]),
+        (rule) => permissionNames.some((name) => wildcardMatch(name, rule.permission)),
+    )
+    return match?.pattern === "*" && match.action === "deny"
+}
+
+export const isSkillDisabledByPermissions = (
+    skillName: string,
+    snapshot?: HostPermissionSnapshot,
+    agentName?: string,
+): boolean => {
+    if (!snapshot) return false
+    const match = findLastMatchingRule(
+        getPermissionRules([
+            snapshot.global,
+            agentName ? snapshot.agents[agentName] : undefined,
+        ]),
+        (rule) =>
+            wildcardMatch("skill", rule.permission) && wildcardMatch(skillName, rule.pattern),
+    )
+    return match?.action === "deny"
 }
 
 /** Resolve the last matching host rule for a frozen batch; no permission is mutated. */

@@ -1,9 +1,72 @@
 import type { SessionState, WithParts } from "../state"
 import { formatBlockRef, parseBoundaryId } from "../message-ids"
-import { isIgnoredUserMessage } from "../messages/query"
+import {
+    isIgnoredUserMessage,
+    isPeerMessageEnvelopePart,
+    splitPeerMessageEnvelope,
+} from "../messages/query"
+import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../messages/prune"
 import { filterMessages } from "../messages/shape"
+import { applyToolPruneEffects } from "../messages/tool-pruning"
 import { countAllMessageTokens } from "../token-utils"
 import type { BoundaryReference, SearchContext, SelectionResolution } from "./types"
+
+export function countRemainingMessageTokens(rawMessage: WithParts, state?: SessionState): number {
+    if (!state) {
+        return countAllMessageTokens(rawMessage)
+    }
+
+    const parts = Array.isArray(rawMessage.parts) ? rawMessage.parts : []
+    const hasPrunedPart = parts.some((part) => {
+        if (!part) return false
+        if (part.type === "tool" && part.callID) {
+            return (
+                state.prune.tools.has(part.callID) ||
+                state.prune.toolArguments.has(part.callID)
+            )
+        }
+        if (part.type === "reasoning") {
+            return state.prune.reasoning.has(part.id)
+        }
+        if (part.type === "text" && rawMessage.info.role === "user") {
+            return state.prune.tools.has(part.id) && isPeerMessageEnvelopePart(part)
+        }
+        return false
+    })
+
+    if (!hasPrunedPart) {
+        return countAllMessageTokens(rawMessage)
+    }
+
+    const cloned = structuredClone(rawMessage)
+    const clonedParts = Array.isArray(cloned.parts) ? cloned.parts : []
+    for (const part of clonedParts) {
+        if (!part) continue
+        if (part.type === "tool" && part.callID) {
+            applyToolPruneEffects(part, {
+                defaultPruned: state.prune.tools.has(part.callID),
+                argumentsPruned: state.prune.toolArguments.has(part.callID),
+                explicitDefault: state.prune.explicitTools.has(part.callID),
+                explicitArguments: state.prune.explicitToolArguments.has(part.callID),
+            })
+        } else if (part.type === "reasoning" && state.prune.reasoning.has(part.id)) {
+            part.text = ""
+            if ((part as any).providerMetadata) {
+                delete (part as any).providerMetadata
+            }
+        } else if (
+            part.type === "text" &&
+            cloned.info.role === "user" &&
+            state.prune.tools.has(part.id) &&
+            isPeerMessageEnvelopePart(part)
+        ) {
+            const { headerLine } = splitPeerMessageEnvelope(part.text)
+            part.text = `${headerLine}\n${PRUNED_TOOL_OUTPUT_REPLACEMENT}`
+        }
+    }
+
+    return countAllMessageTokens(cloned)
+}
 
 export async function fetchSessionMessages(client: any, sessionId: string): Promise<WithParts[]> {
     const response = await client.session.messages({
@@ -36,6 +99,7 @@ export function buildSearchContext(state: SessionState, rawMessages: WithParts[]
     }
 
     return {
+        state,
         rawMessages,
         rawMessagesById,
         rawIndexById,
@@ -137,12 +201,18 @@ export function resolveSelection(
         }
 
         if (!messageTokenById.has(messageId)) {
-            messageTokenById.set(messageId, countAllMessageTokens(rawMessage))
+            messageTokenById.set(messageId, countRemainingMessageTokens(rawMessage, context.state))
         }
 
         const parts = Array.isArray(rawMessage.parts) ? rawMessage.parts : []
         for (const part of parts) {
             if (part.type !== "tool" || !part.callID) {
+                continue
+            }
+            if (
+                context.state?.prune.tools.has(part.callID) ||
+                context.state?.prune.toolArguments.has(part.callID)
+            ) {
                 continue
             }
             if (toolSeen.has(part.callID)) {

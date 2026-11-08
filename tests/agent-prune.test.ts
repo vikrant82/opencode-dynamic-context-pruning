@@ -264,6 +264,445 @@ test("all matches slash defaults and includes eligible reasoning implicitly", as
     assert.deepEqual([...f.stateStore.get(f.id).prune.reasoning.keys()], ["reason1"])
 })
 
+for (const args of ["all", "all --tool-arguments", "all --tool-arguments --tools task"]) {
+    test(`agent shorthand preserves task components: ${args}`, async () => {
+        const f = fixture()
+        f.messages[1].parts.push({
+            type: "tool",
+            id: "worker-part",
+            callID: "worker",
+            tool: "task",
+            state: {
+                status: "completed",
+                input: { prompt: "brief" },
+                output: "finding",
+                time: { start: 1, end: 2 },
+            },
+        } as any)
+        const source = structuredClone(f.messages)
+        await f.tool.execute({ args }, f.toolCtx)
+        const state = f.stateStore.get(f.id)
+        assert.equal(state.prune.tools.has("worker"), false)
+        assert.equal(state.prune.toolArguments.has("worker"), false)
+        assert.deepEqual([...state.prune.reasoning.keys()], ["reason1"])
+        const outbound = structuredClone(f.messages)
+        prune(state, f.logger, f.config, outbound)
+        const worker = outbound[1].parts.find(
+            (part) => part.type === "tool" && part.callID === "worker",
+        )
+        assert.deepEqual(worker, source[1].parts[3])
+        assert.deepEqual(f.messages, source)
+    })
+}
+
+test("agent explicit task arguments-only selection retains findings after approval refetch", async () => {
+    const f = fixture()
+    const part = f.messages[1].parts[2] as any
+    part.tool = "task"
+    part.state.input = { prompt: "brief" }
+    part.state.output = "finding"
+    const source = structuredClone(f.messages)
+    await f.tool.execute(
+        { args: "--tools task --tool-arguments --skip-subagents-outputs --skip-subagents-outputs" },
+        f.toolCtx,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual(state.prune.batches[0].toolIds, [])
+    assert.deepEqual(state.prune.batches[0].argumentToolIds, ["call1"])
+    assert.equal(state.prune.batches[0].defaultEstTokens, 0)
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.deepEqual((outbound[1].parts[2] as any).state.input, {})
+    assert.equal((outbound[1].parts[2] as any).state.output, "finding")
+    assert.deepEqual(f.messages, source)
+})
+
+test("agent explicit non-all task selection removes both components", async () => {
+    const f = fixture()
+    const part = f.messages[1].parts[2] as any
+    part.tool = "task"
+    part.state.input = { prompt: "brief" }
+    part.state.output = "finding"
+    await f.tool.execute({ args: "--tools task --tool-arguments" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual(state.prune.batches[0].toolIds, ["call1"])
+    assert.deepEqual(state.prune.batches[0].argumentToolIds, ["call1"])
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.deepEqual((outbound[1].parts[2] as any).state.input, {})
+    assert.equal((outbound[1].parts[2] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+})
+
+test("agent output skip without arguments rejects no-op tools but can select reasoning", async () => {
+    const f = fixture()
+    await assert.rejects(
+        f.tool.execute({ args: "--skip-tool-outputs" }, f.toolCtx),
+        /No meaningful eligible selection/,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+    await f.tool.execute({ args: "--tools * --skip-tool-outputs --reasoning" }, f.toolCtx)
+    assert.deepEqual([...state.prune.reasoning.keys()], ["reason1"])
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+})
+
+test("agent parser rejects the unapproved positive output flag", async () => {
+    const f = fixture()
+    await assert.rejects(
+        f.tool.execute({ args: "--tool-outputs" }, f.toolCtx),
+        /Unknown option: --tool-outputs/,
+    )
+    assert.deepEqual(f.stateStore.get(f.id).prune.batches, [])
+})
+
+test("agent task input exclusion retains completed briefs while removing findings", async () => {
+    const f = fixture()
+    const part = f.messages[1].parts[2] as any
+    part.tool = "task"
+    part.state.input = { prompt: "brief" }
+    part.state.output = "finding"
+    await f.tool.execute(
+        { args: "--tools task --tool-arguments --skip-subagents-inputs" },
+        f.toolCtx,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual(state.prune.batches[0].toolIds, ["call1"])
+    assert.deepEqual(state.prune.batches[0].argumentToolIds, [])
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.deepEqual((outbound[1].parts[2] as any).state.input, { prompt: "brief" })
+    assert.equal((outbound[1].parts[2] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+})
+
+test("agent task input exclusion prevents errored scrubs even with argument opt-in", async () => {
+    const f = fixture()
+    const part = f.messages[1].parts[2] as any
+    part.tool = "task"
+    part.state = {
+        status: "error",
+        input: { prompt: "brief", timeout: 1 },
+        error: "retained error",
+        time: { start: 1, end: 2 },
+    }
+    const source = structuredClone(f.messages)
+    await assert.rejects(
+        f.tool.execute(
+            { args: "--tools task --tool-arguments --skip-subagents-inputs" },
+            f.toolCtx,
+        ),
+        /No meaningful eligible selection/,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.deepEqual(outbound, source)
+    assert.deepEqual(f.messages, source)
+})
+
+test("agent approval refetch invalidates a completed task that becomes errored under input protection", async () => {
+    const f = fixture()
+    const part = f.messages[1].parts[2] as any
+    part.tool = "task"
+    part.state.input = { prompt: "brief", timeout: 1 }
+    part.state.output = "finding"
+    await assert.rejects(
+        f.tool.execute(
+            { args: "--tools task --tool-arguments --skip-subagents-inputs" },
+            {
+                ...f.toolCtx,
+                ask: async () => {
+                    part.state = {
+                        status: "error",
+                        input: { prompt: "brief", timeout: 1 },
+                        error: "retained error",
+                        time: { start: 1, end: 2 },
+                    }
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+})
+
+test("agent arguments-only approval rejects changed retained output rather than reusing its estimate", async () => {
+    const f = fixture()
+    const part = f.messages[1].parts[2] as any
+    part.tool = "task"
+    part.state.input = { prompt: "brief" }
+    part.state.output = "finding"
+    await assert.rejects(
+        f.tool.execute(
+            { args: "--tools task --tool-arguments --skip-subagents-outputs" },
+            {
+                ...f.toolCtx,
+                ask: async () => {
+                    part.state.output = "changed retained finding"
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+})
+
+test("agent approval and commit counts omit skipped tasks and preserve frozen ordinary IDs", async () => {
+    const f = fixture()
+    f.messages[1].parts.push({
+        type: "tool",
+        id: "worker-part",
+        callID: "worker",
+        tool: "task",
+        state: {
+            status: "completed",
+            input: { prompt: "brief" },
+            output: "finding",
+            time: { start: 1, end: 2 },
+        },
+    } as any)
+    let approval: any
+    const result = await f.tool.execute(
+        { args: "--tools * --tool-arguments --skip-subagents" },
+        {
+            ...f.toolCtx,
+            ask: async (request) => {
+                approval = request
+                f.messages[1].parts.push({
+                    ...structuredClone(f.messages[1].parts[2] as any),
+                    id: "unseen-part",
+                    callID: "unseen",
+                })
+            },
+        },
+    )
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual(
+        approval.metadata.selection.map(({ tool, count }: any) => [tool, count]),
+        [["read", 1]],
+    )
+    assert.equal(approval.metadata.savings, state.prune.batches[0].estTokens)
+    assert.deepEqual(state.prune.batches[0].toolIds, ["call1"])
+    assert.deepEqual(state.prune.batches[0].argumentToolIds, ["call1"])
+    assert.match(result, /Pruned 1 tool outputs/)
+    assert.equal(state.prune.tools.has("worker"), false)
+    assert.equal(state.prune.toolArguments.has("worker"), false)
+    assert.equal(state.prune.tools.has("unseen"), false)
+    assert.equal(state.prune.toolArguments.has("unseen"), false)
+})
+
+test("aborted argument-only approval commits no component marks", async () => {
+    const f = fixture()
+    const controller = new AbortController()
+    await assert.rejects(
+        f.tool.execute(
+            { args: "--tool-arguments --skip-tool-outputs" },
+            { ...f.toolCtx, abort: controller.signal, ask: async () => controller.abort() },
+        ),
+        /invalidated/,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+})
+
+test("nudge preview remains tied to its advertised explicit wildcard request, not the alternative all alias", async () => {
+    const f = fixture()
+    f.messages[1].parts.push({
+        type: "tool",
+        id: "worker-part",
+        callID: "worker",
+        tool: "task",
+        state: {
+            status: "completed",
+            input: { prompt: "brief" },
+            output: "finding ".repeat(1000),
+            time: { start: 1, end: 2 },
+        },
+    } as any)
+    await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    const outbound = structuredClone(f.messages)
+    await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
+    const text = (outbound.at(-1)!.parts[0] as any).text
+    assert.match(text, /task \| 1 \|/)
+    assert.match(text, /Use args "--older-than 1 --tools \* --reasoning"/)
+    assert.match(
+        text,
+        /Alternatively args "all" selects only the top 5 eligible tool groups plus reasoning while preserving task inputs and outputs/,
+    )
+    const aliasPreview = await f.tool.execute({ args: "all --dry-run" }, f.toolCtx)
+    assert.doesNotMatch(aliasPreview, /task \|/)
+})
+
+test("agent rank preserves original output weights for flagged pruning and argument upgrades", async () => {
+    const f = fixture()
+    f.messages[1].parts.push({
+        ...structuredClone(f.messages[1].parts[2] as any),
+        id: "output-heavy-part",
+        callID: "output-heavy",
+        tool: "bash",
+        state: {
+            status: "completed",
+            input: { flag: true },
+            output: "other output ".repeat(1000),
+            time: { start: 1, end: 2 },
+        },
+    })
+    const preview = await f.tool.execute({ args: "--top-1 --tool-arguments --dry-run" }, f.toolCtx)
+    const expected =
+        countTokens('{"flag":true} ' + "other output ".repeat(1000)) -
+        countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.match(preview, new RegExp(`1 bash \\| 1 \\| ${expected}(?:\\n|$)`))
+    await f.tool.execute({ args: "--top-1 --tool-arguments" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual([...state.prune.tools.keys()], ["output-heavy"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], ["output-heavy"])
+    ;(f.messages[2].info as any).model = { providerID: "test", modelID: "test" }
+    await handleUnpruneCommand({
+        client: { session: { prompt: async () => ({}) } },
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: [],
+    })
+    await f.tool.execute({ args: "--tools *" }, f.toolCtx)
+    await f.tool.execute({ args: "--top-1 --tool-arguments" }, f.toolCtx)
+    assert.deepEqual(state.prune.batches.at(-1)?.toolIds, [])
+    assert.deepEqual(state.prune.batches.at(-1)?.argumentToolIds, ["output-heavy"])
+})
+
+test("agent default preview rows exclude retained large arguments", async () => {
+    const f = fixture()
+    const expected =
+        countTokens(
+            JSON.stringify({ giant: "input ".repeat(5000) }) + " " + "output ".repeat(200),
+        ) -
+        countTokens(
+            JSON.stringify({ giant: "input ".repeat(5000) }) + " " + PRUNED_TOOL_OUTPUT_REPLACEMENT,
+        )
+    const result = await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    assert.match(result, new RegExp(`1 read \\| 1 \\| ${expected}(?:\\n|$)`))
+})
+
+test("agent all requires explicit argument opt-in and records signed component totals", async () => {
+    const f = fixture()
+    const source = f.messages[1].parts[2] as any
+    source.state.output = "small"
+    const input = JSON.stringify(source.state.input)
+    const expectedDefault =
+        countTokens(input + " small") - countTokens(input + " " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    const expectedArguments =
+        countTokens(input + " " + PRUNED_TOOL_OUTPUT_REPLACEMENT) -
+        countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.ok(expectedDefault < 0)
+    await f.tool.execute({ args: "all --tool-arguments" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual(state.prune.batches[0].toolIds, ["call1"])
+    assert.deepEqual(state.prune.batches[0].argumentToolIds, ["call1"])
+    assert.equal(state.prune.batches[0].defaultEstTokens, expectedDefault)
+    assert.equal(state.prune.batches[0].argumentEstTokens, expectedArguments)
+    assert.equal(state.stats.totalPruneTokens, expectedDefault + expectedArguments)
+    assert.equal(state.stats.toolDefaultPruneTokens, expectedDefault)
+    assert.equal(state.stats.toolArgumentPruneTokens, expectedArguments)
+})
+
+test("agent argument dry-run leaves both component ledgers and counters untouched", async () => {
+    const f = fixture()
+    await f.tool.execute(
+        { args: "all --tool-arguments --dry-run" },
+        {
+            ...f.toolCtx,
+            ask: async () => {
+                throw new Error("dry-run must not ask")
+            },
+        },
+    )
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+    assert.equal(state.stats.toolDefaultPruneTokens, 0)
+    assert.equal(state.stats.toolArgumentPruneTokens, 0)
+})
+
+test("agent argument changes during approval fail closed without partial component marks", async () => {
+    const f = fixture()
+    await assert.rejects(
+        f.tool.execute(
+            { args: "--tool-arguments" },
+            {
+                ...f.toolCtx,
+                ask: async () => {
+                    ;(f.messages[1].parts[2] as any).state.input = { new: "changed" }
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(state.prune.toolArguments.size, 0)
+    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.stats.totalPruneTokens, 0)
+})
+
+test("agent argument upgrade records only newly owned arguments and remains idempotent", async () => {
+    const f = fixture()
+    await f.tool.execute({ args: "all" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    const defaultTotal = state.stats.totalPruneTokens
+    assert.equal(state.prune.toolArguments.size, 0)
+    await f.tool.execute({ args: "--tools read --tool-arguments" }, f.toolCtx)
+    assert.deepEqual(state.prune.batches[1].toolIds, [])
+    assert.deepEqual(state.prune.batches[1].argumentToolIds, ["call1"])
+    assert.equal(state.prune.batches[1].defaultEstTokens, 0)
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    const outboundTool = outbound
+        .flatMap((message) => message.parts)
+        .find((part) => part.type === "tool" && part.callID === "call1") as any
+    assert.deepEqual(outboundTool.state.input, {})
+    assert.deepEqual((f.messages[1].parts[2] as any).state.input, { giant: "input ".repeat(5000) })
+    await assert.rejects(
+        f.tool.execute({ args: "--tools read --tool-arguments" }, f.toolCtx),
+        /No meaningful/,
+    )
+    assert.equal(state.prune.batches.length, 2)
+    ;(f.messages[2].info as any).model = { providerID: "test", modelID: "test" }
+    await handleUnpruneCommand({
+        client: { session: { prompt: async () => ({}) } },
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: [],
+    })
+    assert.equal(state.stats.totalPruneTokens, defaultTotal)
+    assert.equal(state.prune.tools.has("call1"), true)
+    assert.equal(state.prune.toolArguments.size, 0)
+})
+
 test("host-cleared completed output contributes no nudge savings or prune stats", async () => {
     const f = fixture()
     ;(f.messages[1].parts[2] as any).state.time.compacted = 9
@@ -272,7 +711,7 @@ test("host-cleared completed output contributes no nudge savings or prune stats"
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, outbound)
     assert.equal(outbound.length, 4)
-    await f.tool.execute({ args: "" }, f.toolCtx)
+    await assert.rejects(f.tool.execute({ args: "" }, f.toolCtx), /No meaningful/)
     assert.equal(state.stats.totalPruneTokens, 0)
 })
 
@@ -352,7 +791,7 @@ test("nudge is a one-request tail addition with growth suppression and isolated 
     ])
     assert.equal(first.length, 5)
     assert.equal(f.messages.length, 4)
-    assert.match((first.at(-1)!.parts[0] as any).text, /human approval/)
+    assert.match((first.at(-1)!.parts[0] as any).text, /Native approval is required before pruning/)
     const next = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, next)
     assert.equal(next.length, 4)
@@ -449,7 +888,7 @@ test("notification suppression survives restart and resets on compaction", async
     assert.equal(restarted.pruneEpisode, undefined)
 })
 
-test("effective host allow and deny block tool execution and nudges", async () => {
+test("effective host allow and deny block tool execution and nudges when config is ask", async () => {
     for (const permission of ["allow", "deny"] as const) {
         const f = fixture()
         ;(f.hostPermissions.global as any).dcp_prune = permission
@@ -467,13 +906,221 @@ test("effective host allow and deny block tool execution and nudges", async () =
     }
 })
 
-test("config validates opt-in fields and rejects allow and invalid ratios", () => {
+test("config prune.permission allow mutates state with host allow while calling toolCtx.ask and preserving invariants", async () => {
+    const f = fixture()
+    f.config.prune.permission = "allow"
+    ;(f.hostPermissions.global as any).dcp_prune = "allow"
+    const asks: any[] = []
+    await f.tool.execute(
+        { args: "" },
+        {
+            ...f.toolCtx,
+            ask: async (req: any) => {
+                asks.push(req)
+            },
+        },
+    )
+    assert.equal(asks.length, 1)
+    assert.equal(asks[0].permission, "dcp_prune")
+    assert.equal(f.stateStore.get(f.id).prune.tools.has("call1"), true)
+
+    // Subagent rejection still enforced in allow mode
+    const subF = fixture()
+    subF.config.prune.permission = "allow"
+    ;(subF.hostPermissions.global as any).dcp_prune = "allow"
+    subF.client.session.get = async () => ({ data: { parentID: "parent" } }) as any
+    await assert.rejects(subF.tool.execute({ args: "" }, subF.toolCtx), /subagent pruning disabled/)
+
+    // Frozen target hash drift during toolCtx.ask still aborts commit in allow mode
+    const driftF = fixture()
+    driftF.config.prune.permission = "allow"
+    ;(driftF.hostPermissions.global as any).dcp_prune = "allow"
+    await assert.rejects(
+        driftF.tool.execute(
+            { args: "" },
+            {
+                ...driftF.toolCtx,
+                ask: async () => {
+                    ;(driftF.messages[1].parts[2] as any).state.output = "mutated output during ask"
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    assert.equal(driftF.stateStore.get(driftF.id).prune.tools.size, 0)
+
+    // Abort signal during toolCtx.ask still aborts commit in allow mode
+    const abortF = fixture()
+    abortF.config.prune.permission = "allow"
+    ;(abortF.hostPermissions.global as any).dcp_prune = "allow"
+    const controller = new AbortController()
+    await assert.rejects(
+        abortF.tool.execute(
+            { args: "" },
+            {
+                ...abortF.toolCtx,
+                abort: controller.signal,
+                ask: async () => {
+                    controller.abort()
+                },
+            },
+        ),
+        /invalidated/,
+    )
+    assert.equal(abortF.stateStore.get(abortF.id).prune.tools.size, 0)
+})
+
+test("config prune.permission allow respects explicit ask and deny overrides and nudge visibility", async () => {
+    // Explicit session ask override still prompts via toolCtx.ask and honours rejection
+    const askF = fixture()
+    askF.config.prune.permission = "allow"
+    ;(askF.hostPermissions.global as any).dcp_prune = "allow"
+    askF.client.session.get = async () =>
+        ({
+            data: { permission: [{ permission: "dcp_prune", pattern: "*", action: "ask" }] },
+        }) as any
+    const asks: any[] = []
+    await assert.rejects(
+        askF.tool.execute(
+            { args: "" },
+            {
+                ...askF.toolCtx,
+                ask: async (req: any) => {
+                    asks.push(req)
+                    throw new Error("user rejected prompt")
+                },
+            },
+        ),
+        /user rejected prompt/,
+    )
+    assert.equal(asks.length, 1)
+    assert.equal(askF.stateStore.get(askF.id).prune.tools.size, 0)
+
+    // Explicit host deny override blocks before toolCtx.ask
+    const denyF = fixture()
+    denyF.config.prune.permission = "allow"
+    ;(denyF.hostPermissions.global as any).dcp_prune = "deny"
+    let denyAsked = false
+    await assert.rejects(
+        denyF.tool.execute(
+            { args: "" },
+            {
+                ...denyF.toolCtx,
+                ask: async () => {
+                    denyAsked = true
+                },
+            },
+        ),
+        /requires host ask/,
+    )
+    assert.equal(denyAsked, false)
+
+    // Config prune.permission = deny blocks even if host is allow
+    const configDenyF = fixture()
+    configDenyF.config.prune.permission = "deny"
+    ;(configDenyF.hostPermissions.global as any).dcp_prune = "allow"
+    let configDenyAsked = false
+    await assert.rejects(
+        configDenyF.tool.execute(
+            { args: "" },
+            {
+                ...configDenyF.toolCtx,
+                ask: async () => {
+                    configDenyAsked = true
+                },
+            },
+        ),
+        /DCP prune disabled/,
+    )
+    assert.equal(configDenyAsked, false)
+
+    // Nudge is visible when config is allow and effective permission is allow or ask, blocked on deny
+    const nudgeAllowF = fixture()
+    assert.match(nudgeAllowF.tool.description, /Configured prune permission: ask\./)
+    nudgeAllowF.config.prune.permission = "allow"
+    ;(nudgeAllowF.hostPermissions.global as any).dcp_prune = "allow"
+    const allowTool = createAgentPruneTool({
+        client: nudgeAllowF.client,
+        stateStore: nudgeAllowF.stateStore,
+        logger: nudgeAllowF.logger,
+        config: nudgeAllowF.config,
+        hostPermissions: nudgeAllowF.hostPermissions,
+        workingDirectory: "/tmp",
+    })
+    assert.match(allowTool.description, /Configured prune permission: allow\./)
+    assert.match(allowTool.description, /Follow the dcp-pruning skill\./)
+    assert.match(allowTool.description, /A pruning opportunity is for dcp_prune, not compress/)
+    await nudgeAllowF.tool.execute({ args: "--dry-run" }, nudgeAllowF.toolCtx)
+    const outboundAllow = structuredClone(nudgeAllowF.messages)
+    await appendPruneNudge(
+        nudgeAllowF.stateStore.get(nudgeAllowF.id),
+        nudgeAllowF.config,
+        nudgeAllowF.logger,
+        nudgeAllowF.hostPermissions,
+        outboundAllow,
+    )
+    assert.equal(outboundAllow.length, 5)
+    const allowNudgeText = (outboundAllow.at(-1)!.parts[0] as any).text
+    assert.match(allowNudgeText, /load the dcp-pruning skill and use dcp_prune, not compress/)
+    assert.match(
+        allowNudgeText,
+        /Autonomous pruning is enabled\. Decide whether this substantial batch is no longer needed, then execute without asking the human for a separate go-ahead\./,
+    )
+    assert.doesNotMatch(allowNudgeText, /Native approval is required/)
+    assert.doesNotMatch(allowNudgeText, /<compress triggered manually>/)
+
+    // When config is allow and session rule overrides to ask, nudge retains native approval guidance
+    const nudgeAskOverrideF = fixture()
+    nudgeAskOverrideF.config.prune.permission = "allow"
+    ;(nudgeAskOverrideF.hostPermissions.global as any).dcp_prune = "allow"
+    await nudgeAskOverrideF.tool.execute({ args: "--dry-run" }, nudgeAskOverrideF.toolCtx)
+    const outboundAskOverride = structuredClone(nudgeAskOverrideF.messages)
+    await appendPruneNudge(
+        nudgeAskOverrideF.stateStore.get(nudgeAskOverrideF.id),
+        nudgeAskOverrideF.config,
+        nudgeAskOverrideF.logger,
+        nudgeAskOverrideF.hostPermissions,
+        outboundAskOverride,
+        [{ permission: "dcp_prune", pattern: "*", action: "ask" }],
+    )
+    assert.equal(outboundAskOverride.length, 5)
+    const askNudgeText = (outboundAskOverride.at(-1)!.parts[0] as any).text
+    assert.match(askNudgeText, /load the dcp-pruning skill and use dcp_prune, not compress/)
+    assert.match(
+        askNudgeText,
+        /Native approval is required before pruning; this opportunity does not grant approval\./,
+    )
+    assert.doesNotMatch(askNudgeText, /Autonomous pruning is enabled/)
+    assert.doesNotMatch(askNudgeText, /<compress triggered manually>/)
+
+    const nudgeDenyF = fixture()
+    nudgeDenyF.config.prune.permission = "allow"
+    await nudgeDenyF.tool.execute({ args: "--dry-run" }, nudgeDenyF.toolCtx)
+    ;(nudgeDenyF.hostPermissions.global as any).dcp_prune = "deny"
+    const outboundDeny = structuredClone(nudgeDenyF.messages)
+    await appendPruneNudge(
+        nudgeDenyF.stateStore.get(nudgeDenyF.id),
+        nudgeDenyF.config,
+        nudgeDenyF.logger,
+        nudgeDenyF.hostPermissions,
+        outboundDeny,
+    )
+    assert.equal(outboundDeny.length, 4)
+})
+
+test("config validates opt-in fields and accepts allow while rejecting invalid permissions and ratios", () => {
     const f = fixture()
     assert.deepEqual(validateConfigTypes({ prune: f.config.prune }), [])
     assert.deepEqual(getInvalidConfigKeys({ prune: f.config.prune }), [])
     assert.deepEqual(
         validateConfigTypes({
-            prune: { permission: "allow", nudge: { minSavingsRatio: 1.1 } },
+            prune: { permission: "allow" },
+        }),
+        [],
+    )
+    assert.deepEqual(
+        validateConfigTypes({
+            prune: { permission: "invalid", nudge: { minSavingsRatio: 1.1 } },
         }).map((e) => e.key),
         ["prune.permission", "prune.nudge.minSavingsRatio"],
     )
@@ -602,8 +1249,8 @@ test("custom nudge selectors propose direct scoped pruning and optional preview"
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
     const text = (outbound.at(-1)!.parts[0] as any).text
-    assert.match(text, /directly with args "--older-than 1 --tools read --reasoning"/)
-    assert.match(text, /Optionally add --dry-run/)
+    assert.match(text, /Use args "--older-than 1 --tools read --reasoning"/)
+    assert.match(text, /Use --dry-run only when a fresh estimate is needed/)
     assert.doesNotMatch(text, /args "all"|--tools \*/)
 })
 
@@ -615,7 +1262,7 @@ test("custom nudge age is retained without recommending broader all alias", asyn
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
     const text = (outbound.at(-1)!.parts[0] as any).text
-    assert.match(text, /directly with args "--older-than 2 --tools \* --reasoning"/)
+    assert.match(text, /Use args "--older-than 2 --tools \* --reasoning"/)
     assert.doesNotMatch(text, /args "all"/)
 })
 
@@ -671,8 +1318,11 @@ test("default nudge distinguishes top-five alias from all wildcard groups", asyn
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
     const text = (outbound.at(-1)!.parts[0] as any).text
-    assert.match(text, /directly with args "--older-than 1 --tools \* --reasoning"/)
-    assert.match(text, /args "all" selects only the top 5 tool groups plus reasoning/)
+    assert.match(text, /Use args "--older-than 1 --tools \* --reasoning"/)
+    assert.match(
+        text,
+        /args "all" selects only the top 5 eligible tool groups plus reasoning while preserving task inputs and outputs/,
+    )
 })
 
 test("host-cleared question output still allows independently effective input savings", async () => {
@@ -684,8 +1334,12 @@ test("host-cleared question output still allows independently effective input sa
     await f.tool.execute({ args: "--tools question" }, f.toolCtx)
     assert.equal(
         f.stateStore.get(f.id).stats.totalPruneTokens,
-        countTokens(JSON.stringify(["question ".repeat(100)])) -
-            countTokens(JSON.stringify("[questions removed - see output for user's answers]")),
+        countTokens(JSON.stringify({ questions: ["question ".repeat(100)] })) -
+            countTokens(
+                JSON.stringify({
+                    questions: "[questions removed - see output for user's answers]",
+                }),
+            ),
     )
 })
 
@@ -746,7 +1400,7 @@ test("error savings count only replaced string inputs and preserve error text", 
     assert.match(
         result,
         new RegExp(
-            `Estimated net tool savings: ${countTokens("errorinput ".repeat(200)) - countTokens("[input removed due to failed tool call]")} tokens`,
+            `Estimated net tool savings: ${countTokens(JSON.stringify({ a: "errorinput ".repeat(200), keep: 42 }) + " " + "error ".repeat(5000)) - countTokens(JSON.stringify({ a: "[input removed due to failed tool call]", keep: 42 }) + " " + "error ".repeat(5000))} tokens`,
         ),
     )
     await f.tool.execute({ args: "" }, f.toolCtx)
@@ -833,10 +1487,14 @@ test("question explicit savings include changed questions but default selection 
     await assert.rejects(f.tool.execute({ args: "" }, f.toolCtx), /No meaningful/)
     const result = await f.tool.execute({ args: "--tools question --dry-run" }, f.toolCtx)
     const expected =
-        countTokens("output ".repeat(200)) -
-        countTokens(PRUNED_TOOL_OUTPUT_REPLACEMENT) +
-        countTokens(JSON.stringify(["question ".repeat(100)])) -
-        countTokens(JSON.stringify("[questions removed - see output for user's answers]"))
+        countTokens(
+            JSON.stringify({ questions: ["question ".repeat(100)] }) + " " + "output ".repeat(200),
+        ) -
+        countTokens(
+            JSON.stringify({ questions: "[questions removed - see output for user's answers]" }) +
+                " " +
+                PRUNED_TOOL_OUTPUT_REPLACEMENT,
+        )
     assert.match(result, new RegExp(`Estimated net tool savings: ${expected} tokens`))
 })
 

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { injectExtendedSubAgentResults } from "../lib/messages/inject/subagent-results"
-import { createSessionState, type WithParts } from "../lib/state"
-import { testLogger, toolMessage } from "./prune-helpers"
+import { createSessionState, SessionStateStore, type WithParts } from "../lib/state"
+import { testLogger, toolMessage, buildPruneConfig, fakeClient, addTool } from "./prune-helpers"
+import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
+import { createChatMessageTransformHandler } from "../lib/hooks"
+import { PromptStore } from "../lib/prompts/store"
+import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
 
 function taskPart(callID: string, sessionId: string, end: number): WithParts {
     const message = toolMessage(callID, "task", "<task_result>placeholder</task_result>")
@@ -115,3 +119,117 @@ test("background launch placeholder stays unchanged across repeated transforms",
     assert.equal(firstOutput, original)
     assert.equal(part.state.output, original)
 })
+
+let sequence = 0
+for (const [args, expectedInput, findingsRetained] of [
+    [["--older-than", "1", "--tools", "task", "--tool-arguments", "--skip-tool-outputs"], {}, true],
+    [
+        ["--older-than", "1", "--tools", "task", "--tool-arguments", "--skip-subagents-inputs"],
+        { prompt: "brief" },
+        false,
+    ],
+    [["all", "--tool-arguments"], { prompt: "brief" }, true],
+] as [string[], Record<string, string>, boolean][]) {
+    test(`real outbound transform preserves task-result expansion according to default ownership: ${args.join(" ")}`, async () => {
+        const sessionId = `ses_task_results_${process.pid}_${++sequence}`
+        const store = new SessionStateStore()
+        const state = store.get(sessionId)
+        state.sessionId = sessionId
+        state.currentTurn = 2
+        const config = buildPruneConfig()
+        config.experimental.allowSubAgents = true
+        config.compress.permission = "deny"
+        const logger = testLogger()
+        const task = taskPart("worker", "child", 15)
+        task.info.sessionID = sessionId
+        task.info.time.created = 2
+        ;(task.parts[0] as any).state.input = { prompt: "brief" }
+        task.parts.unshift({ type: "step-start" } as any)
+        const user = {
+            info: {
+                id: "user",
+                sessionID: sessionId,
+                role: "user",
+                agent: "build",
+                model: { providerID: "test", modelID: "test" },
+                time: { created: 1 },
+            },
+            parts: [{ type: "text", text: "start" }],
+        } as any
+        const messages: WithParts[] = [
+            user,
+            task,
+            {
+                ...structuredClone(user),
+                info: { ...user.info, id: "next", time: { created: 3 } },
+            },
+            {
+                info: {
+                    id: "current",
+                    sessionID: sessionId,
+                    role: "assistant",
+                    time: { created: 4 },
+                },
+                parts: [{ type: "step-start" }],
+            } as any,
+        ]
+        const children = [
+            childMessage("finding", 10, "worker finding"),
+            childMessage("later", 20, "not yet available"),
+        ]
+        const source = structuredClone(messages)
+        const childSource = structuredClone(children)
+        addTool(state, "worker", "task", { turn: 1 })
+        const client = {
+            ...fakeClient([]),
+            session: {
+                ...fakeClient([]).session,
+                get: async () => ({ data: { parentID: null } }),
+                messages: async ({ path }: any) => ({
+                    data: structuredClone(path.id === "child" ? children : messages),
+                }),
+            },
+        }
+        const command = {
+            client,
+            state,
+            config,
+            logger,
+            sessionId,
+            messages,
+            workingDirectory: "/tmp",
+        }
+        await handlePruneCommand({ ...command, args })
+        const transform = createChatMessageTransformHandler(
+            client,
+            store,
+            logger,
+            config,
+            new PromptStore(logger, "/tmp", false),
+            { global: {}, agents: {} },
+            "/tmp",
+        )
+        const outbound = { messages: structuredClone(messages) }
+        await transform({}, outbound)
+        const part = outbound.messages
+            .flatMap((message) => message.parts)
+            .find((part) => part.type === "tool" && part.callID === "worker") as any
+        assert.deepEqual(part.state.input, expectedInput)
+        if (findingsRetained) {
+            assert.match(part.state.output, /worker finding/)
+            assert.doesNotMatch(part.state.output, /not yet available/)
+        } else {
+            assert.equal(part.state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+        }
+        await handleUnpruneCommand({ ...command, args: [] })
+        const restored = { messages: structuredClone(messages) }
+        await transform({}, restored)
+        const restoredPart = restored.messages
+            .flatMap((message) => message.parts)
+            .find((part) => part.type === "tool" && part.callID === "worker") as any
+        assert.deepEqual(restoredPart.state.input, { prompt: "brief" })
+        assert.match(restoredPart.state.output, /worker finding/)
+        assert.deepEqual(messages, source)
+        assert.deepEqual(children, childSource)
+    })
+}

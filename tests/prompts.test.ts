@@ -166,6 +166,8 @@ test("prompt store exposes bundled range-mode compress prompt", () => {
 })
 
 const MANUAL_EXTENSION_MARKER = "autonomous calls are blocked"
+const MANUAL_NO_PROACTIVE_HINT =
+    "Do not proactively recommend compression, ask for compression approval, or suggest `/dcp-compress`."
 
 test("manual mode system extension is non-empty", () => {
     assert.ok(MANUAL_MODE_SYSTEM_EXTENSION.trim().length > 0)
@@ -180,8 +182,39 @@ test("renderSystemPrompt appends the manual mode extension when manual is enable
         assert.ok(runtimePrompts.manualExtension.includes(MANUAL_EXTENSION_MARKER))
         const rendered = renderSystemPrompt(runtimePrompts, undefined, true)
 
-        assert.match(rendered, /Manual mode is active\./)
+        assert.match(rendered, /Manual compression mode is active\./)
         assert.ok(rendered.includes(MANUAL_EXTENSION_MARKER))
+        assert.ok(
+            rendered.includes("The `compress` tool requires the explicit manual trigger."),
+        )
+        assert.ok(rendered.includes(MANUAL_NO_PROACTIVE_HINT))
+        assert.ok(
+            rendered.includes(
+                "If `dcp_prune` is available, it is separate from manual compression.",
+            ),
+        )
+        assert.ok(
+            rendered.includes(
+                "When a user message contains `<compress triggered manually>`, call the `compress` tool immediately and follow the instructions in that message.",
+            ),
+        )
+        assert.doesNotMatch(rendered, /THE PHILOSOPHY OF COMPRESS/)
+        assert.doesNotMatch(rendered, /COMPRESS WHEN/)
+        assert.doesNotMatch(rendered, /Manage context continuously/)
+        assert.doesNotMatch(rendered, /Evaluate conversation signal-to-noise REGULARLY/)
+
+        const renderedWithExtensions = renderSystemPrompt(
+            { ...runtimePrompts, subagentExtension: "Subagent extension note." },
+            "Protected tools note.",
+            true,
+            true,
+        )
+        assert.match(renderedWithExtensions, /Manual compression mode is active\./)
+        assert.match(renderedWithExtensions, /Protected tools note\./)
+        assert.match(renderedWithExtensions, /Subagent extension note\./)
+        assert.doesNotMatch(renderedWithExtensions, /THE PHILOSOPHY OF COMPRESS/)
+        assert.doesNotMatch(renderedWithExtensions, /COMPRESS WHEN/)
+        assert.doesNotMatch(renderedWithExtensions, /Manage context continuously/)
     } finally {
         fixture.cleanup()
     }
@@ -195,6 +228,14 @@ test("renderSystemPrompt omits the manual mode extension when manual is disabled
         const rendered = renderSystemPrompt(runtimePrompts, undefined, false)
 
         assert.ok(!rendered.includes(MANUAL_EXTENSION_MARKER))
+        assert.ok(!rendered.includes(MANUAL_NO_PROACTIVE_HINT))
+        assert.match(rendered, /COMPRESS WHEN/)
+        assert.match(rendered, /Manage context continuously/)
+        assert.ok(
+            rendered.includes(
+                "Evaluate conversation signal-to-noise REGULARLY. Use `compress` deliberately with quality-first summaries.",
+            ),
+        )
     } finally {
         fixture.cleanup()
     }

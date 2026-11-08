@@ -13,16 +13,22 @@ import {
 import { isMessageCompacted } from "./state/utils"
 import { filterMessages } from "./messages/shape"
 import { createSyntheticUserMessage } from "./messages/utils"
-import { getLastUserMessage } from "./messages/query"
+import {
+    getLastUserMessage,
+    isPeerMessageEnvelopePart,
+    splitPeerMessageEnvelope,
+    isAnsweredPeerMessage,
+} from "./messages/query"
 import {
     parsePruneArgs,
     resolvePruneCandidates,
     resolveReasoningCandidates,
     buildOrderedGroups,
+    resolveToolPruneWork,
     MAX_PRUNE_BATCHES,
     type ParsedPruneArgs,
 } from "./commands/prune"
-import { countTokens } from "./token-utils"
+import { countTokens, getTokenCalibrationScale, scaleTokenCount } from "./token-utils"
 import {
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
     PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
@@ -30,6 +36,7 @@ import {
 } from "./messages/prune"
 import { resolvePruneHostPermission, type HostPermissionSnapshot } from "./host-permissions"
 import type { PermissionRuleset } from "@opencode-ai/sdk/v2"
+import { commitToolPruneDelta } from "./prune-accounting"
 
 interface Context {
     client: any
@@ -82,6 +89,7 @@ function parse(args: string): ParsedPruneArgs {
         if (!words.some((w) => w.startsWith("--top-"))) words.unshift("--top-5")
         if (!words.includes("--tools")) words.unshift("--tools", "*")
         if (!words.includes("--reasoning")) words.unshift("--reasoning")
+        words.push("--skip-subagents")
     }
     if (!words.includes("--older-than")) words.unshift("--older-than", "1")
     const parsed = parsePruneArgs(words)
@@ -89,25 +97,39 @@ function parse(args: string): ParsedPruneArgs {
     return parsed
 }
 
-function netSavings(part: any): number {
+// Preserve the original agent ranking heuristic, independently of accounting.
+// Whole-argument mode and existing component marks must not alter these weights.
+function selectionWeight(part: any, scale: number = 1): number {
+    if (isPeerMessageEnvelopePart(part)) {
+        const { body } = splitPeerMessageEnvelope(part.text)
+        return body === PRUNED_TOOL_OUTPUT_REPLACEMENT
+            ? 0
+            : Math.max(
+                  0,
+                  scaleTokenCount(countTokens(body), scale) -
+                      scaleTokenCount(countTokens(PRUNED_TOOL_OUTPUT_REPLACEMENT), scale),
+              )
+    }
     if (part.state.status === "error") {
         return Object.values(part.state.input ?? {}).reduce<number>(
             (sum, value) =>
                 sum +
                 (typeof value === "string"
-                    ? countTokens(value) - countTokens(PRUNED_TOOL_ERROR_INPUT_REPLACEMENT)
+                    ? scaleTokenCount(countTokens(value), scale) -
+                      scaleTokenCount(countTokens(PRUNED_TOOL_ERROR_INPUT_REPLACEMENT), scale)
                     : 0),
             0,
         )
     }
-    let savings = part.state.time?.compacted
+    let weight = part.state.time?.compacted
         ? 0
-        : countTokens(part.state.output ?? "") - countTokens(PRUNED_TOOL_OUTPUT_REPLACEMENT)
+        : scaleTokenCount(countTokens(part.state.output ?? ""), scale) -
+          scaleTokenCount(countTokens(PRUNED_TOOL_OUTPUT_REPLACEMENT), scale)
     if (part.tool === "question" && part.state.input?.questions !== undefined)
-        savings +=
-            countTokens(JSON.stringify(part.state.input.questions)) -
-            countTokens(JSON.stringify(PRUNED_QUESTION_INPUT_REPLACEMENT))
-    return savings
+        weight +=
+            scaleTokenCount(countTokens(JSON.stringify(part.state.input.questions)), scale) -
+            scaleTokenCount(countTokens(JSON.stringify(PRUNED_QUESTION_INPUT_REPLACEMENT)), scale)
+    return weight
 }
 
 function selection(
@@ -117,25 +139,60 @@ function selection(
     messages: WithParts[],
     parsed: ParsedPruneArgs,
 ) {
+    const scale = getTokenCalibrationScale(messages, state)
     // Resolve current status/age from the source, never from an old cache or slash preview.
     const fresh = { ...state, toolParameters: new Map() }
     syncToolCache(fresh, config, logger, messages)
     const candidates = resolvePruneCandidates(fresh, config, messages, {
+        ...parsed,
         olderThan: parsed.olderThan!,
         toolGlobs: parsed.toolGlobs,
+        toolArguments: parsed.toolArguments,
+        excludeActiveTurnPeerMessages: true,
     }).candidates
     const parts = new Map<string, any>()
-    for (const message of messages) {
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+        const message = messages[messageIndex]
         if (isMessageCompacted(state, message)) continue
+        if (message.info.role === "user") {
+            if (
+                !isAnsweredPeerMessage(messages, messageIndex, {
+                    isCompacted: (m) => isMessageCompacted(state, m),
+                    excludeActiveTurn: true,
+                })
+            )
+                continue
+            for (const part of message.parts)
+                if (isPeerMessageEnvelopePart(part))
+                    parts.set(part.id, { messageID: message.info.id, part })
+            continue
+        }
         for (const part of message.parts)
             if (part.type === "tool" && part.tool !== "dcp_prune")
                 parts.set(part.callID, { messageID: message.info.id, part })
     }
     const targetTools =
         !!parsed.toolGlobs || !!parsed.indexes || parsed.topN !== undefined || !parsed.reasoning
+    const inManualMode = Boolean(state.manualMode) || config.manualMode.enabled
+    const work = resolveToolPruneWork(
+        state,
+        messages,
+        targetTools ? candidates : [],
+        parsed.toolArguments,
+        !!parsed.toolGlobs || inManualMode,
+        {
+            ...parsed,
+            excludeActiveTurnPeerMessages: true,
+        },
+    )
+    const workById = new Map(work.map((item) => [item.id, item]))
     let tools = (targetTools ? candidates : [])
         .filter((c) => parts.has(c.id))
-        .map((c) => ({ ...c, entry: { ...c.entry, tokenCount: netSavings(parts.get(c.id).part) } }))
+        .filter((c) => workById.has(c.id))
+        .map((c) => ({
+            ...c,
+            entry: { ...c.entry, tokenCount: selectionWeight(parts.get(c.id).part, scale) },
+        }))
     const groups = buildOrderedGroups(tools)
     if (parsed.indexes?.some((i) => i > groups.length))
         throw new Error("Index out of range in current selection")
@@ -158,11 +215,31 @@ function selection(
     return {
         tools,
         reasoning,
-        groups: selectedGroups,
-        savings: tools.reduce((sum, c) => sum + (c.entry.tokenCount ?? 0), 0),
+        groups: selectedGroups.map((group) => ({
+            ...group,
+            tokens: group.ids.reduce((sum, id) => sum + workById.get(id)!.delta.totalTokens, 0),
+        })),
+        work: tools.map((c) => workById.get(c.id)!),
+        toolArguments: parsed.toolArguments,
+        defaultSavings: tools.reduce((sum, c) => sum + workById.get(c.id)!.delta.defaultTokens, 0),
+        argumentSavings: tools.reduce(
+            (sum, c) => sum + workById.get(c.id)!.delta.argumentTokens,
+            0,
+        ),
+        savings: tools.reduce((sum, c) => sum + workById.get(c.id)!.delta.totalTokens, 0),
         potential: potential.reduce((sum, c) => sum + c.tokenCount, 0),
         frozen: new Map([
-            ...tools.map((c) => [`tool:${c.id}`, fingerprint(parts.get(c.id))] as const),
+            ...tools.map(
+                (c) =>
+                    [
+                        `tool:${c.id}`,
+                        fingerprint({
+                            source: parts.get(c.id),
+                            delta: workById.get(c.id)!.delta,
+                            target: workById.get(c.id)!.target,
+                        }),
+                    ] as const,
+            ),
             ...reasoning.map(
                 (c) => [`reasoning:${c.id}`, fingerprint(reasoningParts.get(c.id))] as const,
             ),
@@ -177,6 +254,12 @@ function describe(s: ReturnType<typeof selection>, prompt?: { tokens: number }):
         ...s.groups.map((g, i) => `${i + 1} ${g.tool} | ${g.count} | ${g.tokens}`),
         `Last reported prompt: ${prompt?.tokens ?? "unavailable"} tokens`,
         `Estimated net tool savings: ${s.savings} tokens${prompt ? ` (${((s.savings / prompt.tokens) * 100).toFixed(1)}%)` : ""}`,
+        "Tool figures estimate net payload reduction, not measured prompt or billing savings.",
+        ...(s.toolArguments
+            ? [
+                  `Default reduction: ${s.defaultSavings}; additional arguments: ${s.argumentSavings} tokens (included in total).`,
+              ]
+            : []),
         `Reasoning potential separately: ${s.potential} tokens (not included in tool savings).`,
         caveat,
     ].join("\n")
@@ -188,7 +271,7 @@ function describe(s: ReturnType<typeof selection>, prompt?: { tokens: number }):
 export function createAgentPruneTool(ctx: Context): ToolDefinition {
     return tool({
         description:
-            "Prune old tool outputs with human approval. args: all, --older-than N, --tools globs, --indexes rows, --top-N, --reasoning, --dry-run. Plain args respects protections; all matches /dcp prune all: age 1, wildcard tools, top 5 groups and reasoning by default. Override age, tools or top-N as needed; explicit flags without top-N select all matching groups. Dry-run is optional. " +
+            `Prune historical tool content. Configured prune permission: ${ctx.config.prune.permission}. With configured and effective host allow, decide and execute autonomously without a separate human go-ahead; ask uses native approval and deny blocks. Follow the dcp-pruning skill. A pruning opportunity is for dcp_prune, not compress; manual compression requires <compress triggered manually> in user context. args: all, --older-than N, --tools globs, --indexes rows, --top-N, --reasoning, --tool-arguments, --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs, --dry-run. --tools selects calls; outputs are pruned by default. Whole arguments require explicit --tool-arguments on each request, apply to the same selected calls, and can be pruned after their results were removed. --skip-tool-outputs disables the whole default effect, including legacy question/error input scrubs; use it with --tool-arguments for arguments-only pruning. --skip-subagents preserves task inputs and outputs; --skip-subagents-inputs keeps briefs, including errored-task inputs; --skip-subagents-outputs keeps findings while allowing explicitly requested argument removal. These flags cover parent-session task launches/resumptions only, not child histories or peer tools. Answered inbound [Peer message · ...] envelopes are indexed as tool group peer_message (header preserved on default output prune; arguments N/A). Skips win and do not restore earlier prunes. Repeat desired argument and skip flags on apply; previews do not enable them. In manual mode, all tools are eligible by default without needing --tools *; in automatic mode, omitting all/--tools respects ordinary protections. all matches /dcp prune all: age 1, wildcard tools, top 5 eligible groups and reasoning by default, with mandatory task input/output preservation even with --tool-arguments or --tools task. all leaves other whole arguments intact unless explicitly opted in. To deliberately prune tasks, use --tools task without all. Override age, tools or top-N as needed; explicit flags without top-N select all matching groups. Dry-run is optional and never commits removals. Tool estimates describe newly removed payload minus replacement costs, not retained arguments or measured provider billing. /dcp unprune restores tool components owned by the batch without undoing earlier pruning. ` +
             caveat,
         args: { args: tool.schema.string() },
         async execute({ args }, toolCtx) {
@@ -220,14 +303,15 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                     pattern,
                     response.data.permission ?? [],
                 )
+                const effective = action ?? ctx.config.prune.permission
                 if (
                     !ctx.config.prune.enabled ||
-                    action === "allow" ||
-                    action === "deny" ||
-                    ctx.config.prune.permission === "deny"
+                    ctx.config.prune.permission === "deny" ||
+                    effective === "deny" ||
+                    (ctx.config.prune.permission !== "allow" && effective === "allow")
                 )
                     throw new Error(
-                        `DCP prune requires host ask permission (effective ${action ?? ctx.config.prune.permission})`,
+                        `DCP prune requires host ask permission (effective ${effective})`,
                     )
             }
             await permitted()
@@ -299,10 +383,23 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                 for (const [id, hash] of s.frozen)
                     if (fresh.frozen.get(id) !== hash)
                         throw new Error("Prune targets changed or unavailable; nothing pruned")
-                for (const c of s.tools) {
-                    state.prune.tools.set(c.id, c.entry.tokenCount ?? 0)
-                    state.prune.notifiedToolIds.add(c.id)
-                    if (parsed.toolGlobs) state.prune.explicitTools.add(c.id)
+                const defaultIds: string[] = []
+                const argumentIds: string[] = []
+                let defaultTokens = 0
+                let argumentTokens = 0
+                for (const approved of s.tools) {
+                    const c = fresh.work.find((item) => item.id === approved.id)!
+                    const added = commitToolPruneDelta(state, c.id, c.delta, c.target)
+                    if (added.defaultAdded) {
+                        defaultIds.push(c.id)
+                        defaultTokens += c.delta.defaultTokens
+                        state.prune.notifiedToolIds.add(c.id)
+                    }
+                    if (added.argumentsAdded) {
+                        argumentIds.push(c.id)
+                        argumentTokens += c.delta.argumentTokens
+                        state.prune.notifiedArgumentIds.add(c.id)
+                    }
                 }
                 for (const c of s.reasoning) state.prune.reasoning.set(c.id, c.tokenCount)
                 if (s.tools.length) {
@@ -310,12 +407,15 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                         id: (state.prune.batches.at(-1)?.id ?? 0) + 1,
                         at: new Date().toISOString(),
                         selector: args,
-                        toolIds: s.tools.map((c) => c.id),
-                        estTokens: s.savings,
+                        toolIds: defaultIds,
+                        argumentToolIds: argumentIds,
+                        defaultEstTokens: defaultTokens,
+                        argumentEstTokens: argumentTokens,
+                        estTokens: defaultTokens + argumentTokens,
+                        accountingVersion: 2,
                     })
                     if (state.prune.batches.length > MAX_PRUNE_BATCHES) state.prune.batches.shift()
                 }
-                state.stats.totalPruneTokens += s.savings
                 state.prune.preview = null
                 state.pruneEpisode = {
                     compaction: state.lastCompaction,
@@ -357,7 +457,12 @@ export async function appendPruneNudge(
         `batch:${randomUUID()}`,
         sessionRules,
     )
-    if (hostAction === "deny" || hostAction === "allow") return
+    const effectiveAction = hostAction ?? config.prune.permission
+    if (
+        effectiveAction === "deny" ||
+        (config.prune.permission !== "allow" && effectiveAction === "allow")
+    )
+        return
     const prompt = reportedPrompt(state, messages)
     if (!prompt || !user) return
     state.pruneEpisode ??= { compaction: state.lastCompaction }
@@ -382,6 +487,11 @@ export async function appendPruneNudge(
         olderThan: n.olderThan,
         toolGlobs: n.tools.length ? n.tools : undefined,
         dryRun: true,
+        toolArguments: false,
+        skipToolOutputs: false,
+        skipSubagents: false,
+        skipSubagentsInputs: false,
+        skipSubagentsOutputs: false,
     })
     if (!s.tools.length || s.savings / prompt.tokens < n.minSavingsRatio) return
     episode.baseline = prompt.tokens
@@ -389,9 +499,13 @@ export async function appendPruneNudge(
     const directArgs = `--older-than ${n.olderThan}${n.tools.length ? ` --tools ${n.tools.join(",")}` : ` --top-${s.groups.length}`} --reasoning`
     const alias =
         n.olderThan === 1 && n.tools.length === 1 && n.tools[0] === "*"
-            ? ' Alternatively args "all" selects only the top 5 tool groups plus reasoning (same as /dcp prune all).'
+            ? ' Alternatively args "all" selects only the top 5 eligible tool groups plus reasoning while preserving task inputs and outputs (same as /dcp prune all).'
             : ""
-    const text = `${describe(s, prompt)}\nUse dcp_prune directly with args "${directArgs}" to request human approval for all matching tool groups plus eligible reasoning.${alias} Optionally add --dry-run for a read-only estimate first; --indexes, --top-N or --tools can narrow the selection. Human approval is required before pruning; unexposed host runtime allow rules can bypass native prompts. Do not assume approval.`
+    const permissionGuidance =
+        effectiveAction === "allow"
+            ? "Autonomous pruning is enabled. Decide whether this substantial batch is no longer needed, then execute without asking the human for a separate go-ahead."
+            : "Native approval is required before pruning; this opportunity does not grant approval. Unexposed host runtime allow rules can bypass native prompts. Do not assume approval."
+    const text = `${describe(s, prompt)}\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress. Use args "${directArgs}" for all matching tool groups plus eligible reasoning.${alias} ${permissionGuidance} Use --dry-run only when a fresh estimate is needed; --indexes, --top-N or --tools can narrow the selection. Preserve content still needed for the active work. A pruning opportunity does not authorize manual compression.`
     messages.push(createSyntheticUserMessage(user, text, `prune-opportunity:${prompt.key}`))
     await saveSessionState(state, logger)
 }

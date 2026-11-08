@@ -1,5 +1,8 @@
 export const COMPRESS_RANGE = `Collapse a range in the conversation into a detailed summary.
 
+TOOL CHOICE
+In manual compression mode, call this tool only when a user message contains \`<compress triggered manually>\`. High context usage or a DCP pruning opportunity is not that trigger. Use \`dcp_prune\`, if available, for pruning old tool payloads and eligible reasoning; follow the \`dcp-pruning\` skill instead of substituting this tool.
+
 THE SUMMARY
 Your summary must be EXHAUSTIVE. Capture file paths, function signatures, decisions made, constraints discovered, key findings... EVERYTHING that maintains context integrity. This is not a brief note - it is an authoritative record so faithful that the original conversation adds no value.
 
@@ -11,6 +14,7 @@ Yet be LEAN. Strip away the noise: failed attempts that led nowhere, verbose too
 
 TOOL CONTENT
 Do not copy raw tool payloads, skill contents, task results, or todo lists verbatim into the summary.
+If a tool output or argument in the range was already removed by \`dcp_prune\`, capture the outcome from surrounding assistant text rather than mentioning the prune placeholder.
 For workflow tools, preserve only the materially relevant outcome, decision, or state change.
 For \`get_feedback\` and \`check_interrupts\`, preserve the user-authored request, approval, correction, or constraint as user intent.
 

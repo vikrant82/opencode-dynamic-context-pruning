@@ -6,7 +6,7 @@ import {
     isFilePathProtected,
     isToolNameProtected,
 } from "../protected-patterns"
-import { getTotalToolTokens } from "../token-utils"
+import { commitDefaultToolPrunes } from "../state/utils"
 
 /**
  * Purge Errors strategy - prunes tool inputs for tools that errored
@@ -77,11 +77,7 @@ export const purgeErrors = (
     }
 
     if (newPruneIds.length > 0) {
-        state.stats.totalPruneTokens += getTotalToolTokens(state, newPruneIds)
-        for (const id of newPruneIds) {
-            const entry = state.toolParameters.get(id)
-            state.prune.tools.set(id, entry?.tokenCount ?? 0)
-        }
+        commitDefaultToolPrunes(state, messages, newPruneIds)
         logger.debug(
             `Marked ${newPruneIds.length} error tool calls for pruning (older than ${turnThreshold} turns)`,
         )

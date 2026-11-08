@@ -42,7 +42,7 @@
             "additionalProperties": false,
             "properties": {
                 "enabled": { "type": "boolean", "default": false },
-                "permission": { "type": "string", "enum": ["ask", "deny"], "default": "ask" },
+                "permission": { "type": "string", "enum": ["ask", "allow", "deny"], "default": "ask" },
                 "nudge": {
                     "type": "object",
                     "additionalProperties": false,
@@ -168,6 +168,10 @@
                     "enum": ["range", "message"],
                     "default": "range",
                     "description": "Compression mode. 'range' compresses spans into block summaries, 'message' compresses individual raw messages."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override ('provider/model') used for /dcp-compress command turns and /dcp-compress topics --llm."
                 },
                 "permission": {
                     "type": "string",

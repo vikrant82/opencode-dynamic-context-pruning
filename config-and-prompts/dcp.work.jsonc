@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Opencode-DCP/opencode-dynamic-context-pruning/master/dcp.schema.json",
+  "prune": {
+    "enabled": true,
+    "permission": "allow",
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 200000,
+      "minSavingsRatio": 0.20,
+      "growthTokens": 50000,
+      "olderThan": 1,
+      "tools": ["*"]
+    }
+  }
+}

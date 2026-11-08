@@ -1,7 +1,11 @@
 export const MANUAL_MODE_SYSTEM_EXTENSION = `
-Manual mode is active. Context compression requires explicit user approval.
+Manual compression mode is active. The \`compress\` tool requires the explicit manual trigger.
 
-Do not call the \`compress\` tool on your own — autonomous calls are blocked. If you believe context needs compression, say so in one short line and suggest the user run \`/dcp-compress\`.
+Do not call the \`compress\` tool on your own — autonomous calls are blocked.
+
+Do not proactively recommend compression, ask for compression approval, or suggest \`/dcp-compress\`. Context pressure and DCP pruning opportunities do not authorize compression.
+
+If \`dcp_prune\` is available, it is separate from manual compression. For pruning opportunities or stale tool payloads, load the \`dcp-pruning\` skill and use \`dcp_prune\` according to its configured permission mode; do not substitute \`compress\`.
 
 When a user message contains \`<compress triggered manually>\`, call the \`compress\` tool immediately and follow the instructions in that message.
 `

@@ -64,19 +64,28 @@ export const checkSession = async (
     return state
 }
 
+/** Create isolated mutable session state with empty marks and finite signed counters. No I/O. */
 export function createSessionState(): SessionState {
     return {
+        pruneEpisode: undefined,
         sessionId: null,
         isSubAgent: false,
         manualMode: false,
         compressPermission: undefined,
         pendingManualTrigger: null,
         prune: {
+            pendingToolTokens: 0,
+            pendingDefaultToolIds: new Set<string>(),
+            pendingArgumentToolIds: new Set<string>(),
             tools: new Map<string, number>(),
+            toolArguments: new Map<string, number>(),
+            netToolIds: new Set<string>(),
             reasoning: new Map<string, number>(),
             messages: createPruneMessagesState(),
             explicitTools: new Set<string>(),
+            explicitToolArguments: new Set<string>(),
             notifiedToolIds: new Set<string>(),
+            notifiedArgumentIds: new Set<string>(),
             batches: [],
             preview: null,
         },
@@ -88,6 +97,10 @@ export function createSessionState(): SessionState {
         stats: {
             pruneTokenCounter: 0,
             totalPruneTokens: 0,
+            accountingVersion: 2,
+            toolDefaultPruneTokens: 0,
+            toolArgumentPruneTokens: 0,
+            hasLegacyEstimates: false,
         },
         compressionTiming: {
             startsByCallId: new Map<string, number>(),
@@ -105,9 +118,17 @@ export function createSessionState(): SessionState {
         currentTurn: 0,
         modelContextLimit: undefined,
         systemPromptTokens: undefined,
+        rawSystemPromptTokens: undefined,
+        rawSystemPromptBreakdown: undefined,
+        rawToolSchemaGroups: undefined,
     }
 }
 
+/**
+ * Synchronously discard pruning/session metadata before reuse for another session.
+ * Callers serialize access; cumulative history belongs only to the old session.
+ * No persistence or I/O errors are raised.
+ */
 export function resetSessionState(state: SessionState): void {
     state.pruneEpisode = undefined
     state.sessionId = null
@@ -116,11 +137,18 @@ export function resetSessionState(state: SessionState): void {
     state.compressPermission = undefined
     state.pendingManualTrigger = null
     state.prune = {
+        pendingToolTokens: 0,
+        pendingDefaultToolIds: new Set<string>(),
+        pendingArgumentToolIds: new Set<string>(),
         tools: new Map<string, number>(),
+        toolArguments: new Map<string, number>(),
+        netToolIds: new Set<string>(),
         reasoning: new Map<string, number>(),
         messages: createPruneMessagesState(),
         explicitTools: new Set<string>(),
+        explicitToolArguments: new Set<string>(),
         notifiedToolIds: new Set<string>(),
+        notifiedArgumentIds: new Set<string>(),
         batches: [],
         preview: null,
     }
@@ -132,6 +160,10 @@ export function resetSessionState(state: SessionState): void {
     state.stats = {
         pruneTokenCounter: 0,
         totalPruneTokens: 0,
+        accountingVersion: 2,
+        toolDefaultPruneTokens: 0,
+        toolArgumentPruneTokens: 0,
+        hasLegacyEstimates: false,
     }
     state.toolParameters.clear()
     state.subAgentResultCache.clear()
@@ -145,6 +177,9 @@ export function resetSessionState(state: SessionState): void {
     state.currentTurn = 0
     state.modelContextLimit = undefined
     state.systemPromptTokens = undefined
+    state.rawSystemPromptTokens = undefined
+    state.rawSystemPromptBreakdown = undefined
+    state.rawToolSchemaGroups = undefined
 }
 
 export async function ensureSessionInitialized(
@@ -184,9 +219,16 @@ export async function ensureSessionInitialized(
     }
 
     state.prune.tools = loadPruneMap(persisted.prune.tools)
+    state.prune.pendingToolTokens = persisted.prune.pendingToolTokens ?? 0
+    state.prune.pendingDefaultToolIds = new Set(persisted.prune.pendingDefaultToolIds ?? [])
+    state.prune.pendingArgumentToolIds = new Set(persisted.prune.pendingArgumentToolIds ?? [])
+    state.prune.toolArguments = loadPruneMap(persisted.prune.toolArguments)
+    state.prune.netToolIds = new Set(persisted.prune.netToolIds ?? [])
     state.prune.reasoning = loadPruneMap(persisted.prune.reasoning)
     state.prune.explicitTools = new Set(persisted.prune.explicitTools ?? [])
+    state.prune.explicitToolArguments = new Set(persisted.prune.explicitToolArguments ?? [])
     state.prune.notifiedToolIds = new Set(persisted.prune.notifiedToolIds ?? [])
+    state.prune.notifiedArgumentIds = new Set(persisted.prune.notifiedArgumentIds ?? [])
     state.prune.batches = Array.isArray(persisted.prune.batches) ? persisted.prune.batches : []
     state.prune.preview = persisted.prune.preview ?? null
     state.prune.messages = loadPruneMessagesState(persisted.prune.messages)
@@ -201,9 +243,40 @@ export async function ensureSessionInitialized(
     state.nudges.iterationNudgeAnchors = new Set<string>(
         persisted.nudges.iterationNudgeAnchors || [],
     )
-    state.stats = {
-        pruneTokenCounter: persisted.stats?.pruneTokenCounter || 0,
-        totalPruneTokens: persisted.stats?.totalPruneTokens || 0,
+    state.stats = { ...persisted.stats }
+    if (
+        typeof persisted.rawSystemPromptTokens === "number" &&
+        Number.isFinite(persisted.rawSystemPromptTokens) &&
+        persisted.rawSystemPromptTokens > 0
+    ) {
+        state.rawSystemPromptTokens = persisted.rawSystemPromptTokens
+    }
+    if (
+        persisted.rawSystemPromptBreakdown &&
+        typeof persisted.rawSystemPromptBreakdown === "object"
+    ) {
+        const b = persisted.rawSystemPromptBreakdown
+        if (
+            typeof b.instructions === "number" &&
+            typeof b.agentAndEnv === "number" &&
+            typeof b.dcpPrompt === "number"
+        ) {
+            state.rawSystemPromptBreakdown = {
+                instructions: Math.max(0, b.instructions),
+                agentAndEnv: Math.max(0, b.agentAndEnv),
+                dcpPrompt: Math.max(0, b.dcpPrompt),
+            }
+        }
+    }
+    if (Array.isArray(persisted.rawToolSchemaGroups) && persisted.rawToolSchemaGroups.length > 0) {
+        state.rawToolSchemaGroups = persisted.rawToolSchemaGroups.filter(
+            (g) =>
+                g &&
+                typeof g.label === "string" &&
+                typeof g.tokens === "number" &&
+                Number.isFinite(g.tokens) &&
+                g.tokens >= 0,
+        )
     }
 
     const applied = applyPendingCompressionDurations(state)

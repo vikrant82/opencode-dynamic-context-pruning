@@ -1,0 +1,31 @@
+{
+  "componentId": "07",
+  "name": "07-opencode-dcp",
+  "packageName": "@vikrant82/opencode-dcp",
+  "targetOpenCodeVersion": "2.1.4",
+  "pinnedSourceCommit": "74f8d4860f49c563909e6b039b0cc8b454ebce72",
+  "sourceSnapshot": "/Users/chauv/.local/share/opencode-v2-pilot/2.1.4/plugins/07-opencode-dcp-r2",
+  "entrypoints": {
+    "server": "./dist/server.js",
+    "tui": "./dist/tui.js"
+  },
+  "verbatimDirectories": [
+    "lib",
+    "tests",
+    "config-and-prompts",
+    "dcp.schema.json",
+    "index.ts"
+  ],
+  "adaptedFiles": [
+    "src/server.ts",
+    "src/tui.tsx",
+    "src/v2-adapter.ts",
+    "src/toast-bus.ts",
+    "src/index.ts",
+    "src/compat/opencode-ai-plugin.ts",
+    "src/compat/opencode-ai-plugin-tui.ts",
+    "src/compat/opencode-ai-sdk-v2.ts",
+    "test/v2-port.test.ts"
+  ],
+  "activated": false
+}

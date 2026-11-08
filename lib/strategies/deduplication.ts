@@ -2,11 +2,12 @@ import { PluginConfig } from "../config"
 import { Logger } from "../logger"
 import type { SessionState, WithParts } from "../state"
 import {
+    canonicalizeToolName,
     getFilePathsFromParameters,
     isFilePathProtected,
     isToolNameProtected,
 } from "../protected-patterns"
-import { getTotalToolTokens } from "../token-utils"
+import { commitDefaultToolPrunes } from "../state/utils"
 
 /**
  * Deduplication strategy - prunes older tool calls that have identical
@@ -83,24 +84,20 @@ export const deduplicate = (
         }
     }
 
-    state.stats.totalPruneTokens += getTotalToolTokens(state, newPruneIds)
-
     if (newPruneIds.length > 0) {
-        for (const id of newPruneIds) {
-            const entry = state.toolParameters.get(id)
-            state.prune.tools.set(id, entry?.tokenCount ?? 0)
-        }
+        commitDefaultToolPrunes(state, messages, newPruneIds)
         logger.debug(`Marked ${newPruneIds.length} duplicate tool calls for pruning`)
     }
 }
 
 function createToolSignature(tool: string, parameters?: any): string {
+    const canonicalTool = canonicalizeToolName(tool)
     if (!parameters) {
-        return tool
+        return canonicalTool
     }
     const normalized = normalizeParameters(parameters)
     const sorted = sortObjectKeys(normalized)
-    return `${tool}::${JSON.stringify(sorted)}`
+    return `${canonicalTool}::${JSON.stringify(sorted)}`
 }
 
 function normalizeParameters(params: any): any {

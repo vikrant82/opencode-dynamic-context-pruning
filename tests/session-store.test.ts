@@ -1,11 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { tmpdir } from "node:os"
 import { SessionStateStore } from "../lib/state"
 import {
     createChatMessageTransformHandler,
     createSystemPromptHandler,
     createEventHandler,
 } from "../lib/hooks"
+import { renderSystemPrompt } from "../lib/prompts"
+import { buildProtectedToolsExtension } from "../lib/prompts/extensions/system"
+import { PromptStore } from "../lib/prompts/store"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
 
 function messages(sessionID: string): any[] {
@@ -31,6 +35,14 @@ function messages(sessionID: string): any[] {
             parts: [{ type: "text", text: "answer" }],
         },
     ]
+}
+
+function createSystemPromptFixture(config = buildPruneConfig()) {
+    const logger = testLogger()
+    const store = new SessionStateStore()
+    const prompts = new PromptStore(logger, tmpdir())
+    const handler = createSystemPromptHandler(store, logger, config, prompts)
+    return { config, handler, prompts, store }
 }
 
 function makeTransform(store: SessionStateStore, delays?: Record<string, number>) {
@@ -141,6 +153,90 @@ test("parent aliases and result cache survive child transforms; system hook sele
     assert.equal(store.peek("child")?.modelContextLimit, undefined)
 })
 
+test("configured manual mode injects manual-mode system prompt into empty and populated host system arrays without a session ID", async () => {
+    const config = buildPruneConfig()
+    config.manualMode.enabled = true
+    const { handler, prompts } = createSystemPromptFixture(config)
+    const expectedDcpPrompt = renderSystemPrompt(
+        prompts.getRuntimePrompts(),
+        buildProtectedToolsExtension(config.compress.protectedTools),
+        true,
+    )
+
+    const emptyOutput = { system: [] as string[] }
+    await handler({ model: { limit: { context: 123 } } }, emptyOutput)
+    assert.deepEqual(emptyOutput.system, [expectedDcpPrompt])
+    assert.match(expectedDcpPrompt, /Manual compression mode is active\./)
+    assert.doesNotMatch(expectedDcpPrompt, /COMPRESS WHEN/)
+    assert.doesNotMatch(expectedDcpPrompt, /Manage context continuously/)
+
+    const hostSystem = ["host system instruction", "provider-specific system instruction"]
+    const populatedOutput = { system: [...hostSystem] }
+    await handler({ model: { limit: { context: 123 } } }, populatedOutput)
+    assert.deepEqual(populatedOutput.system, [
+        hostSystem[0],
+        `${hostSystem[1]}\n\n${expectedDcpPrompt}`,
+    ])
+})
+
+test("initialized manual session overrides config off, caches model context, and appends manual-mode extension", async () => {
+    const config = buildPruneConfig()
+    config.manualMode.enabled = false
+    config.compress.protectedTools = ["task"]
+    const { handler, prompts, store } = createSystemPromptFixture(config)
+    const sessionID = "manual-session"
+    const state = await store.ensureInitialized(sessionID, async (sessionState) => {
+        sessionState.sessionId = sessionID
+        sessionState.manualMode = "active"
+    })
+    const hostSystem = ["host system instruction", "provider-specific system instruction"]
+    const output = { system: [...hostSystem] }
+    const expectedDcpPrompt = renderSystemPrompt(
+        prompts.getRuntimePrompts(),
+        buildProtectedToolsExtension(config.compress.protectedTools),
+        true,
+    )
+
+    await handler({ sessionID, model: { limit: { context: 200_000 } } }, output)
+
+    assert.deepEqual(output.system, [hostSystem[0], `${hostSystem[1]}\n\n${expectedDcpPrompt}`])
+    assert.match(expectedDcpPrompt, /Manual compression mode is active\./)
+    assert.match(expectedDcpPrompt, /The following tools are environment-managed: `task`\./)
+    assert.doesNotMatch(expectedDcpPrompt, /THE PHILOSOPHY OF COMPRESS/)
+    assert.doesNotMatch(expectedDcpPrompt, /COMPRESS WHEN/)
+    assert.doesNotMatch(expectedDcpPrompt, /Manage context continuously/)
+    assert.equal(state.modelContextLimit, 200_000)
+})
+
+test("initialized manual-off session keeps normal base and protected-tool injection despite config on", async () => {
+    const config = buildPruneConfig()
+    config.manualMode.enabled = true
+    config.compress.protectedTools = ["task"]
+    const { handler, prompts, store } = createSystemPromptFixture(config)
+    const sessionID = "manual-off-session"
+    await store.ensureInitialized(sessionID, async (sessionState) => {
+        sessionState.sessionId = sessionID
+        sessionState.manualMode = false
+    })
+
+    const hostSystem = ["host system instruction", "provider-specific system instruction"]
+    const output = { system: [...hostSystem] }
+    const expectedDcpPrompt = renderSystemPrompt(
+        prompts.getRuntimePrompts(),
+        buildProtectedToolsExtension(config.compress.protectedTools),
+        false,
+    )
+
+    await handler({ sessionID, model: { limit: { context: 200_000 } } }, output)
+
+    assert.deepEqual(output.system, [hostSystem[0], `${hostSystem[1]}\n\n${expectedDcpPrompt}`])
+    assert.match(expectedDcpPrompt, /COMPRESS WHEN/)
+    assert.match(expectedDcpPrompt, /Manage context continuously/)
+    assert.match(expectedDcpPrompt, /Evaluate conversation signal-to-noise REGULARLY/)
+    assert.match(expectedDcpPrompt, /The following tools are environment-managed: `task`\./)
+    assert.doesNotMatch(expectedDcpPrompt, /Manual compression mode is active\./)
+})
+
 test("first compaction appended after a non-compacted transform resets state", async () => {
     const store = new SessionStateStore()
     const messages_ = messages("parent")
@@ -186,8 +282,10 @@ test("first compaction appended after a non-compacted transform resets state", a
     assert.equal(state.messageIds.byRawId.has("stale"), false)
 })
 
-test("uninitialized event-created state uses system hook config defaults", async () => {
-    const store = new SessionStateStore()
+test("uninitialized event-created state honors manual config and appends manual-mode prompt without marking initialized", async () => {
+    const config = buildPruneConfig()
+    config.manualMode.enabled = true
+    const { handler: system, prompts, store } = createSystemPromptFixture(config)
     const eventHandler = createEventHandler(store, testLogger())
     await eventHandler({
         event: {
@@ -205,19 +303,78 @@ test("uninitialized event-created state uses system hook config defaults", async
     assert.ok(store.peek("event-session"))
     assert.equal(store.peekInitialized("event-session"), undefined)
 
-    const config = buildPruneConfig()
-    config.manualMode.enabled = true
-    const system = createSystemPromptHandler(store, testLogger(), config, {
-        reload() {},
-        getRuntimePrompts: () => ({
-            manualExtension: "MANUAL SENTENCE",
-            subagentExtension: "",
-            system: "",
-        }),
-    } as any)
-    const output = { system: [] as string[] }
+    const hostSystem = ["host system instruction", "provider-specific system instruction"]
+    const output = { system: [...hostSystem] }
+    const expectedDcpPrompt = renderSystemPrompt(
+        prompts.getRuntimePrompts(),
+        buildProtectedToolsExtension(config.compress.protectedTools),
+        true,
+    )
     await system({ sessionID: "event-session", model: { limit: { context: 100 } } }, output)
-    assert.match(output.system.join("\n"), /MANUAL SENTENCE/)
+    assert.deepEqual(output.system, [hostSystem[0], `${hostSystem[1]}\n\n${expectedDcpPrompt}`])
+    assert.equal(store.peekInitialized("event-session"), undefined)
+})
+
+test("system hook refreshes persisted manual mode and transform suppresses compression cues only when manualMode is active", async () => {
+    const { saveManualModeSetting } = await import("../lib/state")
+    const logger = testLogger()
+    const config = buildPruneConfig()
+    config.manualMode.enabled = false
+    config.compress.mode = "message"
+    const store = new SessionStateStore()
+    const prompts = new PromptStore(logger, tmpdir())
+    const sessionID = `persisted-manual-${process.pid}-${Date.now()}`
+
+    await saveManualModeSetting(sessionID, true, logger)
+
+    const client = {
+        session: {
+            get: async () => ({ data: { parentID: null } }),
+            messages: async () => ({ data: messages(sessionID) }),
+        },
+    }
+    const system = createSystemPromptHandler(store, logger, config, prompts, client)
+    const sysOut = { system: ["base"] }
+    await system({ sessionID, model: { limit: { context: 120_000 } } }, sysOut)
+    assert.equal(store.peekInitialized(sessionID)?.manualMode, "active")
+    assert.match(sysOut.system[0]!, /Manual compression mode is active\./)
+    assert.doesNotMatch(sysOut.system[0]!, /THE PHILOSOPHY OF COMPRESS/)
+    assert.doesNotMatch(sysOut.system[0]!, /COMPRESS WHEN/)
+    assert.doesNotMatch(sysOut.system[0]!, /Manage context continuously/)
+
+    // Transform while manualMode === "active" omits <dcp-message-id> and priority= cues
+    const transform = createChatMessageTransformHandler(
+        client,
+        store,
+        logger,
+        config,
+        prompts,
+        { global: undefined, agents: {} },
+        tmpdir(),
+    )
+    const activeMsgs = messages(sessionID)
+    await transform({}, { messages: activeMsgs })
+    assert.doesNotMatch((activeMsgs[0].parts[0] as any).text, /<dcp-message-id>/)
+    assert.doesNotMatch((activeMsgs[0].parts[0] as any).text, /priority=/)
+
+    // When manualMode === "compress-pending", transform injects <dcp-message-id> and priority= cues
+    store.peekInitialized(sessionID)!.manualMode = "compress-pending"
+    const pendingMsgs = messages(sessionID)
+    await transform({}, { messages: pendingMsgs })
+    assert.match(
+        (pendingMsgs[0].parts[0] as any).text,
+        /<dcp-message-id priority="low">m0001<\/dcp-message-id>/,
+    )
+
+    // Persisted manual off refreshes initialized state on next system hook call
+    await saveManualModeSetting(sessionID, false, logger)
+    store.peekInitialized(sessionID)!.manualMode = "active"
+    const sysOutOff = { system: ["base"] }
+    await system({ sessionID, model: { limit: { context: 120_000 } } }, sysOutOff)
+    assert.equal(store.peekInitialized(sessionID)?.manualMode, false)
+    assert.doesNotMatch(sysOutOff.system[0]!, /Manual compression mode is active\./)
+    assert.match(sysOutOff.system[0]!, /COMPRESS WHEN/)
+    assert.match(sysOutOff.system[0]!, /Manage context continuously/)
 })
 
 test("crossing concurrent initialization keeps parent aliases independent of child lookup", async () => {

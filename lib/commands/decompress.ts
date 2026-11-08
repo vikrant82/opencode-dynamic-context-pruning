@@ -1,4 +1,5 @@
 import type { Logger } from "../logger"
+import { adjustOtherPruneTokens } from "../prune-accounting"
 import type { CompressionBlock, PruneMessagesState, SessionState, WithParts } from "../state"
 import { syncCompressionBlocks } from "../messages"
 import { parseBlockRef } from "../message-ids"
@@ -249,7 +250,10 @@ export async function handleDecompressCommand(ctx: DecompressCommandContext): Pr
         }
     }
 
-    state.stats.totalPruneTokens = Math.max(0, state.stats.totalPruneTokens - restoredTokens)
+    // This command historically updates cumulative estimates only, not pending notifications.
+    const pendingCounter = state.stats.pruneTokenCounter
+    adjustOtherPruneTokens(state, -restoredTokens, true)
+    state.stats.pruneTokenCounter = pendingCounter
 
     const reactivatedBlockIds = Array.from(messagesState.activeBlockIds)
         .filter((blockId) => !activeBlockIdsBefore.has(blockId))

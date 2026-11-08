@@ -1,5 +1,6 @@
 import type { Logger } from "../../logger"
 import type { SessionState, WithParts } from "../../state"
+import { isSubagentToolName } from "../../protected-patterns"
 import { filterMessages } from "../shape"
 import {
     buildSubagentResultText,
@@ -31,7 +32,7 @@ export const injectExtendedSubAgentResults = async (
         const parts = Array.isArray(message.parts) ? message.parts : []
 
         for (const part of parts) {
-            if (part.type !== "tool" || part.tool !== "task" || !part.callID) {
+            if (part.type !== "tool" || !isSubagentToolName(part.tool) || !part.callID) {
                 continue
             }
             if (state.prune.tools.has(part.callID)) {

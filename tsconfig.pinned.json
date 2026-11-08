@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@opencode-ai/plugin": ["./src/compat/opencode-ai-plugin.ts"],
+      "@opencode-ai/plugin/tui": ["./src/compat/opencode-ai-plugin-tui.ts"],
+      "@opencode-ai/sdk/v2": ["./src/compat/opencode-ai-sdk-v2.ts"],
+      "@opencode/plugin": ["/Users/chauv/vibe-tools/opencodev2/packages/plugin/src/promise/index.ts"],
+      "@opencode/plugin/*": ["/Users/chauv/vibe-tools/opencodev2/packages/plugin/src/*"],
+      "@opencode/client": ["./node_modules/@opencode/client/dist/promise/index.d.ts"],
+      "@opencode/client/service": ["./node_modules/@opencode/client/dist/promise/service.d.ts"],
+      "@opencode/client/*": ["./node_modules/@opencode/client/dist/*"],
+      "@opencode/schema": ["./node_modules/@opencode/schema/dist/index.d.ts"],
+      "@opencode/schema/*": ["./node_modules/@opencode/schema/dist/*"],
+      "@opencode/ai": ["./node_modules/@opencode/ai/dist/index.d.ts"],
+      "@opencode/ai/*": ["./node_modules/@opencode/ai/dist/*"],
+      "@opencode/theme/tui": ["./node_modules/@opencode/theme/dist/tui/index.d.ts"],
+      "@ai-sdk/provider": ["./node_modules/@ai-sdk/provider/dist/index.d.ts"],
+      "effect": ["./node_modules/effect/dist/index.d.ts"],
+      "effect/*": ["./node_modules/effect/dist/*"],
+      "solid-js": ["./node_modules/solid-js/types/index.d.ts"],
+      "solid-js/*": ["./node_modules/solid-js/*"],
+      "@opentui/core": ["./node_modules/@opentui/core/index.d.ts"],
+      "@opentui/solid": ["./node_modules/@opentui/solid/index.d.ts"]
+    }
+  }
+}

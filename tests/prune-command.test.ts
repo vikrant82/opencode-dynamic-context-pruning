@@ -1,14 +1,53 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { addTool, buildPruneConfig, buildState, fakeClient, testLogger } from "./prune-helpers"
-import { handlePruneCommand, parsePruneArgs } from "../lib/commands/prune"
-import type { WithParts } from "../lib/state"
+import {
+    addTool as addCachedTool,
+    buildPruneConfig,
+    buildState,
+    fakeClient,
+    testLogger,
+} from "./prune-helpers"
+import { handlePruneCommand, handleUnpruneCommand, parsePruneArgs } from "../lib/commands/prune"
+import {
+    createSessionState,
+    ensureSessionInitialized,
+    type WithParts,
+    type SessionState,
+} from "../lib/state"
+import { countTokens } from "../lib/token-utils"
+import { prune, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
 import { loadSessionState } from "../lib/state/persistence"
 
 const noMessages: WithParts[] = []
+const histories = new WeakMap<SessionState, WithParts[]>()
+const FIXTURE_NET =
+    countTokens("{} fixture output") - countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
+
+function addTool(...args: Parameters<typeof addCachedTool>): void {
+    addCachedTool(...args)
+    const [state, id, tool, opts] = args
+    histories.get(state)!.push({
+        info: { id: `msg_${id}`, role: "assistant", time: { created: 1 } },
+        parts: [
+            {
+                type: "tool",
+                callID: id,
+                tool,
+                state: {
+                    status: opts.status ?? "completed",
+                    input: opts.parameters ?? {},
+                    output: "fixture output",
+                    time: { start: 1, end: 2 },
+                },
+            },
+        ],
+    } as WithParts)
+}
 
 function makeCtx(args: string[], opts?: { currentTurn?: number; protectedTools?: string[] }) {
     const state = buildState(opts?.currentTurn ?? 200)
+    const messages: WithParts[] = []
+    histories.set(state, messages)
     const sent: string[] = []
     return {
         sent,
@@ -18,7 +57,7 @@ function makeCtx(args: string[], opts?: { currentTurn?: number; protectedTools?:
             config: buildPruneConfig({ protectedTools: opts?.protectedTools }),
             logger: testLogger(),
             sessionId: state.sessionId!,
-            messages: noMessages,
+            messages,
             args,
             workingDirectory: "/tmp",
         },
@@ -45,6 +84,604 @@ test("parsePruneArgs: valid full invocation", () => {
     assert.equal(parsed.olderThan, 150)
     assert.deepEqual(parsed.toolGlobs, ["serena_*", "codebase-memory-*"])
     assert.equal(parsed.dryRun, true)
+})
+
+test("whole-argument modifier defaults off and all requires explicit opt-in", async () => {
+    assert.equal(parsePruneArgs(["--older-than", "1"]).toolArguments, false)
+    assert.equal(parsePruneArgs(["--older-than", "1", "--tool-arguments"]).toolArguments, true)
+    const plain = makeCtx(["all"])
+    addTool(plain.ctx.state, "call", "bash", { turn: 1, parameters: { nested: [1, false] } })
+    await handlePruneCommand(plain.ctx)
+    assert.equal(plain.ctx.state.prune.toolArguments.size, 0)
+    const opted = makeCtx(["all", "--tool-arguments"])
+    addTool(opted.ctx.state, "call", "bash", { turn: 1, parameters: { nested: [1, false] } })
+    await handlePruneCommand(opted.ctx)
+    assert.deepEqual([...opted.ctx.state.prune.toolArguments.keys()], ["call"])
+    assert.deepEqual(opted.ctx.state.prune.batches[0].argumentToolIds, ["call"])
+    assert.equal(opted.ctx.state.prune.batches[0].accountingVersion, 2)
+    await handleUnpruneCommand({ ...opted.ctx, args: ["--all"] })
+    assert.equal(opted.ctx.state.prune.tools.size, 0)
+    assert.equal(opted.ctx.state.prune.toolArguments.size, 0)
+    assert.equal(opted.ctx.state.stats.totalPruneTokens, 0)
+})
+
+for (const args of [
+    ["all"],
+    ["all", "--tool-arguments"],
+    ["all", "--tool-arguments", "--tools", "task"],
+]) {
+    test(`slash shorthand preserves task components: ${args.join(" ")}`, async () => {
+        const { ctx } = makeReasoningCtx(args)
+        addTool(ctx.state, "worker", "task", {
+            turn: 1,
+            tokenCount: 900,
+            parameters: { prompt: "brief" },
+        })
+        addTool(ctx.state, "regular", "bash", {
+            turn: 1,
+            tokenCount: 100,
+            parameters: { command: "check" },
+        })
+        const source = structuredClone(ctx.messages)
+        await handlePruneCommand(ctx)
+        assert.equal(ctx.state.prune.tools.has("worker"), false)
+        assert.equal(ctx.state.prune.toolArguments.has("worker"), false)
+        assert.deepEqual([...ctx.state.prune.reasoning.keys()], ["r_old"])
+        const outbound = structuredClone(ctx.messages)
+        prune(ctx.state, ctx.logger, ctx.config, outbound)
+        assert.deepEqual(outbound[3], source[3])
+        assert.deepEqual(ctx.messages, source)
+    })
+}
+
+test("explicit non-all task selection can remove both components", async () => {
+    const { ctx } = makeCtx(["--older-than", "1", "--tools", "task", "--tool-arguments"])
+    addTool(ctx.state, "worker", "task", { turn: 1, parameters: { prompt: "brief" } })
+    addTool(ctx.state, "regular", "bash", { turn: 1, parameters: { command: "keep" } })
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.batches[0].toolIds, ["worker"])
+    assert.deepEqual(ctx.state.prune.batches[0].argumentToolIds, ["worker"])
+    const outbound = structuredClone(ctx.messages)
+    prune(ctx.state, ctx.logger, ctx.config, outbound)
+    assert.deepEqual((outbound[0].parts[0] as any).state.input, {})
+    assert.equal((outbound[0].parts[0] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.deepEqual(outbound[1], ctx.messages[1])
+})
+
+test("global output skip allows independently selected reasoning without tool charges", async () => {
+    const { ctx } = makeReasoningCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "*",
+        "--skip-tool-outputs",
+        "--reasoning",
+    ])
+    addTool(ctx.state, "worker", "task", { turn: 1, parameters: { prompt: "brief" } })
+    const before = structuredClone(ctx.state.stats)
+    await handlePruneCommand(ctx)
+    assert.deepEqual([...ctx.state.prune.reasoning.keys()], ["r_old"])
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    assert.deepEqual(ctx.state.prune.batches, [])
+    assert.deepEqual(ctx.state.stats, before)
+})
+
+for (const selector of [["--indexes", "1,2"], ["--top-2"]]) {
+    test(`indexed apply intentionally omits tasks without replacing saved IDs: ${selector.join(" ")}`, async () => {
+        const { ctx } = makeCtx([
+            "--older-than",
+            "1",
+            "--tools",
+            "*",
+            "--tool-arguments",
+            "--dry-run",
+        ])
+        addTool(ctx.state, "worker", "task", {
+            turn: 1,
+            tokenCount: 900,
+            parameters: { prompt: "brief" },
+        })
+        addTool(ctx.state, "saved", "bash", {
+            turn: 1,
+            tokenCount: 100,
+            parameters: { command: "saved" },
+        })
+        await handlePruneCommand(ctx)
+        assert.deepEqual(ctx.state.prune.preview?.groups, [
+            { tool: "task", ids: ["worker"] },
+            { tool: "bash", ids: ["saved"] },
+        ])
+        addTool(ctx.state, "unseen", "bash", {
+            turn: 1,
+            tokenCount: 9999,
+            parameters: { command: "unseen" },
+        })
+        const source = structuredClone(ctx.messages)
+        ctx.args = ["--older-than", "1", ...selector, "--skip-subagents"]
+        await handlePruneCommand(ctx)
+        assert.deepEqual([...ctx.state.prune.tools.keys()], ["saved"])
+        assert.deepEqual([...ctx.state.prune.toolArguments.keys()], [])
+        assert.deepEqual(ctx.state.prune.batches[0].toolIds, ["saved"])
+        assert.deepEqual(ctx.state.prune.batches[0].argumentToolIds, [])
+        const outbound = structuredClone(ctx.messages)
+        prune(ctx.state, ctx.logger, ctx.config, outbound)
+        assert.deepEqual(outbound[0], source[0])
+        assert.deepEqual((outbound[1].parts[0] as any).state.input, { command: "saved" })
+        assert.equal((outbound[1].parts[0] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+        assert.deepEqual(outbound[2], source[2])
+        assert.deepEqual(ctx.messages, source)
+    })
+}
+
+test("indexed apply can intentionally exclude its entire snapshot without a batch or charges", async () => {
+    const { ctx, sent } = makeCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "task",
+        "--tool-arguments",
+        "--dry-run",
+    ])
+    addTool(ctx.state, "worker", "task", { turn: 1, parameters: { prompt: "brief" } })
+    await handlePruneCommand(ctx)
+    const before = structuredClone(ctx.state.stats)
+    ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments", "--skip-subagents"]
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.batches, [])
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    assert.deepEqual(ctx.state.stats, before)
+    assert.match(sent.at(-1)!, /Nothing to prune/)
+    assert.doesNotMatch(sent.at(-1)!, /no longer fully eligible/)
+})
+
+test("indexed apply uses its own component skips rather than inheriting preview flags", async () => {
+    const { ctx } = makeCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "task",
+        "--tool-arguments",
+        "--skip-subagents-inputs",
+        "--dry-run",
+    ])
+    addTool(ctx.state, "worker", "task", { turn: 1, parameters: { prompt: "brief" } })
+    await handlePruneCommand(ctx)
+    ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments"]
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.batches[0].toolIds, ["worker"])
+    assert.deepEqual(ctx.state.prune.batches[0].argumentToolIds, ["worker"])
+})
+
+test("arguments-only preview does not authorize arguments or persist output skipping on indexed apply", async () => {
+    const { ctx } = makeCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "task",
+        "--tool-arguments",
+        "--skip-tool-outputs",
+        "--dry-run",
+    ])
+    addTool(ctx.state, "worker", "task", { turn: 1, parameters: { prompt: "brief" } })
+    await handlePruneCommand(ctx)
+    ctx.args = ["--older-than", "1", "--indexes", "1"]
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.batches[0].toolIds, ["worker"])
+    assert.deepEqual(ctx.state.prune.batches[0].argumentToolIds, [])
+    const outbound = structuredClone(ctx.messages)
+    prune(ctx.state, ctx.logger, ctx.config, outbound)
+    assert.deepEqual((outbound[0].parts[0] as any).state.input, { prompt: "brief" })
+    assert.equal((outbound[0].parts[0] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+})
+
+test("omitting preview skips cannot expand indexed apply beyond the saved ordinary IDs", async () => {
+    const { ctx } = makeCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "*",
+        "--tool-arguments",
+        "--skip-subagents",
+        "--dry-run",
+    ])
+    addTool(ctx.state, "worker", "task", {
+        turn: 1,
+        tokenCount: 900,
+        parameters: { prompt: "brief" },
+    })
+    addTool(ctx.state, "saved", "bash", {
+        turn: 1,
+        tokenCount: 100,
+        parameters: { command: "saved" },
+    })
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.preview?.groups, [{ tool: "bash", ids: ["saved"] }])
+    ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments"]
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.batches[0].toolIds, ["saved"])
+    assert.deepEqual(ctx.state.prune.batches[0].argumentToolIds, ["saved"])
+    assert.equal(ctx.state.prune.tools.has("worker"), false)
+    assert.equal(ctx.state.prune.toolArguments.has("worker"), false)
+})
+
+for (const flag of ["--skip-subagents-inputs", "--skip-subagents-outputs"]) {
+    test(`indexed partial task exclusion commits only its remaining component: ${flag}`, async () => {
+        const { ctx } = makeCtx([
+            "--older-than",
+            "1",
+            "--tools",
+            "task",
+            "--tool-arguments",
+            "--dry-run",
+        ])
+        addTool(ctx.state, "worker", "task", { turn: 1, parameters: { prompt: "brief" } })
+        await handlePruneCommand(ctx)
+        ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments", flag]
+        await handlePruneCommand(ctx)
+        assert.deepEqual(
+            ctx.state.prune.batches[0].toolIds,
+            flag === "--skip-subagents-inputs" ? ["worker"] : [],
+        )
+        assert.deepEqual(
+            ctx.state.prune.batches[0].argumentToolIds,
+            flag === "--skip-subagents-outputs" ? ["worker"] : [],
+        )
+    })
+}
+
+for (const stale of [
+    "missing",
+    "protected",
+    "compacted",
+    "running",
+    "too-young",
+    "already-pruned",
+    "semantic-noop",
+]) {
+    test(`task skips do not bypass genuinely stale indexed IDs: ${stale}`, async () => {
+        const { ctx, sent } = makeCtx(["--older-than", "1", "--tool-arguments", "--dry-run"])
+        addTool(ctx.state, "worker", "task", {
+            turn: 1,
+            tokenCount: 900,
+            parameters: { prompt: "brief" },
+        })
+        addTool(ctx.state, "saved", "bash", {
+            turn: 1,
+            tokenCount: 100,
+            parameters: { command: "keep" },
+        })
+        for (const message of ctx.messages) message.info.sessionID = ctx.sessionId
+        await handlePruneCommand(ctx)
+        if (stale === "missing") ctx.messages.splice(0, 1)
+        if (stale === "protected") ctx.config.commands.protectedTools = ["task"]
+        if (stale === "compacted")
+            ctx.state.prune.messages.byMessageId.set("msg_worker", {
+                tokenCount: 0,
+                allBlockIds: [1],
+                activeBlockIds: [1],
+            })
+        if (stale === "running") (ctx.messages[0].parts[0] as any).state.status = "running"
+        if (stale === "too-young")
+            ctx.state.toolParameters.get("worker")!.turn = ctx.state.currentTurn
+        if (stale === "already-pruned") {
+            ctx.state.prune.tools.set("worker", 7)
+            ctx.state.prune.toolArguments.set("worker", 3)
+        }
+        if (stale === "semantic-noop") {
+            ;(ctx.messages[0].parts[0] as any).state.input = {}
+            ;(ctx.messages[0].parts[0] as any).state.output = PRUNED_TOOL_OUTPUT_REPLACEMENT
+        }
+        const before = structuredClone(ctx.state.stats)
+        ctx.args = ["--older-than", "1", "--indexes", "1,2", "--tool-arguments", "--skip-subagents"]
+        await handlePruneCommand(ctx)
+        assert.equal(ctx.state.prune.tools.has("saved"), false)
+        assert.equal(ctx.state.prune.toolArguments.has("saved"), false)
+        assert.deepEqual(ctx.state.prune.batches, [])
+        assert.deepEqual(ctx.state.stats, before)
+        assert.match(sent.at(-1)!, /no longer fully eligible/)
+    })
+}
+
+test("argument upgrade and latest undo preserve earlier default marks and savings", async () => {
+    const { ctx, sent } = makeCtx(["--older-than", "1"])
+    addTool(ctx.state, "call", "bash", {
+        turn: 1,
+        parameters: { nested: ["large ".repeat(100), false] },
+    })
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.stats.totalPruneTokens, FIXTURE_NET)
+    ctx.args = ["--older-than", "1", "--tool-arguments"]
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.batches.length, 2)
+    assert.deepEqual(ctx.state.prune.batches[1].toolIds, [])
+    assert.deepEqual(ctx.state.prune.batches[1].argumentToolIds, ["call"])
+    assert.equal(ctx.state.prune.batches[1].defaultEstTokens, 0)
+    const expectedArguments =
+        countTokens(
+            JSON.stringify({ nested: ["large ".repeat(100), false] }) +
+                " " +
+                PRUNED_TOOL_OUTPUT_REPLACEMENT,
+        ) - countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.equal(ctx.state.prune.batches[1].argumentEstTokens, expectedArguments)
+    assert.equal(ctx.state.stats.totalPruneTokens, FIXTURE_NET + expectedArguments)
+    assert.match(
+        sent[sent.length - 1],
+        new RegExp(
+            `Default reduction: 0; additional arguments: ${expectedArguments.toLocaleString()} tokens`,
+        ),
+    )
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.batches.length, 2)
+    assert.equal(ctx.state.stats.totalPruneTokens, FIXTURE_NET + expectedArguments)
+    await handleUnpruneCommand({ ...ctx, args: [] })
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    assert.equal(ctx.state.prune.tools.get("call"), FIXTURE_NET)
+    assert.equal(ctx.state.stats.totalPruneTokens, FIXTURE_NET)
+    assert.deepEqual([...ctx.state.prune.notifiedToolIds], ["call"])
+    const outbound = structuredClone(ctx.messages)
+    prune(ctx.state, ctx.logger, ctx.config, outbound)
+    assert.deepEqual((outbound[0].parts[0] as any).state.input, {
+        nested: ["large ".repeat(100), false],
+    })
+    assert.equal((outbound[0].parts[0] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+})
+
+test("argument preview never authorizes indexed apply or expands its saved IDs", async () => {
+    const { ctx } = makeCtx(["--older-than", "1"])
+    addTool(ctx.state, "saved", "bash", { turn: 1, parameters: { value: "keep" } })
+    await handlePruneCommand(ctx)
+    ctx.args = ["--older-than", "1", "--tool-arguments", "--dry-run"]
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.preview?.toolArguments, true)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    addTool(ctx.state, "new", "bash", { turn: 1, tokenCount: 9999, parameters: { value: "keep" } })
+    ctx.args = ["--older-than", "1", "--indexes", "1"]
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    ctx.args.push("--tool-arguments")
+    await handlePruneCommand(ctx)
+    assert.deepEqual([...ctx.state.prune.toolArguments.keys()], ["saved"])
+    assert.equal(ctx.state.prune.tools.has("new"), false)
+})
+
+test("default preview reports only net removed content while rank uses cached weights", async () => {
+    const { ctx, sent } = makeCtx(["--older-than", "1", "--top-1", "--dry-run"])
+    addTool(ctx.state, "input-heavy", "read", {
+        turn: 1,
+        tokenCount: 10000,
+        parameters: { text: "retained ".repeat(1000) },
+    })
+    addTool(ctx.state, "output-heavy", "bash", { turn: 1, tokenCount: 500 })
+    const expected =
+        countTokens(JSON.stringify({ text: "retained ".repeat(1000) }) + " fixture output") -
+        countTokens(
+            JSON.stringify({ text: "retained ".repeat(1000) }) +
+                " " +
+                PRUNED_TOOL_OUTPUT_REPLACEMENT,
+        )
+    await handlePruneCommand(ctx)
+    assert.deepEqual(
+        ctx.state.prune.preview?.groups.map((g) => g.tool),
+        ["read", "bash"],
+    )
+    assert.match(sent.join("\n"), new RegExp(`read +× +1 +~${expected.toLocaleString()} tok ←`))
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.stats.totalPruneTokens, 0)
+})
+
+test("a later manual preview estimates the updated source part, not a prior request's result", async () => {
+    const { ctx, sent } = makeCtx(["--older-than", "1", "--tool-arguments", "--dry-run"])
+    const initialInput = { text: "initial" }
+    addTool(ctx.state, "call", "bash", { turn: 1, parameters: initialInput })
+    const part = ctx.messages[0].parts[0] as any
+    const estimateArguments = (input: unknown) =>
+        countTokens(JSON.stringify(input) + " " + PRUNED_TOOL_OUTPUT_REPLACEMENT) -
+        countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
+
+    await handlePruneCommand(ctx)
+    const initialEstimate = estimateArguments(initialInput)
+    assert.match(
+        sent[sent.length - 1],
+        new RegExp(`additional arguments: ${initialEstimate.toLocaleString()} tokens`),
+    )
+
+    const updatedInput = { text: "updated source content ".repeat(1200) }
+    part.state.input = updatedInput
+    await handlePruneCommand(ctx)
+    const updatedEstimate = estimateArguments(updatedInput)
+    assert.notEqual(updatedEstimate, initialEstimate)
+    assert.match(
+        sent[sent.length - 1],
+        new RegExp(`additional arguments: ${updatedEstimate.toLocaleString()} tokens`),
+    )
+    assert.deepEqual(part.state.input, updatedInput)
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+})
+
+test("argument modifier alone preserves protections and completed/error status rules", async () => {
+    const { ctx } = makeCtx(["--older-than", "1", "--tool-arguments"], {
+        protectedTools: ["skill"],
+    })
+    addTool(ctx.state, "ordinary", "bash", {
+        turn: 1,
+        parameters: { nested: [1, false, { text: "data" }] },
+    })
+    addTool(ctx.state, "failed", "read", {
+        turn: 1,
+        status: "error",
+        parameters: { count: 3, flag: false },
+    })
+    addTool(ctx.state, "question", "question", {
+        turn: 1,
+        parameters: { questions: ["keep"] },
+    })
+    addTool(ctx.state, "edit", "edit", { turn: 1, parameters: { patch: "keep" } })
+    addTool(ctx.state, "write", "write", { turn: 1, parameters: { content: "keep" } })
+    addTool(ctx.state, "protected", "skill", { turn: 1, parameters: { name: "keep" } })
+    addTool(ctx.state, "running", "bash", {
+        turn: 1,
+        status: "running",
+        parameters: { command: "keep" },
+    })
+    addTool(ctx.state, "pending", "bash", {
+        turn: 1,
+        status: "pending",
+        parameters: { command: "keep" },
+    })
+    addTool(ctx.state, "self", "dcp_prune", { turn: 1, parameters: { args: "keep" } })
+    const before = structuredClone(ctx.messages)
+    await handlePruneCommand(ctx)
+    assert.deepEqual([...ctx.state.prune.toolArguments.keys()], ["ordinary", "failed"])
+    const outbound = structuredClone(ctx.messages)
+    prune(ctx.state, ctx.logger, ctx.config, outbound)
+    assert.deepEqual((outbound[0].parts[0] as any).state.input, {})
+    assert.deepEqual((outbound[1].parts[0] as any).state.input, {})
+    assert.deepEqual(outbound.slice(2), before.slice(2))
+    assert.deepEqual(ctx.messages, before)
+})
+
+test("explicit argument globs select only matching protected tools", async () => {
+    const { ctx } = makeCtx(["--older-than", "1", "--tools", "edit", "--tool-arguments"])
+    addTool(ctx.state, "edit", "edit", { turn: 1, parameters: { patch: ["remove", false] } })
+    addTool(ctx.state, "write", "write", { turn: 1, parameters: { content: "keep" } })
+    await handlePruneCommand(ctx)
+    assert.deepEqual([...ctx.state.prune.explicitTools], ["edit"])
+    assert.deepEqual([...ctx.state.prune.explicitToolArguments], ["edit"])
+    const outbound = structuredClone(ctx.messages)
+    prune(ctx.state, ctx.logger, ctx.config, outbound)
+    assert.deepEqual((outbound[0].parts[0] as any).state.input, {})
+    assert.equal((outbound[0].parts[0] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.deepEqual(outbound[1], ctx.messages[1])
+})
+
+test("argument dry-run and invalid flagged options never commit components or counters", async () => {
+    const { ctx } = makeCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "bash",
+        "--tool-arguments",
+        "--dry-run",
+    ])
+    addTool(ctx.state, "call", "bash", {
+        turn: 1,
+        parameters: { value: "large ".repeat(100) },
+    })
+    const before = structuredClone(ctx.state.stats)
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.preview?.toolArguments, true)
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    assert.deepEqual(ctx.state.prune.batches, [])
+    assert.deepEqual(ctx.state.stats, before)
+    ctx.args = ["--older-than", "1", "--tool-arguments", "--unknown"]
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    assert.deepEqual(ctx.state.prune.batches, [])
+    assert.deepEqual(ctx.state.stats, before)
+})
+
+test("semantic zero argument upgrades remain reversible without recharging default marks", async () => {
+    const { ctx } = makeCtx(["--older-than", "1", "--tool-arguments"])
+    addTool(ctx.state, "call", "bash", { turn: 1 })
+    ;(ctx.messages[0].parts[0] as any).state.input = null
+    ctx.state.prune.tools.set("call", 12)
+    ctx.state.prune.notifiedToolIds.add("call")
+    ctx.state.stats.totalPruneTokens = 12
+    assert.equal(
+        countTokens("null " + PRUNED_TOOL_OUTPUT_REPLACEMENT),
+        countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT),
+    )
+    await handlePruneCommand(ctx)
+    assert.deepEqual(ctx.state.prune.batches[0].toolIds, [])
+    assert.deepEqual(ctx.state.prune.batches[0].argumentToolIds, ["call"])
+    assert.equal(ctx.state.prune.batches[0].estTokens, 0)
+    assert.equal(ctx.state.prune.toolArguments.has("call"), true)
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.batches.length, 1)
+    await handleUnpruneCommand({ ...ctx, args: [] })
+    assert.equal(ctx.state.prune.toolArguments.has("call"), false)
+    assert.equal(ctx.state.prune.tools.get("call"), 12)
+    assert.equal(ctx.state.stats.totalPruneTokens, 12)
+})
+
+test("restart preserves argument preview IDs and an upgrade undo over a legacy default", async () => {
+    const { ctx } = makeCtx([
+        "--older-than",
+        "1",
+        "--tools",
+        "bash",
+        "--tool-arguments",
+        "--dry-run",
+    ])
+    addTool(ctx.state, "legacy", "bash", { turn: 1, parameters: { nested: [false, 4] } })
+    ctx.state.prune.tools.set("legacy", 55)
+    ctx.state.prune.explicitTools.add("legacy")
+    ctx.state.prune.notifiedToolIds.add("legacy")
+    ctx.state.stats.totalPruneTokens = 55
+    ctx.state.stats.hasLegacyEstimates = true
+    await handlePruneCommand(ctx)
+    const restarted = createSessionState()
+    await ensureSessionInitialized(
+        { session: { get: async () => ({ data: {} }) } },
+        restarted,
+        ctx.sessionId,
+        ctx.logger,
+        ctx.messages,
+        false,
+    )
+    assert.equal(restarted.prune.preview?.toolArguments, true)
+    assert.deepEqual(restarted.prune.preview?.groups, [{ tool: "bash", ids: ["legacy"] }])
+    restarted.currentTurn = 200
+    const applyCtx = {
+        ...ctx,
+        state: restarted,
+        args: ["--older-than", "1", "--indexes", "1", "--tool-arguments"],
+    }
+    await handlePruneCommand(applyCtx)
+    assert.deepEqual(restarted.prune.batches[0].toolIds, [])
+    assert.deepEqual(restarted.prune.batches[0].argumentToolIds, ["legacy"])
+    const afterCommit = createSessionState()
+    await ensureSessionInitialized(
+        { session: { get: async () => ({ data: {} }) } },
+        afterCommit,
+        ctx.sessionId,
+        ctx.logger,
+        ctx.messages,
+        false,
+    )
+    await handleUnpruneCommand({ ...ctx, state: afterCommit, args: [] })
+    assert.equal(afterCommit.prune.tools.get("legacy"), 55)
+    assert.equal(afterCommit.prune.toolArguments.size, 0)
+    assert.deepEqual([...afterCommit.prune.explicitTools], ["legacy"])
+    assert.deepEqual([...afterCommit.prune.notifiedToolIds], ["legacy"])
+    assert.equal(afterCommit.stats.totalPruneTokens, 55)
+})
+
+test("indexed apply can opt in after a default preview without selecting later calls", async () => {
+    const { ctx } = makeCtx(["--older-than", "1", "--dry-run"])
+    addTool(ctx.state, "saved", "bash", { turn: 1, parameters: { text: "remove" } })
+    await handlePruneCommand(ctx)
+    addTool(ctx.state, "later", "bash", { turn: 1, tokenCount: 9999, parameters: { text: "keep" } })
+    ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments"]
+    await handlePruneCommand(ctx)
+    assert.deepEqual([...ctx.state.prune.tools.keys()], ["saved"])
+    assert.deepEqual([...ctx.state.prune.toolArguments.keys()], ["saved"])
+})
+
+test("already empty arguments and replaced output create no artificial batch", async () => {
+    const { ctx } = makeCtx(["--older-than", "1", "--tool-arguments"])
+    addTool(ctx.state, "call", "bash", { turn: 1 })
+    ;(ctx.messages[0].parts[0] as any).state.output = PRUNED_TOOL_OUTPUT_REPLACEMENT
+    await handlePruneCommand(ctx)
+    assert.equal(ctx.state.prune.tools.size, 0)
+    assert.equal(ctx.state.prune.toolArguments.size, 0)
+    assert.deepEqual(ctx.state.prune.batches, [])
+    assert.equal(ctx.state.stats.totalPruneTokens, 0)
 })
 
 test("parsePruneArgs accepts reasoning as a separate selection flag", () => {
@@ -201,7 +838,7 @@ test("prune all defaults to top-five and commits reasoning without prior preview
     assert.ok(sent.join("\n").includes("Pruned 5 tool(s)"))
     assert.ok(sent.join("\n").includes("Pruned 1 reasoning part(s)"))
     assert.ok(sent.join("\n").includes("DCP Prune (all) — selection"))
-    assert.ok(sent.join("\n").includes("tool6                    ×  1   ~60 tok ←"))
+    assert.ok(sent.join("\n").includes(`tool6                    ×  1   ~${FIXTURE_NET} tok ←`))
     assert.ok(!sent.join("\n").includes("DCP Prune (dry-run)"))
     assert.ok(!sent.join("\n").includes("Run without --dry-run"))
 })
@@ -233,8 +870,8 @@ test("prune all defaults to unprotected top-five; explicit globs still replace t
         "extra-3",
         "read-call",
     ])
-    assert.ok(sent.join("\n").includes("read                     ×  1   ~100 tok ←"))
-    assert.ok(sent.join("\n").includes("edit                     ×  1   ~90 tok ←"))
+    assert.ok(sent.join("\n").includes(`read                     ×  1   ~${FIXTURE_NET} tok ←`))
+    assert.ok(sent.join("\n").includes(`edit                     ×  1   ~${FIXTURE_NET} tok ←`))
 
     const explicit = makeCtx(["all", "--tools", "bash"], { protectedTools: ["read"] })
     addTool(explicit.ctx.state, "read-call", "read", { turn: 1, tokenCount: 100 })
@@ -252,9 +889,9 @@ test("prune all dry-run selects protected and built-in tools by size", async () 
     await handlePruneCommand(ctx)
     const out = sent.join("\n")
     assert.ok(out.includes("DCP Prune (dry-run)"))
-    assert.ok(out.includes("read                     ×  1   ~100 tok ←"))
-    assert.ok(out.includes("edit                     ×  1   ~90 tok ←"))
-    assert.ok(!out.includes("read                     ×  1   ~100 tok\n"))
+    assert.ok(out.includes(`read                     ×  1   ~${FIXTURE_NET} tok ←`))
+    assert.ok(out.includes(`edit                     ×  1   ~${FIXTURE_NET} tok ←`))
+    assert.ok(!out.includes(`read                     ×  1   ~${FIXTURE_NET} tok\n`))
     assert.equal(ctx.state.prune.tools.size, 0)
     assert.equal(ctx.state.prune.batches.length, 0)
 })
@@ -293,8 +930,8 @@ test("prune all dry-run marks top-N rows in the preview", async () => {
     addTool(ctx.state, "small", "bash", { turn: 1, tokenCount: 10 })
     addTool(ctx.state, "large", "grep", { turn: 1, tokenCount: 90 })
     await handlePruneCommand(ctx)
-    assert.ok(sent.join("\n").includes("grep                     ×  1   ~90 tok ←"))
-    assert.ok(!sent.join("\n").includes("bash                     ×  1   ~10 tok ←"))
+    assert.ok(sent.join("\n").includes(`grep                     ×  1   ~${FIXTURE_NET} tok ←`))
+    assert.ok(!sent.join("\n").includes(`bash                     ×  1   ~${FIXTURE_NET} tok ←`))
 })
 
 test("prune all rejects indexes", async () => {
@@ -346,6 +983,8 @@ function makeReasoningCtx(
         } as any,
         parts: [{ type: "reasoning", id: "r_active", text: "active" } as any],
     }
+    const messages = [oldAssistant, lastUser, activeAssistant]
+    histories.set(state, messages)
     return {
         sent,
         ctx: {
@@ -354,7 +993,7 @@ function makeReasoningCtx(
             config: buildPruneConfig(),
             logger: testLogger(),
             sessionId: state.sessionId!,
-            messages: [oldAssistant, lastUser, activeAssistant],
+            messages,
             args,
             workingDirectory: "/tmp",
         },
@@ -438,7 +1077,7 @@ test("dry-run lists candidates and mutates nothing", async () => {
     assert.ok(out.includes("Eligible: 2 tool(s) older than 150 steps"))
     assert.ok(out.includes("bash"))
     assert.ok(out.includes("serena_find_symbol"))
-    assert.ok(out.includes("~2,000 tokens"))
+    assert.ok(out.includes(`~${(2 * FIXTURE_NET).toLocaleString()} tokens`))
     assert.ok(out.includes("Run without --dry-run to apply"))
 })
 
@@ -447,15 +1086,15 @@ test("commit marks tools, records batch, updates stats", async () => {
     addTool(ctx.state, "call_a", "bash", { turn: 10, tokenCount: 1200 })
     addTool(ctx.state, "call_b", "bash", { turn: 20, tokenCount: 800 })
     await handlePruneCommand(ctx)
-    assert.equal(ctx.state.prune.tools.get("call_a"), 1200)
-    assert.equal(ctx.state.prune.tools.get("call_b"), 800)
+    assert.equal(ctx.state.prune.tools.get("call_a"), FIXTURE_NET)
+    assert.equal(ctx.state.prune.tools.get("call_b"), FIXTURE_NET)
     assert.equal(ctx.state.prune.batches.length, 1)
     const batch = ctx.state.prune.batches[0]
     assert.equal(batch.id, 1)
     assert.equal(batch.selector, "older-than 150")
     assert.deepEqual(batch.toolIds.sort(), ["call_a", "call_b"])
-    assert.equal(batch.estTokens, 2000)
-    assert.equal(ctx.state.stats.totalPruneTokens, 2000)
+    assert.equal(batch.estTokens, 2 * FIXTURE_NET)
+    assert.equal(ctx.state.stats.totalPruneTokens, 2 * FIXTURE_NET)
     const out = sent.join("\n")
     assert.ok(out.includes("Pruned 2 tool(s)"))
     assert.ok(out.includes("batch #1"))
@@ -530,7 +1169,7 @@ test("--top-N dry-run marks the selected rows and mutates nothing", async () => 
     assert.ok(serenaLine.includes("←"))
     assert.ok(bashLine.includes("←"))
     assert.ok(!grepLine.includes("←"))
-    assert.ok(sent.join("\n").includes("~1,300 tokens"))
+    assert.ok(sent.join("\n").includes(`~${(2 * FIXTURE_NET).toLocaleString()} tokens`))
 })
 
 test("--indexes dry-run marks only the selected rows", async () => {
@@ -546,7 +1185,7 @@ test("--indexes dry-run marks only the selected rows", async () => {
     assert.ok(serenaLine.includes("←"))
     assert.ok(!bashLine.includes("←"))
     assert.ok(grepLine.includes("←"))
-    assert.ok(sent.join("\n").includes("~1,000 tokens"))
+    assert.ok(sent.join("\n").includes(`~${(2 * FIXTURE_NET).toLocaleString()} tokens`))
 })
 
 test("--top-N commit prunes only the top N groups", async () => {
@@ -559,7 +1198,7 @@ test("--top-N commit prunes only the top N groups", async () => {
     assert.ok(ctx.state.prune.tools.has("call_a"))
     assert.ok(!ctx.state.prune.tools.has("call_c"))
     assert.equal(ctx.state.prune.batches[0].selector, "older-than 10, top: 2")
-    assert.equal(ctx.state.prune.batches[0].estTokens, 1300)
+    assert.equal(ctx.state.prune.batches[0].estTokens, 2 * FIXTURE_NET)
 })
 
 test("--top-N larger than group count selects all groups", async () => {
@@ -580,7 +1219,7 @@ test("--indexes commit prunes only the selected groups", async () => {
     assert.ok(ctx.state.prune.tools.has("call_c"))
     assert.ok(!ctx.state.prune.tools.has("call_a"))
     assert.equal(ctx.state.prune.batches[0].selector, "older-than 10, indexes: 1,3")
-    assert.equal(ctx.state.prune.batches[0].estTokens, 1000)
+    assert.equal(ctx.state.prune.batches[0].estTokens, 2 * FIXTURE_NET)
 })
 
 test("--indexes with a range commit prunes the range", async () => {
@@ -741,7 +1380,7 @@ test("top-5 commit inherits preview globs and prunes only its five snapshotted g
     assert.ok(!ctx.state.prune.tools.has("bash_new"))
     assert.ok(!ctx.state.prune.tools.has("new_tool"))
     assert.equal(ctx.state.prune.batches[0].selector, "older-than 1, tools: *, top: 5")
-    assert.equal(ctx.state.prune.batches[0].estTokens, 21100)
+    assert.equal(ctx.state.prune.batches[0].estTokens, 5 * FIXTURE_NET)
     assert.equal(ctx.state.prune.preview, null)
     const persistedCommit = await loadSessionState(ctx.sessionId, ctx.logger)
     assert.equal(persistedCommit?.prune.preview, null)

@@ -1,5 +1,6 @@
 import type { CompressionBlock, PruneMessagesState, SessionState } from "../state"
 import { formatBlockRef, formatMessageIdTag } from "../message-ids"
+import { flushPruneTokenCounter, adjustOtherPruneTokens } from "../prune-accounting"
 import type { AppliedCompressionResult, CompressionStateInput, SelectionResolution } from "./types"
 
 export const COMPRESSED_BLOCK_HEADER = "[Compressed conversation section]"
@@ -255,9 +256,9 @@ export function applyCompressionState(
 
     block.compressedTokens = compressedTokens
 
-    state.stats.pruneTokenCounter += compressedTokens
-    state.stats.totalPruneTokens += state.stats.pruneTokenCounter
-    state.stats.pruneTokenCounter = 0
+    const otherPending = state.stats.pruneTokenCounter - state.prune.pendingToolTokens
+    adjustOtherPruneTokens(state, compressedTokens + otherPending, false)
+    flushPruneTokenCounter(state)
 
     return {
         compressedTokens,

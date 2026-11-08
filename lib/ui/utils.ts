@@ -1,6 +1,7 @@
 import { SessionState, ToolParameterEntry, WithParts } from "../state"
-import { countTokens } from "../token-utils"
+import { countTokens, getTokenCalibrationScale, scaleTokenCount } from "../token-utils"
 import { isIgnoredUserMessage } from "../messages/query"
+import { isPatchToolName, isShellToolName, isSubagentToolName } from "../protected-patterns"
 import { getActiveSummaryTokenUsage } from "../state/utils"
 
 function extractParameterKey(tool: string, parameters: any): string {
@@ -25,7 +26,7 @@ function extractParameterKey(tool: string, parameters: any): string {
         return parameters.filePath
     }
 
-    if (tool === "apply_patch" && typeof parameters.patchText === "string") {
+    if (isPatchToolName(tool) && typeof parameters.patchText === "string") {
         const pathRegex = /\*\*\* (?:Add|Delete|Update) File: ([^\n\r]+)/g
         const paths: string[] = []
         let match
@@ -63,7 +64,7 @@ function extractParameterKey(tool: string, parameters: any): string {
         return "(unknown pattern)"
     }
 
-    if (tool === "bash") {
+    if (isShellToolName(tool)) {
         if (parameters.description) return parameters.description
         if (parameters.command) {
             return parameters.command.length > 50
@@ -89,7 +90,7 @@ function extractParameterKey(tool: string, parameters: any): string {
         return "read todo list"
     }
 
-    if (tool === "task" && parameters.description) {
+    if (isSubagentToolName(tool) && parameters.description) {
         return parameters.description
     }
     if (tool === "skill" && parameters.name) {
@@ -140,7 +141,7 @@ function extractParameterKey(tool: string, parameters: any): string {
 
 export function formatStatsHeader(totalTokensSaved: number, pruneTokenCounter: number): string {
     const totalTokensSavedStr = `~${formatTokenCount(totalTokensSaved + pruneTokenCounter)}`
-    return [`▣ DCP | ${totalTokensSavedStr} saved total`].join("\n")
+    return [`▣ DCP | ${totalTokensSavedStr} estimated reduction total`].join("\n")
 }
 
 export interface SessionStatsSnapshot {
@@ -152,6 +153,9 @@ export interface SessionStatsSnapshot {
     summaryTokens: number
     netTokensSaved: number
     toolsCached: number
+    toolArgumentPruneTokens: number
+    hasArgumentPrunes: boolean
+    hasLegacyEstimates: boolean
 }
 
 export function getSessionStatsSnapshot(state: SessionState): SessionStatsSnapshot {
@@ -162,19 +166,29 @@ export function getSessionStatsSnapshot(state: SessionState): SessionStatsSnapsh
         }
     }
 
-    const grossTokensSaved = state.stats.totalPruneTokens + state.stats.pruneTokenCounter
+    const grossTokensSaved =
+        state.stats.totalPruneTokens + state.stats.pruneTokenCounter - state.prune.pendingToolTokens
     const summaryTokens = getActiveSummaryTokenUsage(state)
-    const netTokensSaved = Math.max(0, grossTokensSaved - summaryTokens)
+    const knownToolTokens = state.stats.toolDefaultPruneTokens + state.stats.toolArgumentPruneTokens
+    const netTokensSaved =
+        knownToolTokens + Math.max(0, grossTokensSaved - knownToolTokens - summaryTokens)
 
     return {
         turn: state.currentTurn,
         activeBlocks: state.prune.messages.activeBlockIds.size,
         compressedMessages,
-        toolsPruned: state.prune.tools.size,
+        toolsPruned: new Set([...state.prune.tools.keys(), ...state.prune.toolArguments.keys()])
+            .size,
         grossTokensSaved,
         summaryTokens,
         netTokensSaved,
         toolsCached: state.toolParameters.size,
+        toolArgumentPruneTokens: state.stats.toolArgumentPruneTokens,
+        hasArgumentPrunes:
+            state.prune.toolArguments.size > 0 || state.stats.toolArgumentPruneTokens !== 0,
+        hasLegacyEstimates:
+            state.stats.hasLegacyEstimates ||
+            [...state.prune.tools.keys()].some((id) => !state.prune.netToolIds.has(id)),
     }
 }
 
@@ -186,14 +200,20 @@ export function formatSessionStatsBlock(snapshot: SessionStatsSnapshot): string 
     )
     lines.push(`    ${snapshot.toolsPruned} tools pruned out of ${snapshot.toolsCached} cached`)
     lines.push(
-        `    Gross savings: ~${formatTokenCount(snapshot.grossTokensSaved, true)} removed — ~${formatTokenCount(snapshot.summaryTokens, true)} summaries = net ~${formatTokenCount(snapshot.netTokensSaved, true)}`,
+        `    Mixed reduction estimate: ~${formatTokenCount(snapshot.grossTokensSaved, true)} — ~${formatTokenCount(snapshot.summaryTokens, true)} summaries = net ~${formatTokenCount(snapshot.netTokensSaved, true)}`,
     )
+    if (snapshot.hasArgumentPrunes)
+        lines.push(
+            `    Explicit argument contribution: ~${formatTokenCount(snapshot.toolArgumentPruneTokens)} (included in total)`,
+        )
+    if (snapshot.hasLegacyEstimates)
+        lines.push("    Includes legacy/unverified estimates; historical totals retained.")
     return lines.join("\n")
 }
 
 export function formatTokenCount(tokens: number, compact?: boolean): string {
     const suffix = compact ? "" : " tokens"
-    if (tokens >= 1000) {
+    if (Math.abs(tokens) >= 1000) {
         return `${(tokens / 1000).toFixed(1)}K`.replace(".0K", "K") + suffix
     }
     return tokens.toString() + suffix
@@ -274,7 +294,11 @@ export function cacheSystemPromptTokens(state: SessionState, messages: WithParts
         break
     }
 
-    const estimatedSystemTokens = Math.max(0, firstInputTokens - countTokens(firstUserText))
+    const scale = getTokenCalibrationScale(messages, state)
+    const estimatedSystemTokens = Math.max(
+        0,
+        firstInputTokens - scaleTokenCount(countTokens(firstUserText), scale),
+    )
     state.systemPromptTokens = estimatedSystemTokens > 0 ? estimatedSystemTokens : undefined
 }
 

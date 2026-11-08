@@ -6,6 +6,7 @@ import {
     isFilePathProtected,
     isToolNameProtected,
 } from "../protected-patterns"
+import { commitDefaultToolPrunes } from "../state/utils"
 
 /**
  * Stale Tools strategy - prunes tool outputs for completed tools
@@ -77,18 +78,14 @@ export const staleTools = (
     }
 
     if (newPruneIds.length > 0) {
-        let prunedTokens = 0
+        const prunedTokens = commitDefaultToolPrunes(state, messages, newPruneIds)
         const toolNames: string[] = []
         for (const id of newPruneIds) {
             const entry = state.toolParameters.get(id)
-            const tokens = entry?.tokenCount ?? 0
-            prunedTokens += tokens
-            state.prune.tools.set(id, tokens)
             if (entry?.tool && !toolNames.includes(entry.tool)) {
                 toolNames.push(entry.tool)
             }
         }
-        state.stats.totalPruneTokens += prunedTokens
         logger.info(
             `Marked ${newPruneIds.length} stale tool outputs for pruning (older than ${turnThreshold} turns)`,
         )

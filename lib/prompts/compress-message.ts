@@ -1,5 +1,8 @@
 export const COMPRESS_MESSAGE = `Collapse selected individual messages in the conversation into detailed summaries.
 
+TOOL CHOICE
+In manual compression mode, call this tool only when a user message contains \`<compress triggered manually>\`. High context usage or a DCP pruning opportunity is not that trigger. Use \`dcp_prune\`, if available, for pruning old tool payloads and eligible reasoning; follow the \`dcp-pruning\` skill instead of substituting this tool. The selection guidance below applies only when compression is authorized.
+
 THE SUMMARY
 Your summary must be EXHAUSTIVE. Capture file paths, function signatures, decisions made, constraints discovered, key findings, tool outcomes, and user intent details that matter... EVERYTHING that preserves the value of the selected message after the raw message is removed.
 
@@ -12,6 +15,7 @@ If a message contains no significant technical decisions, code changes, or user 
 
 TOOL CONTENT
 Do not copy raw tool payloads, skill contents, task results, or todo lists verbatim into the summary.
+If a tool output or argument was already removed by \`dcp_prune\`, capture the outcome from surrounding assistant text rather than mentioning the prune placeholder.
 For workflow tools, preserve only the materially relevant outcome, decision, or state change.
 For \`get_feedback\` and \`check_interrupts\`, preserve the user-authored request, approval, correction, or constraint as user intent.
 

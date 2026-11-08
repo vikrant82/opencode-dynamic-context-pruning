@@ -1,88 +1,87 @@
 {
-    "$schema": "https://json.schemastore.org/package.json",
-    "name": "@vikrant82/opencode-dcp",
-    "version": "3.7.0",
-    "type": "module",
-    "description": "OpenCode plugin that optimizes token usage by pruning obsolete tool outputs from conversation context",
-    "main": "./dist/index.js",
-    "types": "./dist/index.d.ts",
-    "exports": {
-        ".": {
-            "types": "./dist/index.d.ts",
-            "import": "./dist/index.js"
-        },
-        "./server": {
-            "types": "./dist/index.d.ts",
-            "import": "./dist/index.js"
-        },
-        "./tui": {
-            "types": "./dist/tui.d.ts",
-            "import": "./tui.tsx"
-        }
+  "name": "@vikrant82/opencode-dcp",
+  "version": "4.0.0-v2.1.4",
+  "description": "Dynamic Context Pruning & Compression plugin for OpenCode 2.1.4 (server + companion TUI toast plugin)",
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
     },
-    "scripts": {
-        "clean": "rm -rf dist",
-        "build": "npm run clean && tsup && tsc --emitDeclarationOnly",
-        "verify:package": "node scripts/verify-package.mjs",
-        "check:package": "npm run build && npm run verify:package",
-        "prepublishOnly": "npm run check:package",
-        "dev": "opencode plugin dev",
-        "typecheck": "tsc --noEmit",
-        "test": "node --import tsx --test tests/*.test.ts",
-        "format": "prettier --write .",
-        "format:check": "prettier --check .",
-        "dcp": "tsx scripts/print.ts"
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
     },
-    "keywords": [
-        "opencode",
-        "opencode-plugin",
-        "plugin",
-        "context",
-        "pruning",
-        "optimization",
-        "tokens"
-    ],
-    "repository": {
-        "type": "git",
-        "url": "git+https://github.com/vikrant82/opencode-dynamic-context-pruning.git"
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "default": "./dist/tui.js"
+    }
+  },
+  "oc-plugin": {
+    "server": "./dist/server.js",
+    "tui": "./dist/tui.js"
+  },
+  "files": [
+    "dist",
+    "dcp.schema.json",
+    "config-and-prompts",
+    "README.md",
+    "PROVENANCE.md",
+    "PORT_ORIGIN.json",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck:pinned": "tsc --noEmit -p tsconfig.pinned.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:1x": "node --import 'data:text/javascript,import{registerHooks}from\"node:module\";registerHooks({load(u,c,n){const r=n(u,c);if(u.endsWith(\"/lib/compress/index.ts\")&&r?.source){const t=typeof r.source===\"string\"?r.source:Buffer.from(r.source).toString(\"utf8\");return{...r,source:t.replaceAll(\"export { ToolContext } from \\\"./types\\\"\",\"\")}}return r}})' --import tsx --test tests/*.test.ts",
+    "test:v2": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/tokenizer": "^0.0.4",
+    "jsonc-parser": "^3.3.1",
+    "zod": "^4.1.8"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "2.1.4",
+    "@opencode/client": "2.1.4",
+    "@opentui/core": "0.6.8",
+    "@opentui/solid": "0.6.8",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
     },
-    "bugs": {
-        "url": "https://github.com/vikrant82/opencode-dynamic-context-pruning/issues"
+    "@opencode/client": {
+      "optional": true
     },
-    "homepage": "https://github.com/vikrant82/opencode-dynamic-context-pruning#readme",
-    "author": "tarquinen",
-    "license": "AGPL-3.0-or-later",
-    "peerDependencies": {
-        "@opencode-ai/plugin": ">=1.4.3",
-        "@opentui/core": "^0.4.2 || ^0.5.0",
-        "@opentui/solid": "^0.4.2 || ^0.5.0",
-        "solid-js": "^1.9.12"
+    "@opentui/core": {
+      "optional": true
     },
-    "dependencies": {
-        "@anthropic-ai/tokenizer": "^0.0.4",
-        "@opencode-ai/sdk": "^1.4.3",
-        "jsonc-parser": "^3.3.1"
+    "@opentui/solid": {
+      "optional": true
     },
-    "devDependencies": {
-        "@opencode-ai/plugin": "^1.4.3",
-        "@opentui/core": "^0.4.2",
-        "@opentui/solid": "^0.4.2",
-        "@types/node": "^25.5.0",
-        "prettier": "^3.8.1",
-        "solid-js": "^1.9.12",
-        "tsup": "^8.5.1",
-        "tsx": "^4.21.0",
-        "typescript": "^6.0.2"
-    },
-    "overrides": {
-        "@babel/core": "7.29.7",
-        "esbuild": "0.28.1"
-    },
-    "files": [
-        "dist/",
-        "lib/",
-        "tui.tsx",
-        "README.md",
-        "LICENSE"
-    ]
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@babel/core": "7.29.7",
+    "@babel/preset-typescript": "7.27.1",
+    "@opencode/client": "2.1.4",
+    "@opencode/plugin": "2.1.4",
+    "@opencode/theme": "2.1.4",
+    "@opentui/core": "0.6.8",
+    "@opentui/solid": "0.6.8",
+    "@types/node": "24.12.2",
+    "babel-preset-solid": "1.9.12",
+    "esbuild": "0.27.7",
+    "solid-js": "1.9.12",
+    "tsx": "4.23.15",
+    "typescript": "6.0.2"
+  }
 }

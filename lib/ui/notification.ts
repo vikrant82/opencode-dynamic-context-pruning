@@ -32,7 +32,10 @@ function buildMinimalMessage(
     pruneToolIds: string[],
 ): string {
     const reasonSuffix = reason ? ` — ${PRUNE_REASON_LABELS[reason]}` : ""
-    const header = formatStatsHeader(state.stats.totalPruneTokens, state.stats.pruneTokenCounter)
+    const header = formatStatsHeader(
+        state.stats.totalPruneTokens - state.prune.pendingToolTokens,
+        state.stats.pruneTokenCounter,
+    )
     const sessionStats = getSessionStatsSnapshot(state)
     let message = header + reasonSuffix
     message += `\n  This batch: ${pruneToolIds.length} tools pruned`
@@ -47,7 +50,10 @@ function buildDetailedMessage(
     toolMetadata: Map<string, ToolParameterEntry>,
     workingDirectory: string,
 ): string {
-    let message = formatStatsHeader(state.stats.totalPruneTokens, state.stats.pruneTokenCounter)
+    let message = formatStatsHeader(
+        state.stats.totalPruneTokens - state.prune.pendingToolTokens,
+        state.stats.pruneTokenCounter,
+    )
 
     if (pruneToolIds.length > 0) {
         const pruneTokenCounterStr = `~${formatTokenCount(state.stats.pruneTokenCounter)}`
@@ -173,7 +179,11 @@ function getCompressionLabel(entries: CompressionNotificationEntry[]): string {
 }
 
 function formatCompressionMetrics(removedTokens: number, summaryTokens: number): string {
-    const metrics = [`-${formatTokenCount(removedTokens, true)} removed`]
+    const metrics = [
+        removedTokens < 0
+            ? `+${formatTokenCount(-removedTokens, true)} payload growth`
+            : `-${formatTokenCount(removedTokens, true)} removed`,
+    ]
     if (summaryTokens > 0) {
         metrics.push(`+${formatTokenCount(summaryTokens, true)} summary`)
     }
@@ -253,8 +263,9 @@ export async function sendCompressNotification(
             : "(unknown topic)")
 
     const totalActiveSummaryTkns = getActiveSummaryTokenUsage(state)
-    const totalGross = state.stats.totalPruneTokens + state.stats.pruneTokenCounter
-    const notificationHeader = `▣ DCP | ${formatCompressionMetrics(totalGross, totalActiveSummaryTkns)}`
+    const totalGross =
+        state.stats.totalPruneTokens + state.stats.pruneTokenCounter - state.prune.pendingToolTokens
+    const notificationHeader = `▣ DCP | ${formatCompressionMetrics(totalGross, totalActiveSummaryTkns)} (estimated mixed reduction)`
 
     const sessionStats = getSessionStatsSnapshot(state)
 

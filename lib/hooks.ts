@@ -25,7 +25,9 @@ import {
 import { filterMessages, filterMessagesInPlace } from "./messages/shape"
 import { getLastUserMessage } from "./messages/query"
 import {
+    analyzeRawSystemPrompt,
     applyPendingManualTrigger,
+    handleCompressTopicsCommand,
     handleContextCommand,
     handleDecompressCommand,
     handleHelpCommand,
@@ -39,11 +41,18 @@ import {
 } from "./commands"
 import { type HostPermissionSnapshot } from "./host-permissions"
 import { compressPermission, syncCompressPermissionState } from "./compress-permission"
-import { checkSession, ensureSessionInitialized, saveSessionState, syncToolCache } from "./state"
+import {
+    checkSession,
+    ensureSessionInitialized,
+    loadManualModeSetting,
+    saveSessionState,
+    syncToolCache,
+} from "./state"
 import { takeUnnotifiedPrunedToolIds } from "./state/utils"
 import { cacheSystemPromptTokens } from "./ui/utils"
 import { sendUnifiedNotification } from "./ui/notification"
 import { appendPruneNudge, markPruneOutboundApplication } from "./agent-prune"
+import { countTokens } from "./token-utils"
 
 const INTERNAL_AGENT_SIGNATURES = [
     "You are a title generator",
@@ -57,14 +66,51 @@ export function createSystemPromptHandler(
     logger: Logger,
     config: PluginConfig,
     prompts: PromptStore,
+    client?: any,
 ) {
     return async (
         input: { sessionID?: string; model: { limit: { context: number } } },
         output: { system: string[] },
     ) => {
-        const state = input.sessionID ? store.peekInitialized(input.sessionID) : undefined
+        let state = input.sessionID ? store.peekInitialized(input.sessionID) : undefined
+        if (!state && input.sessionID && client?.session?.messages) {
+            try {
+                const messagesResponse = await client.session.messages({
+                    path: { id: input.sessionID },
+                })
+                const messages: WithParts[] = messagesResponse.data || messagesResponse || []
+                state = await store.ensureInitialized(input.sessionID, (sessionState) =>
+                    ensureSessionInitialized(
+                        client,
+                        sessionState,
+                        input.sessionID!,
+                        logger,
+                        messages,
+                        config.manualMode.enabled,
+                    ),
+                )
+            } catch (err: any) {
+                logger.warn("Failed to initialize session state for system prompt", {
+                    error: err?.message,
+                })
+            }
+        }
+
+        const persistedManualMode = input.sessionID
+            ? await loadManualModeSetting(input.sessionID, logger)
+            : undefined
+        if (
+            state &&
+            state.manualMode !== "compress-pending" &&
+            persistedManualMode !== undefined
+        ) {
+            state.manualMode = persistedManualMode ? "active" : false
+        }
+
         const isSubAgent = state?.isSubAgent ?? false
-        const manualMode = state ? !!state.manualMode : !!config.manualMode.enabled
+        const manualMode = state
+            ? !!state.manualMode
+            : (persistedManualMode ?? !!config.manualMode.enabled)
         const effectivePermission = state
             ? compressPermission(state, config)
             : config.compress.permission
@@ -78,6 +124,7 @@ export function createSystemPromptHandler(
             return
         }
 
+        const preDcpParts = [...output.system]
         const systemText = output.system.join("\n")
         if (INTERNAL_AGENT_SIGNATURES.some((sig) => systemText.includes(sig))) {
             logger.info("Skipping DCP system prompt injection for internal agent")
@@ -85,6 +132,13 @@ export function createSystemPromptHandler(
         }
 
         if (effectivePermission === "deny") {
+            if (state) {
+                state.rawSystemPromptTokens = countTokens(systemText)
+                state.rawSystemPromptBreakdown = analyzeRawSystemPrompt(preDcpParts, "")
+                if (state.sessionId) {
+                    saveSessionState(state, logger).catch(() => {})
+                }
+            }
             return
         }
 
@@ -100,6 +154,13 @@ export function createSystemPromptHandler(
             output.system[output.system.length - 1] += "\n\n" + newPrompt
         } else {
             output.system.push(newPrompt)
+        }
+        if (state) {
+            state.rawSystemPromptTokens = countTokens(output.system.join("\n"))
+            state.rawSystemPromptBreakdown = analyzeRawSystemPrompt(preDcpParts, newPrompt)
+            if (state.sessionId) {
+                saveSessionState(state, logger).catch(() => {})
+            }
         }
     }
 }
@@ -236,6 +297,7 @@ export function createCommandExecuteHandler(
     config: PluginConfig,
     workingDirectory: string,
     hostPermissions: HostPermissionSnapshot,
+    prompts?: PromptStore,
 ) {
     return async (
         input: { command: string; sessionID: string; arguments: string },
@@ -281,6 +343,9 @@ export function createCommandExecuteHandler(
                 logger,
                 sessionId: input.sessionID,
                 messages,
+                prompts,
+                workingDirectory,
+                hostPermissions,
             }
 
             if (subcommand === "context") {
@@ -323,7 +388,23 @@ export function createCommandExecuteHandler(
                 throw new Error("__DCP_MANUAL_HANDLED__")
             }
 
+            if (subcommand === "topics") {
+                await handleCompressTopicsCommand({
+                    ...commandCtx,
+                    args: subArgs,
+                })
+                throw new Error("__DCP_TOPICS_HANDLED__")
+            }
+
             if (subcommand === "compress") {
+                if (subArgs[0]?.toLowerCase() === "topics") {
+                    await handleCompressTopicsCommand({
+                        ...commandCtx,
+                        args: subArgs.slice(1),
+                    })
+                    throw new Error("__DCP_TOPICS_HANDLED__")
+                }
+
                 const userFocus = subArgs.join(" ").trim()
                 const prompt = await handleManualTriggerCommand(commandCtx, "compress", userFocus)
                 if (!prompt) {

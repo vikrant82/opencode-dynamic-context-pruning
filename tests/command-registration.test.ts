@@ -90,6 +90,46 @@ test("config hook registers both dcp and dcp-compress commands", async () => {
     assert.ok(cfg.command["dcp-compress"], "dcp-compress command must be registered")
     assert.equal(typeof cfg.command["dcp"].description, "string")
     assert.equal(typeof cfg.command["dcp-compress"].description, "string")
+    assert.equal(cfg.command["dcp-compress"].model, undefined)
+})
+
+test("config hook wires compress.model to dcp-compress command unless host command config already sets model", async () => {
+    writeDcpConfig({
+        autoUpdate: false,
+        compress: { model: "github-copilot/gpt-5.6-luna" },
+    })
+    const hooks: any = await plugin(createPluginInput())
+
+    const cfg: any = {}
+    await hooks.config(cfg)
+    assert.equal(cfg.command["dcp-compress"].model, "github-copilot/gpt-5.6-luna")
+
+    const hostOverrideCfg: any = {
+        command: {
+            "dcp-compress": {
+                model: "anthropic/claude-haiku-4-5",
+            },
+        },
+    }
+    await hooks.config(hostOverrideCfg)
+    assert.equal(hostOverrideCfg.command["dcp-compress"].model, "anthropic/claude-haiku-4-5")
+})
+
+test("manual mode keeps compress, enabled dcp_prune, and dcp-compress available", async () => {
+    writeDcpConfig({
+        autoUpdate: false,
+        manualMode: { enabled: true },
+        compress: { permission: "ask" },
+        prune: { enabled: true, permission: "ask" },
+    })
+    const hooks: any = await plugin(createPluginInput())
+
+    assert.equal(typeof hooks.tool.compress.execute, "function")
+    assert.equal(typeof hooks.tool.dcp_prune.execute, "function")
+
+    const cfg: any = {}
+    await hooks.config(cfg)
+    assert.equal(typeof cfg.command?.["dcp-compress"]?.description, "string")
 })
 
 test("agent pruning is opt-in and stays primary-only even when other DCP support allows subagents", async () => {
@@ -159,6 +199,93 @@ test("existing catchall ordering and explicit host allows are preserved and reso
     assert.equal(
         resolvePruneHostPermission({ global: cfg.permission, agents: {} }, "build", "batch:fresh"),
         "allow",
+    )
+})
+
+test("config hook with prune.permission allow preserves global string and wildcard rules without overwriting", async () => {
+    writeDcpConfig({ autoUpdate: false, prune: { enabled: true, permission: "allow" } })
+    const { resolvePruneHostPermission } = await import("../lib/host-permissions")
+
+    // Unset global permission receives fallback dcp_prune: "allow"
+    const hooksUnset: any = await plugin(createPluginInput())
+    const cfgUnset: any = {}
+    await hooksUnset.config(cfgUnset)
+    assert.equal(cfgUnset.permission.dcp_prune, "allow")
+    assert.equal(
+        resolvePruneHostPermission({ global: cfgUnset.permission, agents: {} }, "build", "batch:1"),
+        "allow",
+    )
+
+    // Global string permission "ask" / "deny" / "allow" is preserved (not overwritten by dcp_prune: "allow")
+    for (const globalRule of ["ask", "deny", "allow"] as const) {
+        const hooksStr: any = await plugin(createPluginInput())
+        const cfgStr: any = { permission: globalRule }
+        await hooksStr.config(cfgStr)
+        assert.equal(cfgStr.permission.dcp_prune, undefined)
+        assert.equal(
+            resolvePruneHostPermission({ global: cfgStr.permission, agents: {} }, "build", "batch:1"),
+            globalRule,
+        )
+    }
+
+    // Wildcard dcp_*: "ask" / "deny" and *: "ask" / "deny" are preserved
+    for (const [pattern, rule] of [
+        ["dcp_*", "ask"],
+        ["dcp_*", "deny"],
+        ["*", "ask"],
+        ["*", "deny"],
+    ] as const) {
+        const hooksWild: any = await plugin(createPluginInput())
+        const cfgWild: any = {
+            permission: { [pattern]: rule },
+            agent: { build: { permission: { dcp_prune: "allow" } } },
+        }
+        await hooksWild.config(cfgWild)
+        assert.equal(cfgWild.permission.dcp_prune, undefined)
+        assert.equal(
+            resolvePruneHostPermission({ global: cfgWild.permission, agents: {} }, "other", "batch:1"),
+            rule,
+        )
+        // Agent override still wins over global wildcard
+        assert.equal(
+            resolvePruneHostPermission(
+                { global: cfgWild.permission, agents: { build: cfgWild.agent.build.permission } },
+                "build",
+                "batch:1",
+            ),
+            "allow",
+        )
+        // Session rules still win over global wildcard
+        assert.equal(
+            resolvePruneHostPermission(
+                { global: cfgWild.permission, agents: {} },
+                "other",
+                "batch:1",
+                [{ permission: "dcp_prune", pattern: "*", action: "allow" }],
+            ),
+            "allow",
+        )
+        assert.equal(
+            resolvePruneHostPermission(
+                { global: cfgWild.permission, agents: {} },
+                "other",
+                "batch:1",
+                [{ permission: "dcp_prune", pattern: "*", action: "deny" }],
+            ),
+            "deny",
+        )
+    }
+
+    // Partial dcp_prune map under global wildcard *: "ask" inherits "ask" for "*" instead of "allow"
+    const hooksPartial: any = await plugin(createPluginInput())
+    const cfgPartial: any = {
+        permission: { "*": "ask", dcp_prune: { "batch:never": "deny" } },
+    }
+    await hooksPartial.config(cfgPartial)
+    assert.deepEqual(cfgPartial.permission.dcp_prune, { "*": "ask", "batch:never": "deny" })
+    assert.equal(
+        resolvePruneHostPermission({ global: cfgPartial.permission, agents: {} }, "build", "batch:ok"),
+        "ask",
     )
 })
 

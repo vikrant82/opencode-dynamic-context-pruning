@@ -1,8 +1,15 @@
 import type { SessionState } from "../state"
-import { isIgnoredUserMessage } from "../messages/query"
+import {
+    isIgnoredUserMessage,
+    isPeerMessageEnvelopePart,
+    splitPeerMessageEnvelope,
+} from "../messages/query"
+import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../messages/tool-pruning"
+import { isPartMutatedOrCompacted } from "../token-utils"
 import {
     getFilePathsFromParameters,
     isFilePathProtected,
+    isSubagentToolName,
     isToolNameProtected,
 } from "../protected-patterns"
 import {
@@ -24,13 +31,19 @@ function summarizeProtectedToolOutput(
     output: string,
     allowSubAgents: boolean,
 ): string {
-    if (toolName === "task") {
+    if (isSubagentToolName(toolName)) {
         return allowSubAgents && output
             ? "Completed a subagent task; preserve its outcome briefly rather than copying the raw payload."
             : "Completed a subagent task."
     }
 
-    return WORKFLOW_TOOL_SUMMARIES[toolName] ?? output
+    if (toolName in WORKFLOW_TOOL_SUMMARIES) {
+        return WORKFLOW_TOOL_SUMMARIES[toolName]!
+    }
+
+    return output
+        ? `Completed ${toolName} tool call; preserve key findings in the summary rather than copying raw output.`
+        : ""
 }
 
 export function appendProtectedUserMessages(
@@ -58,7 +71,12 @@ export function appendProtectedUserMessages(
         const parts = Array.isArray(message.parts) ? message.parts : []
         for (const part of parts) {
             if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-                userTexts.push(part.text)
+                if (isPeerMessageEnvelopePart(part) && state.prune.tools.has(part.id)) {
+                    const { headerLine } = splitPeerMessageEnvelope(part.text)
+                    userTexts.push(`${headerLine}\n${PRUNED_TOOL_OUTPUT_REPLACEMENT}`)
+                } else {
+                    userTexts.push(part.text)
+                }
                 break
             }
         }
@@ -151,6 +169,14 @@ export async function appendProtectedTools(
         const parts = Array.isArray(message.parts) ? message.parts : []
         for (const part of parts) {
             if (part.type === "tool" && part.callID) {
+                if (
+                    state.prune.tools.has(part.callID) ||
+                    state.prune.toolArguments.has(part.callID) ||
+                    isPartMutatedOrCompacted(part)
+                ) {
+                    continue
+                }
+
                 let isToolProtected = isToolNameProtected(part.tool, protectedTools)
 
                 if (!isToolProtected && protectedFilePatterns.length > 0) {
@@ -173,7 +199,7 @@ export async function appendProtectedTools(
 
                     if (
                         allowSubAgents &&
-                        part.tool === "task" &&
+                        isSubagentToolName(part.tool) &&
                         part.state?.status === "completed" &&
                         typeof part.state?.output === "string"
                     ) {

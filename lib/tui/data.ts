@@ -33,6 +33,11 @@ export function sessionMessages(api: TuiApi, sessionID: string): WithParts[] {
     )
 }
 
+/**
+ * Build an isolated TUI snapshot from normalized persistence; component marks and
+ * signed statistics retain their save/undo metadata. No shared state is mutated.
+ * Missing or unreadable persistence retains fresh defaults; no live client calls.
+ */
 export async function buildSessionState(
     sessionID: string,
     messages: WithParts[],
@@ -50,14 +55,22 @@ export async function buildSessionState(
         }
 
         state.prune.tools = loadPruneMap(persisted.prune.tools)
+        state.prune.pendingToolTokens = persisted.prune.pendingToolTokens ?? 0
+        state.prune.pendingDefaultToolIds = new Set(persisted.prune.pendingDefaultToolIds ?? [])
+        state.prune.pendingArgumentToolIds = new Set(persisted.prune.pendingArgumentToolIds ?? [])
+        state.prune.toolArguments = loadPruneMap(persisted.prune.toolArguments)
+        state.prune.netToolIds = new Set(persisted.prune.netToolIds ?? [])
+        state.prune.explicitTools = new Set(persisted.prune.explicitTools ?? [])
+        state.prune.explicitToolArguments = new Set(persisted.prune.explicitToolArguments ?? [])
+        state.prune.notifiedToolIds = new Set(persisted.prune.notifiedToolIds ?? [])
+        state.prune.notifiedArgumentIds = new Set(persisted.prune.notifiedArgumentIds ?? [])
+        state.prune.batches = Array.isArray(persisted.prune.batches) ? persisted.prune.batches : []
+        state.prune.preview = persisted.prune.preview ?? null
         state.prune.messages = loadPruneMessagesState(persisted.prune.messages)
         state.nudges.contextLimitAnchors = new Set(persisted.nudges.contextLimitAnchors || [])
         state.nudges.turnNudgeAnchors = new Set(persisted.nudges.turnNudgeAnchors || [])
         state.nudges.iterationNudgeAnchors = new Set(persisted.nudges.iterationNudgeAnchors || [])
-        state.stats = {
-            pruneTokenCounter: persisted.stats?.pruneTokenCounter || 0,
-            totalPruneTokens: persisted.stats?.totalPruneTokens || 0,
-        }
+        state.stats = { ...persisted.stats }
     }
 
     return state

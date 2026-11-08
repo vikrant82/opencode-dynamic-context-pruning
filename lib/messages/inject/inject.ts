@@ -162,7 +162,7 @@ export const injectMessageIds = (
     messages: WithParts[],
     compressionPriorities?: CompressionPriorityMap,
 ): void => {
-    if (compressPermission(state, config) === "deny") {
+    if (compressPermission(state, config) === "deny" || state.manualMode === "active") {
         return
     }
 

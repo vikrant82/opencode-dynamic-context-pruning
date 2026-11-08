@@ -4,9 +4,12 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { mkdirSync } from "node:fs"
 import { createCompressRangeTool } from "../lib/compress/range"
+import { prepareSession } from "../lib/compress/pipeline"
 import { createSessionState, SessionStateStore, type WithParts } from "../lib/state"
 import type { PluginConfig } from "../lib/config"
 import { Logger } from "../lib/logger"
+import { PromptStore } from "../lib/prompts/store"
+import { countAllMessageTokens } from "../lib/token-utils"
 
 const testDataHome = join(tmpdir(), `opencode-dcp-tests-${process.pid}`)
 const testConfigHome = join(tmpdir(), `opencode-dcp-config-tests-${process.pid}`)
@@ -380,4 +383,209 @@ test("compress range mode rejects overlapping batched ranges", async () => {
     )
 
     assert.equal(state.prune.messages.blocksById.size, 0)
+})
+
+test("manual trigger state is allowed through compression preparation", async () => {
+    const sessionID = `ses_manual_pending_${process.pid}_${Date.now()}`
+    const logger = new Logger(false)
+    const store = new SessionStateStore()
+    const config = buildConfig()
+    const state = await store.ensureInitialized(sessionID, async (sessionState) => {
+        sessionState.sessionId = sessionID
+        sessionState.manualMode = "compress-pending"
+    })
+    const prompts = new PromptStore(logger, tmpdir())
+    const permissionRequests: any[] = []
+
+    const prepared = await prepareSession(
+        {
+            client: { session: { messages: async () => ({ data: [] }) } },
+            stateStore: store,
+            logger,
+            config,
+            prompts,
+        },
+        {
+            sessionID,
+            ask: async (request) => {
+                permissionRequests.push(request)
+            },
+            metadata: () => {},
+        },
+        "Explicit manual compression",
+    )
+
+    assert.deepEqual(prepared.rawMessages, [])
+    assert.equal(prepared.state, state)
+    assert.deepEqual(permissionRequests, [
+        { permission: "compress", patterns: ["*"], always: ["*"], metadata: {} },
+    ])
+})
+
+test("manual mode without a pending trigger blocks compression before requesting permission", async () => {
+    const sessionID = `ses_manual_blocked_${process.pid}_${Date.now()}`
+    const logger = new Logger(false)
+    const store = new SessionStateStore()
+    const config = buildConfig()
+    config.manualMode.enabled = true
+    await store.ensureInitialized(sessionID, async (sessionState) => {
+        sessionState.sessionId = sessionID
+        sessionState.manualMode = "active"
+    })
+    const prompts = new PromptStore(logger, tmpdir())
+    const permissionRequests: any[] = []
+
+    await assert.rejects(
+        prepareSession(
+            {
+                client: { session: { messages: async () => ({ data: [] }) } },
+                stateStore: store,
+                logger,
+                config,
+                prompts,
+            },
+            {
+                sessionID,
+                ask: async (request) => {
+                    permissionRequests.push(request)
+                },
+                metadata: () => {},
+            },
+            "Unapproved compression",
+        ),
+        /Manual mode: compress blocked/,
+    )
+
+    assert.deepEqual(permissionRequests, [])
+})
+
+test("compress range mode skips already-pruned tools in protected-tools summary and does not double-count their tokens", async () => {
+    const sessionID = `ses_range_prune_compress_interplay_${Date.now()}`
+    const largePrunedOutput = "P".repeat(4000)
+    const unprunedReadOutput = "U".repeat(2000)
+    const rawMessages: WithParts[] = [
+        {
+            info: {
+                id: "msg-user-1",
+                role: "user",
+                sessionID,
+                agent: "assistant",
+                model: {
+                    providerID: "anthropic",
+                    modelID: "claude-test",
+                },
+                time: { created: 1 },
+            } as WithParts["info"],
+            parts: [textPart("msg-user-1", sessionID, "part-u1", "Inspect the files")],
+        },
+        {
+            info: {
+                id: "msg-assistant-1",
+                role: "assistant",
+                sessionID,
+                agent: "assistant",
+                time: { created: 2 },
+            } as WithParts["info"],
+            parts: [
+                textPart("msg-assistant-1", sessionID, "part-a1", "Read two files"),
+                {
+                    id: "part-tool-pruned",
+                    messageID: "msg-assistant-1",
+                    sessionID,
+                    type: "tool" as const,
+                    tool: "read",
+                    callID: "call-already-pruned",
+                    state: {
+                        status: "completed" as const,
+                        input: { filePath: "a.ts" },
+                        output: largePrunedOutput,
+                    },
+                },
+                {
+                    id: "part-tool-unpruned",
+                    messageID: "msg-assistant-1",
+                    sessionID,
+                    type: "tool" as const,
+                    tool: "read",
+                    callID: "call-still-unpruned",
+                    state: {
+                        status: "completed" as const,
+                        input: { filePath: "b.ts" },
+                        output: unprunedReadOutput,
+                    },
+                },
+            ],
+        },
+    ]
+
+    const state = createSessionState()
+    // Simulate `/dcp prune` having already pruned `call-already-pruned` for 1000 tokens
+    state.prune.tools.set("call-already-pruned", 1000)
+    state.prune.explicitTools.add("call-already-pruned")
+    state.prune.netToolIds.add("call-already-pruned")
+    state.stats.toolDefaultPruneTokens = 1000
+    state.stats.totalPruneTokens = 1000
+
+    const logger = new Logger(false)
+    const config = buildConfig()
+    config.compress.protectedTools = ["read"]
+
+    const tool = createCompressRangeTool({
+        client: {
+            session: {
+                messages: async () => ({ data: rawMessages }),
+                get: async () => ({ data: { parentID: null } }),
+            },
+        },
+        state,
+        logger,
+        config,
+        prompts: {
+            reload() {},
+            getRuntimePrompts() {
+                return { compressRange: "", compressMessage: "" }
+            },
+        },
+    } as any)
+
+    await tool.execute(
+        {
+            topic: "Interplay check",
+            content: [
+                {
+                    startId: "m0001",
+                    endId: "m0002",
+                    summary: "Summarized file inspection.",
+                },
+            ],
+        },
+        {
+            ask: async () => {},
+            metadata: () => {},
+            sessionID,
+            messageID: "msg-compress-interplay",
+        },
+    )
+
+    const block = Array.from(state.prune.messages.blocksById.values())[0]!
+    // 1. Neither raw output should be dumped verbatim into the compression summary
+    assert.doesNotMatch(block.summary, /PPPPPPPPPP/)
+    assert.doesNotMatch(block.summary, /UUUUUUUUUU/)
+    // 2. Only the unpruned tool call is noted (once), and only with a brief note
+    const toolHeadings = block.summary.match(/### Tool: read/g) ?? []
+    assert.equal(toolHeadings.length, 1)
+    assert.match(
+        block.summary,
+        /Completed read tool call; preserve key findings in the summary rather than copying raw output\./,
+    )
+    // 3. `effectiveToolIds` on the compression block excludes the tool that `/dcp prune` already pruned
+    assert.deepEqual(block.effectiveToolIds, ["call-still-unpruned"])
+    const unprunedFullTokens =
+        countAllMessageTokens(rawMessages[0]!) + countAllMessageTokens(rawMessages[1]!)
+    // 4. `compressedTokens` and `totalPruneTokens` do not double-count the already-pruned output
+    assert.ok(
+        block.compressedTokens < unprunedFullTokens - 1500,
+        `Expected block.compressedTokens (${block.compressedTokens}) to exclude already-pruned tool payload from full ${unprunedFullTokens}`,
+    )
+    assert.equal(state.stats.totalPruneTokens, 1000 + block.compressedTokens)
 })

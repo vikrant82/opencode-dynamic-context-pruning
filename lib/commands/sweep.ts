@@ -8,15 +8,16 @@
  */
 
 import type { Logger } from "../logger"
+import { flushPruneTokenCounter, adjustOtherPruneTokens } from "../prune-accounting"
 import type { SessionState, WithParts, ToolParameterEntry } from "../state"
 import type { PluginConfig } from "../config"
 import { sendIgnoredMessage } from "../ui/notification"
 import { formatPrunedItemsList } from "../ui/utils"
-import { getCurrentParams, getTotalToolTokens } from "../token-utils"
+import { getCurrentParams } from "../token-utils"
 import { isIgnoredUserMessage } from "../messages/query"
 import { buildToolIdList } from "../messages/utils"
 import { saveSessionState } from "../state/persistence"
-import { isMessageCompacted } from "../state/utils"
+import { isMessageCompacted, commitDefaultToolPrunes } from "../state/utils"
 import {
     getFilePathsFromParameters,
     isFilePathProtected,
@@ -114,7 +115,7 @@ function formatSweepMessage(
         } else {
             lines.push(`Swept the last ${toolCount} tool(s).`)
         }
-        lines.push(`Tokens saved: ~${tokensSaved.toLocaleString()}`)
+        lines.push(`Estimated net tool-payload reduction: ~${tokensSaved.toLocaleString()} tokens`)
         if (skippedProtected && skippedProtected > 0) {
             lines.push(`(${skippedProtected} protected tool(s) skipped)`)
         }
@@ -130,7 +131,8 @@ export async function handleSweepCommand(ctx: SweepCommandContext): Promise<void
     const { client, state, config, logger, sessionId, messages, args, workingDirectory } = ctx
 
     const params = getCurrentParams(state, messages, logger)
-    const protectedTools = config.commands.protectedTools
+    const inManualMode = Boolean(state.manualMode) || config.manualMode.enabled
+    const protectedTools = inManualMode ? [] : config.commands.protectedTools
 
     syncToolCache(state, config, logger, messages)
     buildToolIdList(state, messages)
@@ -219,16 +221,10 @@ export async function handleSweepCommand(ctx: SweepCommandContext): Promise<void
         return
     }
 
-    const tokensSaved = getTotalToolTokens(state, newToolIds)
-
-    // Add to prune list
-    for (const id of newToolIds) {
-        const entry = state.toolParameters.get(id)
-        state.prune.tools.set(id, entry?.tokenCount ?? 0)
-    }
-    state.stats.pruneTokenCounter += tokensSaved
-    state.stats.totalPruneTokens += state.stats.pruneTokenCounter
-    state.stats.pruneTokenCounter = 0
+    const otherPending = state.stats.pruneTokenCounter - state.prune.pendingToolTokens
+    const tokensSaved = commitDefaultToolPrunes(state, messages, newToolIds)
+    adjustOtherPruneTokens(state, otherPending, false)
+    flushPruneTokenCounter(state)
 
     // Collect metadata for logging
     const toolMetadata: Map<string, ToolParameterEntry> = new Map()

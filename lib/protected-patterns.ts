@@ -57,6 +57,48 @@ export function matchesGlob(inputPath: string, pattern: string): boolean {
     return new RegExp(regex).test(input)
 }
 
+const TOOL_NAME_ALIAS_GROUPS: ReadonlyArray<ReadonlyArray<string>> = [
+    ["task", "subagent"],
+    ["bash", "shell"],
+    ["apply_patch", "patch"],
+]
+
+const TOOL_ALIASES_BY_NAME = new Map<string, ReadonlyArray<string>>(
+    TOOL_NAME_ALIAS_GROUPS.flatMap((group) => group.map((name) => [name, group] as const)),
+)
+
+const EDIT_PERMISSION_TOOLS = new Set(["edit", "write", "patch", "apply_patch", "multiedit"])
+
+export function getToolNameAliases(toolName: string): ReadonlyArray<string> {
+    if (!toolName) return []
+    return TOOL_ALIASES_BY_NAME.get(toolName) ?? [toolName]
+}
+
+export function getToolPermissionNames(toolName: string): ReadonlyArray<string> {
+    if (!toolName) return []
+    const aliases = getToolNameAliases(toolName)
+    if (EDIT_PERMISSION_TOOLS.has(toolName) && !aliases.includes("edit")) {
+        return [...aliases, "edit"]
+    }
+    return aliases
+}
+
+export function canonicalizeToolName(toolName: string): string {
+    return TOOL_ALIASES_BY_NAME.get(toolName)?.[0] ?? toolName
+}
+
+export function isSubagentToolName(toolName: string | undefined | null): boolean {
+    return toolName === "task" || toolName === "subagent"
+}
+
+export function isShellToolName(toolName: string | undefined | null): boolean {
+    return toolName === "bash" || toolName === "shell"
+}
+
+export function isPatchToolName(toolName: string | undefined | null): boolean {
+    return toolName === "apply_patch" || toolName === "patch"
+}
+
 export function getFilePathsFromParameters(tool: string, parameters: unknown): string[] {
     if (typeof parameters !== "object" || parameters === null) {
         return []
@@ -65,8 +107,8 @@ export function getFilePathsFromParameters(tool: string, parameters: unknown): s
     const paths: string[] = []
     const params = parameters as Record<string, any>
 
-    // 1. apply_patch uses patchText with embedded paths
-    if (tool === "apply_patch" && typeof params.patchText === "string") {
+    // 1. apply_patch / patch uses patchText with embedded paths
+    if (isPatchToolName(tool) && typeof params.patchText === "string") {
         const pathRegex = /\*\*\* (?:Add|Delete|Update) File: ([^\n\r]+)/g
         let match
         while ((match = pathRegex.exec(params.patchText)) !== null) {
@@ -109,6 +151,7 @@ const GLOB_CHARS = /[*?]/
 export function isToolNameProtected(toolName: string, patterns: string[]): boolean {
     if (!toolName || !patterns || patterns.length === 0) return false
 
+    const candidateNames = getToolNameAliases(toolName)
     const exactPatterns: Set<string> = new Set()
     const globPatterns: string[] = []
 
@@ -116,13 +159,17 @@ export function isToolNameProtected(toolName: string, patterns: string[]): boole
         if (GLOB_CHARS.test(pattern)) {
             globPatterns.push(pattern)
         } else {
-            exactPatterns.add(pattern)
+            for (const alias of getToolNameAliases(pattern)) {
+                exactPatterns.add(alias)
+            }
         }
     }
 
-    if (exactPatterns.has(toolName)) {
+    if (candidateNames.some((name) => exactPatterns.has(name))) {
         return true
     }
 
-    return globPatterns.some((pattern) => matchesGlob(toolName, pattern))
+    return candidateNames.some((name) =>
+        globPatterns.some((pattern) => matchesGlob(name, pattern)),
+    )
 }

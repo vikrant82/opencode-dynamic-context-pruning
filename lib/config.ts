@@ -14,6 +14,7 @@ export interface Deduplication {
 
 export interface CompressConfig {
     mode: CompressMode
+    model?: string
     permission: Permission
     showCompression: boolean
     summaryBuffer: boolean
@@ -87,7 +88,7 @@ type CompressOverride = Partial<CompressConfig>
 
 export interface PruneConfig {
     enabled: boolean
-    permission: "ask" | "deny"
+    permission: Permission
     nudge: {
         enabled: boolean
         contextThreshold: number
@@ -147,6 +148,7 @@ export const VALID_CONFIG_KEYS = new Set([
     "manualMode.automaticStrategies",
     "compress",
     "compress.mode",
+    "compress.model",
     "compress.permission",
     "compress.showCompression",
     "compress.summaryBuffer",
@@ -220,10 +222,10 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
                 if (value !== undefined && typeof value !== "boolean")
                     errors.push({ key, expected: "boolean", actual: typeof value })
             }
-            if (p.permission !== undefined && !["ask", "deny"].includes(p.permission))
+            if (p.permission !== undefined && !["ask", "allow", "deny"].includes(p.permission))
                 errors.push({
                     key: "prune.permission",
-                    expected: '"ask" | "deny"',
+                    expected: '"ask" | "allow" | "deny"',
                     actual: String(p.permission),
                 })
             if (
@@ -457,6 +459,17 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
                     key: "compress.mode",
                     expected: '"range" | "message"',
                     actual: JSON.stringify(compress.mode),
+                })
+            }
+
+            if (
+                compress.model !== undefined &&
+                (typeof compress.model !== "string" || compress.model.trim().length === 0)
+            ) {
+                errors.push({
+                    key: "compress.model",
+                    expected: "non-empty string (e.g. 'provider/model')",
+                    actual: JSON.stringify(compress.model),
                 })
             }
 
@@ -1011,32 +1024,26 @@ function mergeStrategies(
     return {
         deduplication: {
             enabled: override.deduplication?.enabled ?? base.deduplication.enabled,
-            protectedTools: [
-                ...new Set([
-                    ...base.deduplication.protectedTools,
-                    ...(override.deduplication?.protectedTools ?? []),
-                ]),
-            ],
+            protectedTools:
+                override.deduplication?.protectedTools !== undefined
+                    ? [...new Set(override.deduplication.protectedTools)]
+                    : base.deduplication.protectedTools,
         },
         purgeErrors: {
             enabled: override.purgeErrors?.enabled ?? base.purgeErrors.enabled,
             turns: override.purgeErrors?.turns ?? base.purgeErrors.turns,
-            protectedTools: [
-                ...new Set([
-                    ...base.purgeErrors.protectedTools,
-                    ...(override.purgeErrors?.protectedTools ?? []),
-                ]),
-            ],
+            protectedTools:
+                override.purgeErrors?.protectedTools !== undefined
+                    ? [...new Set(override.purgeErrors.protectedTools)]
+                    : base.purgeErrors.protectedTools,
         },
         staleTools: {
             enabled: override.staleTools?.enabled ?? base.staleTools.enabled,
             turns: override.staleTools?.turns ?? base.staleTools.turns,
-            protectedTools: [
-                ...new Set([
-                    ...base.staleTools.protectedTools,
-                    ...(override.staleTools?.protectedTools ?? []),
-                ]),
-            ],
+            protectedTools:
+                override.staleTools?.protectedTools !== undefined
+                    ? [...new Set(override.staleTools.protectedTools)]
+                    : base.staleTools.protectedTools,
         },
     }
 }
@@ -1051,6 +1058,10 @@ function mergeCompress(
 
     return {
         mode: override.mode ?? base.mode,
+        model:
+            typeof override.model === "string" && override.model.trim().length > 0
+                ? override.model.trim()
+                : base.model,
         permission: override.permission ?? base.permission,
         showCompression: override.showCompression ?? base.showCompression,
         summaryBuffer: override.summaryBuffer ?? base.summaryBuffer,
@@ -1063,7 +1074,10 @@ function mergeCompress(
         nudgeFrequency: override.nudgeFrequency ?? base.nudgeFrequency,
         iterationNudgeThreshold: override.iterationNudgeThreshold ?? base.iterationNudgeThreshold,
         nudgeForce: override.nudgeForce ?? base.nudgeForce,
-        protectedTools: [...new Set([...base.protectedTools, ...(override.protectedTools ?? [])])],
+        protectedTools:
+            override.protectedTools !== undefined
+                ? [...new Set(override.protectedTools)]
+                : base.protectedTools,
         protectTags: override.protectTags ?? base.protectTags,
         protectUserMessages: override.protectUserMessages ?? base.protectUserMessages,
     }
@@ -1079,7 +1093,10 @@ function mergeCommands(
 
     return {
         enabled: override.enabled ?? base.enabled,
-        protectedTools: [...new Set([...base.protectedTools, ...(override.protectedTools ?? [])])],
+        protectedTools:
+            override.protectedTools !== undefined
+                ? [...new Set(override.protectedTools)]
+                : base.protectedTools,
     }
 }
 

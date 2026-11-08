@@ -52,6 +52,10 @@ test("prune command commit records candidate ids in notifiedToolIds", async () =
     const { ctx } = makePruneCtx(["--older-than", "150"])
     addTool(ctx.state, "call_a", "bash", { turn: 10, tokenCount: 1200 })
     addTool(ctx.state, "call_b", "serena_find_symbol", { turn: 20, tokenCount: 800 })
+    ctx.messages = [
+        toolMessage("call_a", "bash", "output a"),
+        toolMessage("call_b", "serena_find_symbol", "output b"),
+    ]
     await handlePruneCommand(ctx)
     assert.ok(ctx.state.prune.notifiedToolIds.has("call_a"))
     assert.ok(ctx.state.prune.notifiedToolIds.has("call_b"))

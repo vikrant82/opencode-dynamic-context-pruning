@@ -3,15 +3,30 @@ import type { Logger } from "../logger"
 import type { PluginConfig } from "../config"
 import { isMessageCompacted } from "../state/utils"
 import { createSyntheticUserMessage, replaceBlockIdsWithBlocked } from "./utils"
-import { getLastRealUserMessageIndex, getLastUserMessage } from "./query"
+import {
+    getLastRealUserMessageIndex,
+    getLastUserMessage,
+    PEER_MESSAGE_TOOL_NAME,
+    isPeerMessageEnvelopePart,
+    splitPeerMessageEnvelope,
+    isAnsweredPeerMessage,
+    type PeerMessageEnvelopePart,
+} from "./query"
 import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { deduplicate, purgeErrors, staleTools } from "../strategies"
-
-export const PRUNED_TOOL_OUTPUT_REPLACEMENT =
-    "[Output removed to save context - information superseded or no longer needed]"
-export const PRUNED_TOOL_ERROR_INPUT_REPLACEMENT = "[input removed due to failed tool call]"
-export const PRUNED_QUESTION_INPUT_REPLACEMENT =
-    "[questions removed - see output for user's answers]"
+import { applyToolPruneEffects, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
+export {
+    PRUNED_TOOL_OUTPUT_REPLACEMENT,
+    PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
+    PRUNED_QUESTION_INPUT_REPLACEMENT,
+} from "./tool-pruning"
+export {
+    PEER_MESSAGE_TOOL_NAME,
+    isPeerMessageEnvelopePart,
+    splitPeerMessageEnvelope,
+    isAnsweredPeerMessage,
+    type PeerMessageEnvelopePart,
+}
 
 export const prune = (
     state: SessionState,
@@ -26,10 +41,8 @@ export const prune = (
 
     filterCompressedRanges(state, logger, config, messages)
     // pruneFullTool(state, logger, messages)
-    const prunedToolIds = pruneToolOutputs(state, logger, messages)
+    const prunedToolIds = pruneToolPayloads(state, messages)
     pruneReasoning(state, messages)
-    pruneToolInputs(state, logger, messages)
-    pruneToolErrors(state, logger, messages)
 
     return prunedToolIds
 }
@@ -94,100 +107,53 @@ const pruneFullTool = (state: SessionState, logger: Logger, messages: WithParts[
     }
 }
 
-const pruneToolOutputs = (state: SessionState, logger: Logger, messages: WithParts[]): string[] => {
-    const prunedIds: string[] = []
-    for (const msg of messages) {
+const pruneToolPayloads = (state: SessionState, messages: WithParts[]): string[] => {
+    const prunedIds = new Set<string>()
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+        const msg = messages[messageIndex]
         if (isMessageCompacted(state, msg)) {
             continue
         }
 
         const parts = Array.isArray(msg.parts) ? msg.parts : []
-        for (const part of parts) {
-            if (part.type !== "tool") {
+        if (msg.info.role === "user") {
+            if (
+                !isAnsweredPeerMessage(messages, messageIndex, {
+                    isCompacted: (m) => isMessageCompacted(state, m),
+                })
+            ) {
                 continue
             }
-            if (part.tool === "dcp_prune") continue
-            if (!state.prune.tools.has(part.callID)) {
-                continue
+            for (const part of parts) {
+                if (!isPeerMessageEnvelopePart(part)) continue
+                if (!state.prune.tools.has(part.id)) continue
+                const { headerLine, body } = splitPeerMessageEnvelope(part.text)
+                if (body === PRUNED_TOOL_OUTPUT_REPLACEMENT) continue
+                part.text = `${headerLine}\n${PRUNED_TOOL_OUTPUT_REPLACEMENT}`
+                prunedIds.add(part.id)
             }
-            if (part.state.status !== "completed") {
-                continue
-            }
-            if (part.tool === "question" || part.tool === "edit" || part.tool === "write") {
-                if (!state.prune.explicitTools.has(part.callID)) {
-                    continue
-                }
-            }
-
-            if (part.state.output !== PRUNED_TOOL_OUTPUT_REPLACEMENT) {
-                prunedIds.push(part.callID)
-            }
-            part.state.output = PRUNED_TOOL_OUTPUT_REPLACEMENT
-        }
-    }
-    return prunedIds
-}
-
-const pruneToolInputs = (state: SessionState, logger: Logger, messages: WithParts[]): void => {
-    for (const msg of messages) {
-        if (isMessageCompacted(state, msg)) {
             continue
         }
 
-        const parts = Array.isArray(msg.parts) ? msg.parts : []
         for (const part of parts) {
             if (part.type !== "tool") {
                 continue
             }
             if (part.tool === "dcp_prune") continue
-
-            if (!state.prune.tools.has(part.callID)) {
-                continue
-            }
-            if (part.state.status !== "completed") {
-                continue
-            }
-            if (part.tool !== "question") {
-                continue
-            }
-
-            if (part.state.input?.questions !== undefined) {
-                part.state.input.questions = PRUNED_QUESTION_INPUT_REPLACEMENT
-            }
+            const defaultPruned = state.prune.tools.has(part.callID)
+            const argumentsPruned = state.prune.toolArguments.has(part.callID)
+            if (!defaultPruned && !argumentsPruned) continue
+            const before = JSON.stringify(part.state)
+            applyToolPruneEffects(part, {
+                defaultPruned,
+                argumentsPruned,
+                explicitDefault: state.prune.explicitTools.has(part.callID),
+                explicitArguments: state.prune.explicitToolArguments.has(part.callID),
+            })
+            if (before !== JSON.stringify(part.state)) prunedIds.add(part.callID)
         }
     }
-}
-
-const pruneToolErrors = (state: SessionState, logger: Logger, messages: WithParts[]): void => {
-    for (const msg of messages) {
-        if (isMessageCompacted(state, msg)) {
-            continue
-        }
-
-        const parts = Array.isArray(msg.parts) ? msg.parts : []
-        for (const part of parts) {
-            if (part.type !== "tool") {
-                continue
-            }
-            if (part.tool === "dcp_prune") continue
-            if (!state.prune.tools.has(part.callID)) {
-                continue
-            }
-            if (part.state.status !== "error") {
-                continue
-            }
-
-            // Prune all string inputs for errored tools
-            const input = part.state.input
-            if (input && typeof input === "object") {
-                for (const key of Object.keys(input)) {
-                    if (typeof input[key] === "string") {
-                        input[key] = PRUNED_TOOL_ERROR_INPUT_REPLACEMENT
-                    }
-                }
-            }
-        }
-    }
+    return [...prunedIds]
 }
 
 const filterCompressedRanges = (

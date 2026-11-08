@@ -25,6 +25,10 @@ export function StatusDialog(props: {
     )
 }
 
+/**
+ * Present a read-only context snapshot with signed reduction estimates. Rendering
+ * is synchronous; source state/parts are never mutated and analysis errors propagate.
+ */
 export function ContextDialog(props: {
     api: TuiApi
     state: SessionState
@@ -53,9 +57,15 @@ export function ContextDialog(props: {
                 <Metric theme={theme} label="Active pruned targets" value={`${activePruned}`} />
                 <Metric
                     theme={theme}
-                    label="Tokens pruned"
+                    label="Estimated net reduction"
                     value={`~${formatTokenCount(breakdown.prunedTokens)}`}
-                    hint="tokens"
+                />
+                <ToolAccountingDetails
+                    api={props.api}
+                    defaultTokens={breakdown.toolDefaultPruneTokens}
+                    argumentTokens={breakdown.toolArgumentPruneTokens}
+                    hasArguments={breakdown.hasArgumentPrunes}
+                    hasLegacyEstimates={breakdown.hasLegacyEstimates}
                 />
             </Card>
             <Card theme={theme} title="Breakdown">
@@ -92,10 +102,15 @@ export function ContextDialog(props: {
                     detail={`~${formatTokenCount(breakdown.tools)} tokens`}
                 />
             </Card>
+            <ReductionEstimateNote api={props.api} />
         </DcpFrame>
     )
 }
 
+/**
+ * Present session and persisted all-time estimates without adding their component
+ * detail twice. Synchronous, read-only rendering; invalid report/render errors propagate.
+ */
 export function StatsDialog(props: { api: TuiApi; report: StatsReport; onBack: () => void }) {
     const theme = props.api.theme.current
     const ratio = formatRatio(props.report.sessionTokens, props.report.sessionSummaryTokens)
@@ -104,10 +119,10 @@ export function StatsDialog(props: { api: TuiApi; report: StatsReport; onBack: (
             <Card theme={theme} title="Session">
                 <Metric
                     theme={theme}
-                    label="Tokens saved"
+                    label="Estimated net reduction"
                     value={`~${formatTokenCount(props.report.sessionTokens)}`}
-                    hint="tokens"
                 />
+                <ToolAccountingDetails api={props.api} {...props.report.toolAccounting} />
                 <Metric
                     theme={theme}
                     label="Summary size"
@@ -130,9 +145,15 @@ export function StatsDialog(props: { api: TuiApi; report: StatsReport; onBack: (
             <Card theme={theme} title="All time">
                 <Metric
                     theme={theme}
-                    label="Tokens saved"
+                    label="Estimated net reduction"
                     value={`~${formatTokenCount(props.report.allTime.totalTokens)}`}
-                    hint="tokens"
+                />
+                <ToolAccountingDetails
+                    api={props.api}
+                    defaultTokens={props.report.allTime.toolDefaultPruneTokens}
+                    argumentTokens={props.report.allTime.toolArgumentPruneTokens}
+                    hasArguments={props.report.allTime.hasArgumentPrunes}
+                    hasLegacyEstimates={props.report.allTime.hasLegacyEstimates}
                 />
                 <Metric
                     theme={theme}
@@ -150,7 +171,46 @@ export function StatsDialog(props: { api: TuiApi; report: StatsReport; onBack: (
                     value={`${props.report.allTime.sessionCount}`}
                 />
             </Card>
+            <ReductionEstimateNote api={props.api} />
         </DcpFrame>
+    )
+}
+
+function ToolAccountingDetails(props: {
+    api: TuiApi
+    defaultTokens: number
+    argumentTokens: number
+    hasArguments: boolean
+    hasLegacyEstimates: boolean
+}) {
+    const theme = props.api.theme.current
+    return (
+        <box flexDirection="column">
+            <Metric
+                theme={theme}
+                label="Known net tool reduction"
+                value={`~${formatTokenCount(props.defaultTokens + props.argumentTokens)}`}
+            />
+            {props.hasArguments ? (
+                <text fg={theme.textMuted}>
+                    {`Explicit argument contribution: ~${formatTokenCount(props.argumentTokens)} (included in total)`}
+                </text>
+            ) : null}
+            {props.hasLegacyEstimates ? (
+                <text fg={theme.textMuted}>
+                    Includes legacy/unverified estimates; historical totals retained.
+                </text>
+            ) : null}
+        </box>
+    )
+}
+
+function ReductionEstimateNote(props: { api: TuiApi }) {
+    return (
+        <text fg={props.api.theme.current.textMuted}>
+            Reduction totals mix tool estimates and compression; not measured prompt or billing
+            savings.
+        </text>
     )
 }
 

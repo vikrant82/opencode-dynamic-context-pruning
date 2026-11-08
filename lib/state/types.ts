@@ -20,6 +20,27 @@ export interface ToolParameterEntry {
 export interface SessionStats {
     pruneTokenCounter: number
     totalPruneTokens: number
+    accountingVersion: 2
+    toolDefaultPruneTokens: number
+    toolArgumentPruneTokens: number
+    hasLegacyEstimates: boolean
+}
+
+/** Effective component marks; explicit flags retain existing protection semantics. */
+export interface ToolPruneEffects {
+    defaultPruned: boolean
+    argumentsPruned: boolean
+    explicitDefault: boolean
+    explicitArguments: boolean
+}
+
+/** Signed finite payload estimates; semantic changes can have a zero token delta. */
+export interface ToolPruneDelta {
+    defaultTokens: number
+    argumentTokens: number
+    totalTokens: number
+    defaultChanged: boolean
+    argumentsChanged: boolean
 }
 
 export interface PrunedMessageEntry {
@@ -74,6 +95,10 @@ export interface ManualPruneBatch {
     selector: string
     toolIds: string[]
     estTokens: number
+    argumentToolIds?: string[]
+    defaultEstTokens?: number
+    argumentEstTokens?: number
+    accountingVersion?: 2
 }
 
 export interface PrunePreviewGroup {
@@ -85,14 +110,24 @@ export interface PrunePreview {
     olderThan: number
     toolGlobs?: string[]
     groups: PrunePreviewGroup[]
+    /** Informational only: an apply request must explicitly opt in again. */
+    toolArguments?: boolean
 }
 
 export interface Prune {
+    /** Signed known contribution to the unflushed counter, not cumulative history. */
+    pendingToolTokens: number
+    pendingDefaultToolIds: Set<string>
+    pendingArgumentToolIds: Set<string>
     tools: Map<string, number>
+    toolArguments: Map<string, number>
+    netToolIds: Set<string>
     reasoning: Map<string, number>
     messages: PruneMessagesState
     explicitTools: Set<string>
+    explicitToolArguments: Set<string>
     notifiedToolIds: Set<string>
+    notifiedArgumentIds: Set<string>
     batches: ManualPruneBatch[]
     preview: PrunePreview | null
 }
@@ -112,6 +147,20 @@ export interface Nudges {
     contextLimitAnchors: Set<string>
     turnNudgeAnchors: Set<string>
     iterationNudgeAnchors: Set<string>
+}
+
+export interface SystemPromptBreakdown {
+    instructions: number
+    skills?: number
+    skillCount?: number
+    agentAndEnv: number
+    dcpPrompt: number
+}
+
+export interface ToolSchemaGroup {
+    label: string
+    tokens: number
+    toolCount: number
 }
 
 export interface SessionState {
@@ -140,4 +189,7 @@ export interface SessionState {
     currentTurn: number
     modelContextLimit: number | undefined
     systemPromptTokens: number | undefined
+    rawSystemPromptTokens: number | undefined
+    rawSystemPromptBreakdown?: SystemPromptBreakdown
+    rawToolSchemaGroups?: ToolSchemaGroup[]
 }

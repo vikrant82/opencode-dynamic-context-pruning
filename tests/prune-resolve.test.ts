@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { addTool, buildPruneConfig, buildState } from "./prune-helpers"
+import { addTool, buildPruneConfig, buildState, toolMessage } from "./prune-helpers"
 import { resolvePruneCandidates } from "../lib/commands/prune"
 import type { WithParts } from "../lib/state"
+import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
 
 const noMessages: WithParts[] = []
 
@@ -96,6 +97,32 @@ test("already-pruned tools are skipped and reported", () => {
     assert.equal(res.skips.alreadyPruned, 1)
 })
 
+test("argument upgrades remain subject to existing protections unless explicitly selected", () => {
+    const state = buildState(200)
+    addTool(state, "base", "bash", { turn: 10 })
+    addTool(state, "protected", "edit", { turn: 10 })
+    state.prune.tools.set("base", 100)
+    state.prune.tools.set("protected", 100)
+    const config = buildPruneConfig()
+    const ordinary = resolvePruneCandidates(state, config, noMessages, {
+        olderThan: 100,
+        toolArguments: true,
+    })
+    assert.deepEqual(
+        ordinary.candidates.map((candidate) => candidate.id),
+        ["base"],
+    )
+    const explicit = resolvePruneCandidates(state, config, noMessages, {
+        olderThan: 100,
+        toolArguments: true,
+        toolGlobs: ["edit"],
+    })
+    assert.deepEqual(
+        explicit.candidates.map((candidate) => candidate.id),
+        ["protected"],
+    )
+})
+
 test("already-pruned protected tools are classified only as already pruned", () => {
     const state = buildState(200)
     addTool(state, "read-call", "read", { turn: 10 })
@@ -129,4 +156,148 @@ test("no glob match reports globMatched 0", () => {
     })
     assert.deepEqual(res.candidates, [])
     assert.equal(res.globMatched, 0)
+})
+
+test("excluded IDs distinguish intentional suppression from missing or otherwise ineligible work", () => {
+    const state = buildState(10)
+    state.lastCompaction = 5
+    const messages: WithParts[] = []
+    for (const [id, tool, status, turn] of [
+        ["eligible", "task", "completed", 1],
+        ["protected", "skill", "completed", 1],
+        ["builtin", "question", "completed", 1],
+        ["running", "task", "running", 1],
+        ["pending", "task", "pending", 1],
+        ["young", "task", "completed", 10],
+        ["compacted", "task", "completed", 1],
+        ["compressed", "task", "completed", 1],
+        ["already", "task", "completed", 1],
+        ["semantic-noop", "task", "completed", 1],
+        ["numeric-error", "task", "error", 1],
+        ["host-cleared", "task", "completed", 1],
+        ["self", "dcp_prune", "completed", 1],
+    ] as const) {
+        addTool(state, id, tool, { turn, status })
+        const message = toolMessage(id, tool, "finding", status)
+        message.info.sessionID = state.sessionId!
+        message.info.time.created = 10
+        messages.push(message)
+    }
+    addTool(state, "missing", "task", { turn: 1 })
+    messages[6].info.time.created = 1
+    state.prune.messages.byMessageId.set("msg_compressed", {
+        tokenCount: 0,
+        allBlockIds: [1],
+        activeBlockIds: [1],
+    })
+    state.prune.tools.set("already", 7)
+    ;(messages[9].parts[0] as any).state.output = PRUNED_TOOL_OUTPUT_REPLACEMENT
+    ;(messages[10].parts[0] as any).state = {
+        status: "error",
+        input: { timeout: 1 },
+        error: "retained error",
+    }
+    ;(messages[11].parts[0] as any).state.time = { compacted: 9 }
+    const source = structuredClone(messages)
+    const result = resolvePruneCandidates(
+        state,
+        buildPruneConfig({ protectedTools: ["skill"] }),
+        messages,
+        { olderThan: 1, skipToolOutputs: true },
+    )
+    assert.deepEqual(result.candidates, [])
+    assert.deepEqual([...result.excludedToolIds!], ["eligible"])
+    assert.equal(result.skips.protected, 1)
+    assert.equal(result.skips.builtinSkip, 1)
+    assert.equal(result.skips.compressed, 1)
+    assert.equal(result.skips.alreadyPruned, 1)
+    assert.deepEqual(messages, source)
+})
+
+test("partial task exclusions keep only real remaining components eligible", () => {
+    const state = buildState(10)
+    addTool(state, "completed", "task", { turn: 1 })
+    addTool(state, "failed", "task", { turn: 1, status: "error" })
+    const completed = toolMessage("completed", "task", "finding")
+    const failed = toolMessage("failed", "task", "", "error")
+    ;(completed.parts[0] as any).state.input = { prompt: "brief" }
+    ;(failed.parts[0] as any).state = {
+        status: "error",
+        input: { prompt: "brief", timeout: 1 },
+        error: "failed",
+    }
+    const messages = [completed, failed]
+    const inputSkip = resolvePruneCandidates(state, buildPruneConfig(), messages, {
+        olderThan: 1,
+        toolArguments: true,
+        skipSubagentsInputs: true,
+    })
+    assert.deepEqual(
+        inputSkip.candidates.map((candidate) => candidate.id),
+        ["completed"],
+    )
+    assert.deepEqual([...inputSkip.excludedToolIds!], ["failed"])
+    const outputSkip = resolvePruneCandidates(state, buildPruneConfig(), messages, {
+        olderThan: 1,
+        toolArguments: true,
+        skipSubagentsOutputs: true,
+    })
+    assert.deepEqual(
+        outputSkip.candidates.map((candidate) => candidate.id),
+        ["completed", "failed"],
+    )
+    assert.equal(outputSkip.excludedToolIds, undefined)
+})
+
+test("skip flags preserve default protections while explicit globs still select identities", () => {
+    const state = buildState(10)
+    addTool(state, "protected", "skill", { turn: 1 })
+    addTool(state, "task", "task", { turn: 1 })
+    const messages = [
+        toolMessage("protected", "skill", "answer"),
+        toolMessage("task", "task", "finding"),
+    ]
+    ;(messages[0].parts[0] as any).state.input = { name: "brief" }
+    const config = buildPruneConfig({ protectedTools: ["skill"] })
+    const ordinary = resolvePruneCandidates(state, config, messages, {
+        olderThan: 1,
+        toolArguments: true,
+        skipSubagents: true,
+    })
+    assert.deepEqual(ordinary.candidates, [])
+    assert.deepEqual([...ordinary.excludedToolIds!], ["task"])
+    const explicit = resolvePruneCandidates(state, config, messages, {
+        olderThan: 1,
+        toolArguments: true,
+        toolGlobs: ["skill"],
+        skipToolOutputs: true,
+    })
+    assert.deepEqual(
+        explicit.candidates.map((candidate) => candidate.id),
+        ["protected"],
+    )
+    assert.equal(explicit.excludedToolIds, undefined)
+})
+
+test("manual mode puts all tools on the table without requiring explicit globs", () => {
+    const state = buildState(10)
+    state.manualMode = "active"
+    addTool(state, "c1", "read", { turn: 2 })
+    addTool(state, "c2", "question", { turn: 2 })
+    addTool(state, "c3", "edit", { turn: 2 })
+    addTool(state, "c4", "write", { turn: 2 })
+    addTool(state, "c5", "serena_find_symbol", { turn: 2 })
+    addTool(state, "c6", "task", { turn: 2 })
+    const result = resolvePruneCandidates(
+        state,
+        buildPruneConfig({ protectedTools: ["serena_*", "task", "read"] }),
+        [],
+        { olderThan: 5 },
+    )
+    assert.deepEqual(
+        result.candidates.map((c) => c.id),
+        ["c1", "c2", "c3", "c4", "c5", "c6"],
+    )
+    assert.equal(result.skips.builtinSkip, 0)
+    assert.equal(result.skips.protected, 0)
 })

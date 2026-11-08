@@ -20,18 +20,30 @@ export interface HelpCommandContext {
 }
 
 const TUI_COMMANDS: [string, string][] = [
-    ["DCP Context", "Show token usage breakdown for current session"],
-    ["DCP Stats", "Show DCP pruning statistics"],
-    ["DCP Help", "Show this help in a modal"],
+    ["/dcp context", "Show token usage breakdown for current session"],
+    ["/dcp stats", "Show DCP pruning statistics"],
+    ["/dcp manual [on|off]", "Toggle manual mode (disables automatic compression nudges)"],
+    ["/dcp", "Show this help"],
 ]
 
 const TOOL_COMMANDS: Record<string, [string, string]> = {
-    compress: ["/dcp-compress [focus]", "Trigger manual compress tool execution"],
-    decompress: ["/dcp decompress <n>", "Restore selected compression"],
-    recompress: ["/dcp recompress <n>", "Re-apply a user-decompressed compression"],
+    compress: [
+        "/dcp-compress [focus|mXXXX..mYYYY]",
+        "Trigger manual compress tool execution (uses compress.model when configured; optionally targets a message range)",
+    ],
+    topics: [
+        "/dcp-compress topics [--llm]",
+        "List high-level compressible topics and token counts (instant local default; --llm uses compress.model)",
+    ],
+    decompress: ["/dcp decompress <bN>", "Restore a compressed block (e.g. /dcp decompress b1)"],
+    recompress: ["/dcp recompress <bN>", "Re-apply a user-decompressed block"],
+    sweep: [
+        "/dcp sweep [count|--all]",
+        "Prune all tool outputs since the last user message (or last N tools)",
+    ],
     prune: [
-        "/dcp prune --older-than <n> [--top-N] [--tools …] [--reasoning] [--dry-run]",
-        "Prune old tools; all ignores protections (top-5 + reasoning); use --top-5 to respect them",
+        "/dcp prune --older-than <n> [--top-N] [--tools …] [--reasoning] [--tool-arguments] [skip flags] [--dry-run]",
+        "Prune old tools; manual mode and all ignore ordinary protections (top-5 + reasoning for all) while all preserves task inputs and outputs even with --tool-arguments. In auto mode, use --top-5 to respect other protections. Arguments stay intact unless explicitly opted in; legacy question/error input scrubs are a separate default effect. Skip flags: --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs. Repeat desired argument/skip flags on apply; they do not restore earlier prunes. Answered [Peer message · ...] envelopes are indexed as peer_message (header preserved)",
     ],
     unprune: ["/dcp unprune [--all]", "Revert manual prune batches"],
 }
@@ -41,6 +53,10 @@ function getVisibleCommands(state: SessionState, config: PluginConfig): [string,
 
     if (compressPermission(state, config) !== "deny") {
         commands.push(TOOL_COMMANDS.compress)
+        commands.push(TOOL_COMMANDS.topics)
+        commands.push(TOOL_COMMANDS.decompress)
+        commands.push(TOOL_COMMANDS.recompress)
+        commands.push(TOOL_COMMANDS.sweep)
         commands.push(TOOL_COMMANDS.prune)
         commands.push(TOOL_COMMANDS.unprune)
     }

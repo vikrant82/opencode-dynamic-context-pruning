@@ -1,0 +1,4143 @@
+import assert from "node:assert/strict"
+import { afterEach, beforeEach, describe, it } from "node:test"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { register } from "node:module"
+
+// lib/config.ts imports jsonc-parser's ESM build, which Node/tsx loads as CJS
+// (the package has no "type": "module"). The esbuild bundle sidesteps this by
+// bundling jsonc-parser; for direct tsx runs of src/server.ts, force those files
+// back to real ESM with an inline load hook (matching tests/command-registration.test.ts).
+register(
+    `data:text/javascript,${encodeURIComponent(`
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+export async function load(url, context, next) {
+    if (url.includes("/node_modules/jsonc-parser/lib/esm/") && url.endsWith(".js")) {
+        const source = await readFile(fileURLToPath(url), "utf-8")
+        return { format: "module", source, shortCircuit: true }
+    }
+    return next(url, context)
+}
+`)}`,
+)
+
+// Isolate HOME, XDG_*, and OPENCODE_* before importing ../src/server so verbatim
+// lib/config.ts:918 (GLOBAL_CONFIG_DIR) and lib/state/persistence.ts:72 (STORAGE_DIR)
+// bind to an isolated temp root rather than host ~/.config or shell OPENCODE_CONFIG_DIR.
+const initialIsolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-v2-init-"))
+const initialModuleStorageDir = path.join(
+    initialIsolatedRoot,
+    "data",
+    "opencode",
+    "storage",
+    "plugin",
+    "dcp",
+)
+const savedInitialEnv = {
+    HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+    XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+    OPENCODE_PROFILE: process.env.OPENCODE_PROFILE,
+    OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
+    OPENCODE_CONFIG: process.env.OPENCODE_CONFIG,
+    OPENCODE_SERVER_PASSWORD: process.env.OPENCODE_SERVER_PASSWORD,
+    OPENCODE_SERVER_USERNAME: process.env.OPENCODE_SERVER_USERNAME,
+}
+process.env.HOME = path.join(initialIsolatedRoot, "home")
+process.env.XDG_CONFIG_HOME = path.join(initialIsolatedRoot, "config")
+process.env.XDG_DATA_HOME = path.join(initialIsolatedRoot, "data")
+process.env.XDG_STATE_HOME = path.join(initialIsolatedRoot, "state")
+process.env.XDG_CACHE_HOME = path.join(initialIsolatedRoot, "cache")
+process.env.OPENCODE_PROFILE = "work"
+delete process.env.OPENCODE_CONFIG_DIR
+delete process.env.OPENCODE_CONFIG
+delete process.env.OPENCODE_SERVER_PASSWORD
+delete process.env.OPENCODE_SERVER_USERNAME
+process.on("exit", () => {
+    for (const [key, val] of Object.entries(savedInitialEnv)) {
+        if (val === undefined) delete process.env[key]
+        else process.env[key] = val
+    }
+    try {
+        fs.rmSync(initialIsolatedRoot, { recursive: true, force: true })
+    } catch {}
+})
+
+const { default: serverPlugin, setupDcpServer } = await import("../src/server")
+import tuiPlugin, { setupDcpTuiCompanion } from "../src/tui"
+import {
+    DCP_SYNTHETIC_MARKER,
+    applyWithPartsToV2Messages,
+    convertV2MessagesToWithParts,
+    createV2AdapterRuntime,
+    filterContextToolsAndSkillsInPlugin,
+    handleGenerateHook,
+    handleSideGenerateHttpRequest,
+} from "../src/v2-adapter"
+import { DcpToastRpc, emitDcpToast, type DcpToastPayload } from "../src/toast-bus"
+import type { Plugin as ServerPlugin } from "@opencode/plugin"
+import type { Plugin as TuiPluginNs } from "@opencode/plugin/tui"
+
+function makeMockServerContext(
+    tmpDir: string,
+    overrides?: Partial<Record<string, any>>,
+): ServerPlugin.Context {
+    const base: Record<string, any> = {
+        options: {},
+        location: {
+            directory: tmpDir,
+            worktree: tmpDir,
+        },
+        tool: {
+            list: async () => [],
+            hook: async () => ({ dispose: async () => {} }),
+            transform: async () => ({ dispose: async () => {} }),
+        },
+        command: {
+            list: async () => [],
+            transform: async () => ({ dispose: async () => {} }),
+        },
+        session: {
+            hook: async () => ({ dispose: async () => {} }),
+            get: async () => ({ id: "ses_1" }),
+            context: async () => [],
+            todo: async () => [],
+            prompt: async () => ({ messageID: "msg_p1" }),
+            synthetic: async () => ({ messageID: "msg_s1" }),
+            generate: async () => ({ text: "" }),
+            abort: async () => {},
+        },
+        permission: {
+            list: async () => [],
+            check: async () => "allow",
+            assert: async () => {},
+            reply: async () => {},
+            hook: async () => ({ dispose: async () => {} }),
+        },
+        agent: {
+            get: async () => undefined,
+            list: async () => [],
+            transform: async () => ({ dispose: async () => {} }),
+        },
+        skill: {
+            get: async () => undefined,
+            list: async () => [],
+            transform: async () => ({ dispose: async () => {} }),
+        },
+        mcp: {
+            list: async () => [],
+            transform: async () => ({ dispose: async () => {} }),
+        },
+        rpc: {
+            register: async () => ({
+                events: { emit: async () => {} },
+                dispose: async () => {},
+            }),
+        },
+        storage: {
+            read: async () => undefined,
+            write: async () => {},
+            remove: async () => {},
+            list: async () => [],
+        },
+        event: {
+            subscribe: () => ({
+                async *[Symbol.asyncIterator]() {},
+            }),
+        },
+    }
+    return { ...base, ...(overrides ?? {}) } as unknown as ServerPlugin.Context
+}
+
+async function waitForPendingGenerateCalls(
+    pendingCalls: ReadonlyArray<unknown>,
+    expectedCount: number,
+    timeoutMs = 5000,
+): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (pendingCalls.length < expectedCount) {
+        if (Date.now() >= deadline) {
+            throw new assert.AssertionError({
+                message: `Timed out after ${timeoutMs}ms waiting for pendingGenerateCalls (expected >= ${expectedCount}, actual ${pendingCalls.length})`,
+                actual: pendingCalls.length,
+                expected: expectedCount,
+                operator: ">=",
+            })
+        }
+        await new Promise((r) => setTimeout(r, 5))
+    }
+}
+
+describe("07-opencode-dcp v2 port seams", () => {
+    let tmpDir: string
+    let prevHome: string | undefined
+    let prevXdgConfig: string | undefined
+    let prevXdgData: string | undefined
+    let prevXdgState: string | undefined
+    let prevXdgCache: string | undefined
+    let prevProfile: string | undefined
+    let prevOpencodeConfigDir: string | undefined
+    let prevOpencodeConfig: string | undefined
+    let prevServerPassword: string | undefined
+    let prevServerUsername: string | undefined
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-v2-test-"))
+        fs.rmSync(initialModuleStorageDir, { recursive: true, force: true })
+
+        prevHome = process.env.HOME
+        prevXdgConfig = process.env.XDG_CONFIG_HOME
+        prevXdgData = process.env.XDG_DATA_HOME
+        prevXdgState = process.env.XDG_STATE_HOME
+        prevXdgCache = process.env.XDG_CACHE_HOME
+        prevProfile = process.env.OPENCODE_PROFILE
+        prevOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR
+        prevOpencodeConfig = process.env.OPENCODE_CONFIG
+        prevServerPassword = process.env.OPENCODE_SERVER_PASSWORD
+        prevServerUsername = process.env.OPENCODE_SERVER_USERNAME
+
+        process.env.HOME = path.join(tmpDir, "home")
+        process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config")
+        process.env.XDG_DATA_HOME = path.join(tmpDir, "data")
+        process.env.XDG_STATE_HOME = path.join(tmpDir, "state")
+        process.env.XDG_CACHE_HOME = path.join(tmpDir, "cache")
+        process.env.OPENCODE_PROFILE = "work"
+        delete process.env.OPENCODE_CONFIG_DIR
+        delete process.env.OPENCODE_CONFIG
+        delete process.env.OPENCODE_SERVER_PASSWORD
+        delete process.env.OPENCODE_SERVER_USERNAME
+
+        const opencodeConfigDir = path.join(process.env.XDG_CONFIG_HOME, "opencode")
+        fs.mkdirSync(opencodeConfigDir, { recursive: true })
+        fs.writeFileSync(
+            path.join(opencodeConfigDir, "dcp.jsonc"),
+            JSON.stringify({
+                enabled: true,
+                debug: false,
+                pruneNotification: "toast",
+                pruneNotificationType: "minimal",
+                manualMode: { enabled: false, automaticStrategies: true },
+                commands: { enabled: true, protectedTools: [] },
+                prune: {
+                    enabled: true,
+                    permission: "allow",
+                    showPrune: true,
+                    nudge: { enabled: true, frequency: 5 },
+                    protectedTools: [],
+                },
+                compress: {
+                    mode: "range",
+                    permission: "ask",
+                    showCompression: true,
+                    summaryBuffer: false,
+                    maxContextLimit: "80%",
+                    minContextLimit: 50000,
+                    nudgeFrequency: 5,
+                    iterationNudgeThreshold: 15,
+                    nudgeForce: "soft",
+                    protectedTools: [],
+                    protectUserMessages: false,
+                },
+                strategies: {
+                    deduplication: { enabled: true, protectedTools: [] },
+                    purgeErrors: { enabled: true, turns: 4, protectedTools: [] },
+                    staleTools: { enabled: false, turns: 6, protectedTools: [] },
+                },
+            }),
+            "utf8",
+        )
+    })
+
+    afterEach(() => {
+        if (prevHome === undefined) delete process.env.HOME
+        else process.env.HOME = prevHome
+        if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME
+        else process.env.XDG_CONFIG_HOME = prevXdgConfig
+        if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME
+        else process.env.XDG_DATA_HOME = prevXdgData
+        if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME
+        else process.env.XDG_STATE_HOME = prevXdgState
+        if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME
+        else process.env.XDG_CACHE_HOME = prevXdgCache
+        if (prevProfile === undefined) delete process.env.OPENCODE_PROFILE
+        else process.env.OPENCODE_PROFILE = prevProfile
+        if (prevOpencodeConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+        else process.env.OPENCODE_CONFIG_DIR = prevOpencodeConfigDir
+        if (prevOpencodeConfig === undefined) delete process.env.OPENCODE_CONFIG
+        else process.env.OPENCODE_CONFIG = prevOpencodeConfig
+        if (prevServerPassword === undefined) delete process.env.OPENCODE_SERVER_PASSWORD
+        else process.env.OPENCODE_SERVER_PASSWORD = prevServerPassword
+        if (prevServerUsername === undefined) delete process.env.OPENCODE_SERVER_USERNAME
+        else process.env.OPENCODE_SERVER_USERNAME = prevServerUsername
+        fs.rmSync(initialModuleStorageDir, { recursive: true, force: true })
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it("exports server and tui plugin definitions with @opencode/plugin@2.1.4 Plugin.define({ id, setup }) shape", () => {
+        assert.equal(serverPlugin.id, "opencode-dcp")
+        assert.equal(typeof serverPlugin.setup, "function")
+        assert.equal(tuiPlugin.id, "opencode-dcp")
+        assert.equal(typeof tuiPlugin.setup, "function")
+    })
+
+    it("respects Work-only registration when OPENCODE_PROFILE=personal", async () => {
+        process.env.OPENCODE_PROFILE = "personal"
+        let toolTransformCalled = false
+        let hookCalled = false
+        let cmdTransformCalled = false
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async () => ({ dispose: async () => {} }),
+                    transform: async () => {
+                        toolTransformCalled = true
+                        return { dispose: async () => {} }
+                    },
+                },
+                command: {
+                    list: async () => [],
+                    transform: async () => {
+                        cmdTransformCalled = true
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async () => {
+                        hookCalled = true
+                        return { dispose: async () => {} }
+                    },
+                    get: async () => ({ id: "ses_1" }),
+                    context: async () => [],
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_1" }),
+                    synthetic: async () => ({ messageID: "msg_2" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.equal(res.enabled, false)
+        assert.equal(toolTransformCalled, false)
+        assert.equal(hookCalled, false)
+        assert.equal(cmdTransformCalled, false)
+    })
+
+    it("round-trips v2 context.messages through 1.x WithParts transformations and strips synthetic DCP notices", () => {
+        const runtime = createV2AdapterRuntime()
+        runtime.dcpIgnoredMessageIds.add("msg_dcp_notice_1")
+
+        const v2Messages: any[] = [
+            {
+                id: "m1",
+                role: "user",
+                content: [{ type: "text", text: "Hello world" }],
+            },
+            {
+                id: "msg_dcp_notice_1",
+                role: "user",
+                content: [{ type: "text", text: "📊 DCP Context Notice" }],
+            },
+            {
+                id: "m2",
+                role: "assistant",
+                content: [
+                    {
+                        type: "tool-call",
+                        id: "call_1",
+                        name: "read",
+                        input: { filePath: "/tmp/a.txt" },
+                    },
+                ],
+            },
+            {
+                id: "m2_tool",
+                role: "tool",
+                content: [
+                    {
+                        type: "tool-result",
+                        id: "call_1",
+                        name: "read",
+                        result: { type: "text", value: "original file content" },
+                    },
+                ],
+            },
+        ]
+
+        const withParts = convertV2MessagesToWithParts("ses_1", v2Messages, runtime)
+        assert.equal(withParts.length, 3)
+        const assistantWp = withParts.find((wp) => wp.info.id === "m2")!
+        const toolPart = assistantWp.parts.find((p: any) => p.type === "tool") as any
+        toolPart.state.output = "[Output removed to save context]"
+
+        applyWithPartsToV2Messages(v2Messages, withParts, runtime)
+        assert.deepEqual(
+            v2Messages.map((m) => m.id),
+            ["m1", "m2", "m2_tool"],
+        )
+        const toolMsg = v2Messages.find((m) => m.role === "tool")!
+        assert.equal(toolMsg.content[0].result.value, "[Output removed to save context]")
+    })
+
+    it("filters SessionContext.tools Record and skills in-plugin based on agent and config permission rules", () => {
+        const context = {
+            agent: "build",
+            tools: {
+                compress: {
+                    description: "Compress context",
+                    input: { type: "object" as const },
+                },
+                dcp_prune: {
+                    description: "Prune context",
+                    input: { type: "object" as const },
+                },
+                skill: {
+                    description:
+                        "<available_skills>\n<skill><name>secret-skill</name></skill>\n<skill><name>public-skill</name></skill>\n</available_skills>",
+                    input: { type: "object" as const },
+                },
+            } as Record<string, { description: string; input: any }>,
+        }
+
+        const hostPermissions = {
+            global: undefined,
+            agents: {
+                build: {
+                    compress: "deny" as const,
+                    dcp_prune: "allow" as const,
+                    skill: {
+                        "secret-skill": "deny" as const,
+                        "public-skill": "allow" as const,
+                    },
+                },
+            },
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        }
+
+        filterContextToolsAndSkillsInPlugin(context, hostPermissions)
+
+        assert.deepEqual(Object.keys(context.tools), ["dcp_prune", "skill"])
+        assert.equal(context.tools.skill.description.includes("secret-skill"), false)
+        assert.equal(context.tools.skill.description.includes("public-skill"), true)
+    })
+
+    it("supports single-input SessionGenerate hook and Request-based SessionHttpRequest model rewrite", async () => {
+        const runtime = createV2AdapterRuntime()
+        runtime.activeSideGenerateBySession.set(
+            "ses_1",
+            new Set([
+                {
+                    sessionID: "ses_1",
+                    promptText: "Summarize this conversation",
+                    systemPrompt: "You are a context compressor.",
+                    requestedModel: {
+                        providerID: "github-copilot",
+                        modelID: "gpt-4.1",
+                    },
+                    createdAt: Date.now(),
+                },
+            ]),
+        )
+
+        const genInput = {
+            sessionID: "ses_1",
+            system: [{ type: "text" as const, text: "default system" }],
+            messages: [
+                { id: "m1", role: "user", content: [{ type: "text", text: "old" }] },
+                {
+                    id: "m2",
+                    role: "user",
+                    content: [{ type: "text", text: "Summarize this conversation" }],
+                },
+            ],
+            tools: {
+                bash: { description: "Run bash", input: { type: "object" as const } },
+            } as Record<string, any>,
+        }
+        handleGenerateHook(genInput, runtime)
+
+        assert.deepEqual(genInput.system, [
+            { type: "text", text: "You are a context compressor." },
+        ])
+        assert.deepEqual(Object.keys(genInput.tools), [])
+        assert.equal(genInput.messages.length, 1)
+        assert.equal(genInput.messages[0].content[0].text, "Summarize this conversation")
+
+        const httpInput = {
+            sessionID: "ses_1",
+            agent: "build",
+            model: { providerID: "github-copilot", id: "claude-sonnet-4" },
+            kind: "generate" as const,
+            request: new Request("https://api.githubcopilot.com/chat/completions", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "claude-sonnet-4",
+                    messages: [{ role: "user", content: "Summarize this conversation" }],
+                }),
+            }),
+        }
+
+        await handleSideGenerateHttpRequest(httpInput, runtime)
+
+        const parsed = JSON.parse(await httpInput.request.text())
+        assert.equal(parsed.model, "gpt-4.1")
+    })
+
+    it("records cross-provider skip and leaves Request untouched when compression.model uses a different provider", async () => {
+        const runtime = createV2AdapterRuntime()
+        runtime.activeSideGenerateBySession.set(
+            "ses_1",
+            new Set([
+                {
+                    sessionID: "ses_1",
+                    promptText: "Summarize",
+                    systemPrompt: "Sys",
+                    requestedModel: {
+                        providerID: "anthropic",
+                        modelID: "claude-3-5-haiku",
+                    },
+                    createdAt: Date.now(),
+                    handled: true,
+                },
+            ]),
+        )
+
+        const httpInput = {
+            sessionID: "ses_1",
+            agent: "build",
+            model: { providerID: "github-copilot", id: "gpt-4.1" },
+            kind: "generate" as const,
+            request: new Request("https://api.githubcopilot.com/chat/completions", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-4.1",
+                    messages: [{ role: "user", content: "Summarize" }],
+                }),
+            }),
+        }
+
+        await handleSideGenerateHttpRequest(httpInput, runtime)
+
+        const parsed = JSON.parse(await httpInput.request.text())
+        assert.equal(parsed.model, "gpt-4.1")
+        assert.equal(runtime.crossProviderSkips.length, 1)
+        assert.equal(runtime.crossProviderSkips[0].requestedProviderID, "anthropic")
+    })
+
+    it("wires /dcp command via ctx.command.transform editor.add and posts output via ctx.session.synthetic({ resume: false })", async () => {
+        const addedCommands: any[] = []
+        const syntheticCalls: any[] = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async () => ({ id: "ses_cmd_1" }),
+                    context: async () => [],
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p1" }),
+                    synthetic: async (arg: any) => {
+                        syntheticCalls.push(arg)
+                        return { messageID: "msg_syn_1" }
+                    },
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.equal(res.enabled, true)
+        const dcpCmd = addedCommands.find((c) => c.name === "dcp")
+        assert.ok(dcpCmd)
+
+        await dcpCmd.execute({
+            sessionID: "ses_cmd_1",
+            prompt: { text: "help" },
+            delivery: "steer",
+        })
+
+        assert.equal(syntheticCalls.length, 1)
+        const callArg = syntheticCalls[0]
+        assert.equal(callArg.sessionID, "ses_cmd_1")
+        assert.equal(callArg.resume, false)
+        assert.equal(callArg.metadata?.dcpIgnored, true)
+        assert.equal(callArg.text.includes("/dcp"), true)
+        await res.cleanup()
+    })
+
+    it("wires dcp_prune and compress tools via editor.add with codemode:false, ctx.permission.assert, and toolCtx.progress", async () => {
+        const addedTools: any[] = []
+        const assertCalls: any[] = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async () => ({ dispose: async () => {} }),
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(tool: any) {
+                                addedTools.push(tool)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedTools,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async () => ({ id: "ses_tool_1" }),
+                    context: async () => [
+                        {
+                            type: "user",
+                            id: "m1",
+                            time: { created: 1000 },
+                            text: "first user message",
+                        },
+                        {
+                            type: "assistant",
+                            id: "m2",
+                            time: { created: 2000, updated: 2000 },
+                            content: [{ type: "text", text: "assistant reply" }],
+                        },
+                    ],
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p1" }),
+                    synthetic: async () => ({ messageID: "msg_syn" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+                permission: {
+                    list: async () => [],
+                    check: async () => "allow",
+                    assert: async (arg: any) => {
+                        assertCalls.push(arg)
+                    },
+                    reply: async () => {},
+                    hook: async () => ({ dispose: async () => {} }),
+                },
+            }),
+        )
+
+        const pruneTool = addedTools.find((t) => t.name === "dcp_prune")
+        const compressTool = addedTools.find((t) => t.name === "compress")
+        assert.ok(pruneTool)
+        assert.ok(compressTool)
+        assert.deepEqual(pruneTool.options, { codemode: false })
+        assert.deepEqual(compressTool.options, { codemode: false })
+        assert.ok(pruneTool.input)
+        assert.ok(compressTool.input)
+
+        const progressCalls: any[] = []
+        await compressTool.execute(
+            {
+                topic: "auth",
+                content: [
+                    {
+                        startId: "m0001",
+                        endId: "m0002",
+                        summary: "Compressed summary of m1..m2",
+                    },
+                ],
+            },
+            {
+                sessionID: "ses_tool_1",
+                messageID: "m2",
+                id: "call_compress_1",
+                agent: "build",
+                signal: new AbortController().signal,
+                progress: async (meta: any) => {
+                    progressCalls.push(meta)
+                },
+            },
+        )
+
+        assert.equal(assertCalls.length, 1)
+        assert.equal(assertCalls[0].action, "compress")
+        assert.equal(assertCalls[0].sessionID, "ses_tool_1")
+        assert.deepEqual(assertCalls[0].source, {
+            type: "tool",
+            messageID: "m2",
+            id: "call_compress_1",
+        })
+        await res.cleanup()
+    })
+
+    it("delivers server-emitted toasts over the official 2.1.4 RPC/data event stream and cleans up opt-in 0600 fallback file", async () => {
+        const toastShowCalls: any[] = []
+        const dataListeners: Array<(evt: any) => void> = []
+
+        const serverRes = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                rpc: {
+                    register: async (def: any) => {
+                        assert.equal(def.id, DcpToastRpc.id)
+                        return {
+                            events: {
+                                emit: async (name: string, payload: DcpToastPayload) => {
+                                    assert.equal(name, "toast")
+                                    for (const listener of dataListeners) {
+                                        listener({
+                                            details: {
+                                                type: "rpc.opencode-dcp.toast",
+                                                data: payload,
+                                                location: { directory: tmpDir, worktree: tmpDir },
+                                            },
+                                        })
+                                    }
+                                },
+                            },
+                            dispose: async () => {},
+                        }
+                    },
+                },
+            }),
+        )
+
+        const queueFile = path.join(tmpDir, "state", "dcp-toasts.json")
+        const companion = setupDcpTuiCompanion(
+            {
+                ui: {
+                    toast: {
+                        show: (toast: any) => {
+                            toastShowCalls.push(toast)
+                        },
+                        dismiss: () => {},
+                    },
+                },
+                data: {
+                    listen: (cb: (evt: any) => void) => {
+                        dataListeners.push(cb)
+                        return () => {}
+                    },
+                },
+            } as unknown as TuiPluginNs.Context,
+            { queuePath: queueFile, pollIntervalMs: 0 },
+        )
+
+        emitDcpToast(
+            {
+                variant: "info",
+                title: "DCP Pruned",
+                message: "Saved ~1,200 tokens",
+                duration: 5000,
+            },
+            { queuePath: queueFile, persist: true },
+        )
+
+        assert.equal(toastShowCalls.length, 1)
+        assert.deepEqual(toastShowCalls[0], {
+            variant: "info",
+            title: "DCP Pruned",
+            message: "Saved ~1,200 tokens",
+            duration: 5000,
+        })
+
+        // Verify opt-in fallback file has 0600 permissions and is removed on dispose
+        const stat = fs.statSync(queueFile)
+        assert.equal(stat.mode & 0o777, 0o600)
+
+        companion.dispose()
+        assert.equal(fs.existsSync(queueFile), false)
+        await serverRes.cleanup()
+    })
+
+    it("B1: loads built dist/server.js, dist/tui.js, and dist/index.js in plain Node ESM without register-hooks.mjs", async () => {
+        const { spawnSync } = await import("node:child_process")
+        const portRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..")
+        assert.equal(
+            fs.existsSync(path.join(portRoot, "src/compat/register-hooks.mjs")),
+            false,
+            "register-hooks.mjs should be removed once bundling and direct imports are fixed",
+        )
+        const res = spawnSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                'const s = await import("./dist/server.js"); const t = await import("./dist/tui.js"); const i = await import("./dist/index.js"); if (!s.default || !t.default || !i.default) process.exit(1);',
+            ],
+            {
+                cwd: portRoot,
+                encoding: "utf8",
+                env: {
+                    HOME: tmpDir,
+                    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+                    XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+                    XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+                    PATH: process.env.PATH,
+                },
+            },
+        )
+        assert.equal(res.status, 0, `Plain Node dist import failed:\n${res.stderr}`)
+    })
+
+    it("B2: posts idle-session synthetic notices with TUI description, DCP_SYNTHETIC_MARKER in text, resume:false, and strips promoted notices across simulated server restarts", async () => {
+        const addedCommands: any[] = []
+        const syntheticCalls: any[] = []
+        const promptCalls: any[] = []
+
+        const res1 = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async () => ({ id: "ses_idle_b2" }),
+                    context: async () => [],
+                    todo: async () => [],
+                    prompt: async (arg: any) => {
+                        promptCalls.push(arg)
+                        return { messageID: "msg_p_b2" }
+                    },
+                    synthetic: async (arg: any) => {
+                        syntheticCalls.push(arg)
+                        return { messageID: "msg_syn_b2_persisted" }
+                    },
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        const dcpCmd = addedCommands.find((c) => c.name === "dcp")
+        assert.ok(dcpCmd)
+
+        await dcpCmd.execute({
+            sessionID: "ses_idle_b2",
+            prompt: { text: "help" },
+            delivery: "steer",
+        })
+
+        // 1. No wake: prompt never called, synthetic called with resume: false
+        assert.equal(promptCalls.length, 0)
+        assert.equal(syntheticCalls.length, 1)
+        const synCall = syntheticCalls[0]
+        assert.equal(synCall.sessionID, "ses_idle_b2")
+        assert.equal(synCall.resume, false)
+        // 2. TUI rows.ts/index.tsx renders description on idle session (not just "DCP")
+        assert.equal(typeof synCall.description, "string")
+        assert.equal(synCall.description.includes("/dcp"), true)
+        assert.equal(synCall.description.includes(DCP_SYNTHETIC_MARKER), false)
+        // 3. Model-bound text carries DCP_SYNTHETIC_MARKER so promotion via to-llm-message.ts preserves marker
+        assert.equal(synCall.text.includes(DCP_SYNTHETIC_MARKER), true)
+        assert.equal(synCall.text.includes("/dcp"), true)
+
+        await res1.cleanup()
+
+        // 4. Simulate server restart: fresh setupDcpServer instance with empty in-memory sets.
+        // Promoted synthetic message from to-llm-message.ts:275 only has { id, role: "user", content: [{ type: "text", text }] } (no metadata, no description).
+        let contextHook2: ((input: any) => Promise<void>) | undefined
+        const res2 = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook2 = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async () => ({ id: "ses_idle_b2" }),
+                    context: async () => [],
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p2" }),
+                    synthetic: async () => ({ messageID: "msg_s2" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+        assert.ok(contextHook2)
+
+        const contextInput = {
+            sessionID: "ses_idle_b2",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            system: [{ type: "text", text: "Host system" }],
+            messages: [
+                {
+                    id: "msg_user_real",
+                    role: "user",
+                    content: [{ type: "text", text: "Real user question" }],
+                },
+                // Promoted synthetic message where text still has marker (to-llm-message.ts:275)
+                {
+                    id: "msg_syn_promoted_marker",
+                    role: "user",
+                    content: [{ type: "text", text: synCall.text }],
+                },
+                // Promoted synthetic message matched by durable persisted ID after restart
+                {
+                    id: synCall.id ?? "msg_syn_b2_persisted",
+                    role: "user",
+                    content: [{ type: "text", text: "DCP notice without marker" }],
+                },
+            ],
+            tools: {},
+            skills: [],
+        }
+
+        await contextHook2(contextInput)
+        assert.equal(contextInput.messages.length, 1)
+        assert.equal(contextInput.messages[0].id, "msg_user_real")
+        await res2.cleanup()
+    })
+
+    it("I1: preserves providerMetadata across text, reasoning, tool-call, and tool-result parts in applyWithPartsToV2Messages", () => {
+        const runtime = createV2AdapterRuntime()
+        const cacheMeta = { anthropic: { cacheControl: { type: "ephemeral" } } }
+        const v2Messages: any[] = [
+            {
+                id: "msg_i1_u1",
+                role: "user",
+                content: [
+                    {
+                        type: "text",
+                        text: "User text with providerMetadata",
+                        providerMetadata: cacheMeta,
+                    },
+                ],
+            },
+            {
+                id: "msg_i1_a1",
+                role: "assistant",
+                content: [
+                    {
+                        type: "reasoning",
+                        text: "Thinking step",
+                        providerMetadata: { openai: { reasoningId: "rs_1" } },
+                    },
+                    {
+                        type: "text",
+                        text: "Assistant text with providerMetadata",
+                        providerMetadata: cacheMeta,
+                    },
+                    {
+                        type: "tool-call",
+                        id: "call_i1_1",
+                        name: "read_file",
+                        input: { filePath: "/repo/a.ts" },
+                        providerMetadata: { anthropic: { signature: "sig_tc" } },
+                    },
+                ],
+            },
+            {
+                id: "msg_i1_t1",
+                role: "tool",
+                content: [
+                    {
+                        type: "tool-result",
+                        id: "call_i1_1",
+                        name: "read_file",
+                        result: { type: "text", value: "file body" },
+                        providerMetadata: { anthropic: { signature: "sig_tr" } },
+                    },
+                ],
+            },
+        ]
+
+        const withParts = convertV2MessagesToWithParts("ses_i1", v2Messages, runtime, {
+            providerID: "anthropic",
+            modelID: "claude-sonnet-4",
+            agent: "build",
+        })
+        applyWithPartsToV2Messages(v2Messages, withParts, runtime)
+
+        const userTextPart = v2Messages[0].content[0]
+        assert.deepEqual(userTextPart.providerMetadata, cacheMeta)
+
+        const reasoningPart = v2Messages[1].content[0]
+        const assistantTextPart = v2Messages[1].content[1]
+        const toolCallPart = v2Messages[1].content[2]
+        const toolResultPart = v2Messages[2].content[0]
+        assert.deepEqual(reasoningPart.providerMetadata, { openai: { reasoningId: "rs_1" } })
+        assert.deepEqual(assistantTextPart.providerMetadata, cacheMeta)
+        assert.deepEqual(toolCallPart.providerMetadata, { anthropic: { signature: "sig_tc" } })
+        assert.deepEqual(toolResultPart.providerMetadata, { anthropic: { signature: "sig_tr" } })
+    })
+
+    it("I2: applies dcp-compress agent/model overrides via ctx.session.switchAgent and ctx.session.switchModel and passes clean SessionPromptInput to ctx.session.prompt", async () => {
+        const addedCommands: any[] = []
+        const switchAgentCalls: any[] = []
+        const switchModelCalls: any[] = []
+        const promptCalls: any[] = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                options: {
+                    commands: {
+                        "dcp-compress": {
+                            template: "",
+                            agent: "compressor",
+                            model: {
+                                providerID: "anthropic",
+                                model: "claude-haiku-4-5",
+                                variant: "fast",
+                            },
+                        },
+                    },
+                },
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async () => ({
+                        id: "ses_i2",
+                        agent: "build",
+                        messages: [
+                            {
+                                id: "m_u1",
+                                role: "user",
+                                content: [{ type: "text", text: "Hello world" }],
+                            },
+                            {
+                                id: "m_a1",
+                                role: "assistant",
+                                content: [{ type: "text", text: "Assistant response" }],
+                            },
+                        ],
+                    }),
+                    context: async () => [
+                        {
+                            id: "m_u1",
+                            role: "user",
+                            content: [{ type: "text", text: "Hello world" }],
+                        },
+                        {
+                            id: "m_a1",
+                            role: "assistant",
+                            content: [{ type: "text", text: "Assistant response" }],
+                        },
+                    ],
+                    todo: async () => [],
+                    switchAgent: async (arg: any) => {
+                        switchAgentCalls.push(arg)
+                    },
+                    switchModel: async (arg: any) => {
+                        switchModelCalls.push(arg)
+                    },
+                    prompt: async (arg: any) => {
+                        promptCalls.push(arg)
+                        return { messageID: "msg_p_i2" }
+                    },
+                    synthetic: async () => ({ messageID: "msg_s_i2" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        const compressCmd = addedCommands.find((c) => c.name === "dcp-compress")
+        assert.ok(compressCmd)
+
+        await compressCmd.execute({
+            sessionID: "ses_i2",
+            prompt: {
+                text: "auth flow",
+                files: [{ uri: "file:///repo/auth.ts" }],
+            },
+            delivery: "steer",
+        })
+
+        assert.equal(switchAgentCalls.length, 1)
+        assert.deepEqual(switchAgentCalls[0], {
+            sessionID: "ses_i2",
+            agent: "compressor",
+        })
+        assert.equal(switchModelCalls.length, 1)
+        assert.deepEqual(switchModelCalls[0], {
+            sessionID: "ses_i2",
+            model: {
+                providerID: "anthropic",
+                id: "claude-haiku-4-5",
+                variant: "fast",
+            },
+        })
+        assert.equal(promptCalls.length, 1)
+        assert.equal(promptCalls[0].sessionID, "ses_i2")
+        assert.equal(promptCalls[0].text, "/dcp-compress auth flow")
+        assert.deepEqual(promptCalls[0].files, [{ uri: "file:///repo/auth.ts" }])
+        assert.equal(promptCalls[0].delivery, "steer")
+        assert.equal("model" in promptCalls[0], false)
+        assert.equal("agent" in promptCalls[0], false)
+        await res.cleanup()
+    })
+
+    it("I3: adapts 2.1.4 session.tool.called/success and session.compaction.ended events in ctx.event.subscribe", async () => {
+        const eventsToEmit: any[] = [
+            {
+                type: "session.tool.called",
+                created: 1000,
+                data: {
+                    sessionID: "ses_i3",
+                    assistantMessageID: "msg_i3_1",
+                    id: "call_i3_1",
+                    name: "compress",
+                    input: {},
+                },
+            },
+            {
+                type: "session.tool.success",
+                created: 1350,
+                data: {
+                    sessionID: "ses_i3",
+                    assistantMessageID: "msg_i3_1",
+                    id: "call_i3_1",
+                    name: "compress",
+                    content: [{ type: "text", text: "compressed" }],
+                    metadata: {},
+                },
+            },
+            {
+                type: "session.compaction.ended",
+                created: 1500,
+                data: {
+                    sessionID: "ses_i3",
+                    reason: "manual",
+                    text: "compacted summary",
+                },
+            },
+        ]
+
+        let resolveStreamDone!: () => void
+        const streamDone = new Promise<void>((r) => {
+            resolveStreamDone = r
+        })
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                event: {
+                    subscribe: () => ({
+                        async *[Symbol.asyncIterator]() {
+                            for (const ev of eventsToEmit) {
+                                yield ev
+                            }
+                            resolveStreamDone()
+                        },
+                    }),
+                },
+            }),
+        )
+
+        await streamDone
+        await new Promise((r) => setTimeout(r, 30))
+
+        const state = res.store?.get("ses_i3")
+        assert.ok(state, "session state for ses_i3 must exist")
+        const pendingTiming = state.compressionTiming.pendingByCallId.get("msg_i3_1:call_i3_1")
+        assert.ok(pendingTiming, "session.tool.called + session.tool.success must record pending compression timing")
+        assert.equal(pendingTiming.durationMs, 350)
+        assert.ok(
+            state.lastCompaction > 0,
+            "session.compaction.ended must trigger resetOnCompaction and set lastCompaction > 0",
+        )
+        await res.cleanup()
+    })
+
+    it("I4: runs systemPromptHandler, chatMessageTransformHandler, and applyWithPartsToV2Messages end-to-end inside setupDcpServer context hook", async () => {
+        let contextHook: ((input: any) => Promise<void>) | undefined
+        const sessionMessages = [
+            {
+                id: "msg_i4_u1",
+                role: "user",
+                content: [
+                    {
+                        type: "text",
+                        text: "Please inspect the logs <dcp>hallucinated</dcp>",
+                        providerMetadata: { anthropic: { cacheControl: { type: "ephemeral" } } },
+                    },
+                ],
+            },
+            {
+                id: "msg_i4_a1",
+                role: "assistant",
+                content: [
+                    {
+                        type: "text",
+                        text: "Here is my response <dcp-message-id>m9999</dcp-message-id>",
+                    },
+                ],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async () => ({
+                        id: "ses_i4",
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p_i4" }),
+                    synthetic: async () => ({ messageID: "msg_s_i4" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.ok(contextHook)
+        const contextInput: any = {
+            sessionID: "ses_i4",
+            agent: "build",
+            model: { providerID: "anthropic", id: "claude-sonnet-4", limit: { context: 200_000 } },
+            system: [{ type: "text", text: "Base host system prompt" }],
+            messages: structuredClone(sessionMessages),
+            tools: {},
+            skills: [],
+        }
+
+        await contextHook(contextInput)
+
+        // M1 guard: systemPromptHandler must append DCP instructions into input.system
+        assert.equal(
+            contextInput.system[0].text.length > "Base host system prompt".length,
+            true,
+            "systemPromptHandler must append DCP system prompt to input.system",
+        )
+        assert.equal(
+            contextInput.system.some((s: any) => s.text.includes("compress") || s.text.includes("dcp-message-id")),
+            true,
+        )
+
+        // M2 & M3 guard: chatMessageTransformHandler must strip hallucinated <dcp> tags and inject <dcp-message-id>,
+        // and applyWithPartsToV2Messages must write those mutated parts (plus providerMetadata) back to input.messages
+        const uText = contextInput.messages[0].content[0].text
+        const aText = contextInput.messages[1].content[0].text
+        assert.equal(
+            uText.includes("<dcp>hallucinated</dcp>"),
+            false,
+            "hallucinated <dcp> tag in user message must be stripped and written back",
+        )
+        assert.equal(
+            aText.includes("<dcp-message-id>m9999</dcp-message-id>"),
+            false,
+            "hallucinated <dcp-message-id>m9999</dcp-message-id> in assistant message must be stripped and written back",
+        )
+        assert.equal(
+            uText.includes("<dcp-message-id>"),
+            true,
+            "chatMessageTransformHandler must inject <dcp-message-id> and write back to v2 messages",
+        )
+        assert.deepEqual(contextInput.messages[0].content[0].providerMetadata, {
+            anthropic: { cacheControl: { type: "ephemeral" } },
+        })
+
+        await res.cleanup()
+    })
+
+    it("C1: preserves <conversation-checkpoint> user messages while stripping embedded [Synthetic context] DCP notice blocks in context and generate hooks", async () => {
+        const ignoredFile = path.join(
+            tmpDir,
+            "data",
+            "opencode",
+            "storage",
+            "plugin",
+            "dcp",
+            "ignored-messages.json",
+        )
+        let contextHook: any = null
+        let generateHook: any = null
+
+        const checkpointBody = [
+            "<conversation-checkpoint>",
+            "The conversation history before this point was compacted into the following summary:",
+            "",
+            "<summary>",
+            "## Goal",
+            "Fix token refresh handling in src/auth.ts.",
+            "</summary>",
+            "",
+            "<recent-context>",
+            "[User]: Please inspect src/auth.ts",
+            "",
+            `[Synthetic context]: ${DCP_SYNTHETIC_MARKER}\n📊 DCP Context Analysis\n── Session Context ──`,
+            "",
+            "[Assistant]: I inspected src/auth.ts and found the bug.",
+            "</recent-context>",
+            "</conversation-checkpoint>",
+        ].join("\n")
+
+        const standaloneNoticeText = `${DCP_SYNTHETIC_MARKER}\n📊 Standalone DCP Notice`
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_checkpoint_c1",
+                role: "user",
+                time: { created: 100 },
+                text: checkpointBody,
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_standalone_notice_c1",
+                role: "user",
+                time: { created: 101 },
+                text: standaloneNoticeText,
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_assistant_c1",
+                role: "assistant",
+                time: { created: 102 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [{ type: "text", text: "Ready to proceed with the fix." }],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook = cb
+                        if (name === "generate") generateHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async () => ({
+                        id: "ses_c1",
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p_c1" }),
+                    synthetic: async () => ({ messageID: "msg_s_c1" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.ok(contextHook)
+        assert.ok(generateHook)
+
+        // 1. Verify context hook keeps the checkpoint message, strips only the embedded DCP notice block,
+        // drops the standalone DCP notice, and never persists msg_checkpoint_c1 in ignored-messages.json.
+        const contextInput: any = {
+            sessionID: "ses_c1",
+            agent: "build",
+            model: { providerID: "anthropic", id: "claude-sonnet-4", limit: { context: 200_000 } },
+            system: [{ type: "text", text: "System prompt" }],
+            messages: structuredClone(sessionMessages),
+            tools: {},
+            skills: [],
+        }
+
+        await contextHook(contextInput)
+
+        assert.equal(
+            contextInput.messages.some((m: any) => m.id === "msg_standalone_notice_c1"),
+            false,
+            "standalone DCP synthetic notice must be dropped from context messages",
+        )
+        const keptCheckpoint = contextInput.messages.find((m: any) => m.id === "msg_checkpoint_c1")
+        assert.ok(keptCheckpoint, "<conversation-checkpoint> message must NOT be dropped")
+        assert.equal(
+            keptCheckpoint.text.includes("<conversation-checkpoint>"),
+            true,
+            "checkpoint wrapper must be preserved",
+        )
+        assert.equal(
+            keptCheckpoint.text.includes("Fix token refresh handling in src/auth.ts."),
+            true,
+            "checkpoint <summary> must be preserved",
+        )
+        assert.equal(
+            keptCheckpoint.text.includes("[User]: Please inspect src/auth.ts"),
+            true,
+            "non-DCP <recent-context> user entry must be preserved",
+        )
+        assert.equal(
+            keptCheckpoint.text.includes("[Assistant]: I inspected src/auth.ts and found the bug."),
+            true,
+            "non-DCP <recent-context> assistant entry must be preserved",
+        )
+        assert.equal(
+            keptCheckpoint.text.includes(DCP_SYNTHETIC_MARKER),
+            false,
+            "embedded DCP_SYNTHETIC_MARKER must be stripped from checkpoint text",
+        )
+        assert.equal(
+            keptCheckpoint.text.includes("📊 DCP Context Analysis"),
+            false,
+            "embedded DCP synthetic notice body must be stripped from checkpoint text",
+        )
+
+        if (fs.existsSync(ignoredFile)) {
+            const persistedIds = JSON.parse(fs.readFileSync(ignoredFile, "utf8"))
+            assert.equal(
+                persistedIds.includes("msg_checkpoint_c1"),
+                false,
+                "checkpoint message ID must never be persisted to ignored-messages.json",
+            )
+            assert.equal(
+                persistedIds.includes("msg_standalone_notice_c1"),
+                true,
+                "standalone DCP notice ID should be persisted",
+            )
+        }
+
+        // 2. Verify generate hook (LLM content-array message shape) also keeps the checkpoint
+        // and strips only the embedded DCP notice block.
+        const generateInput: any = {
+            sessionID: "ses_c1",
+            system: [{ type: "text", text: "Gen system" }],
+            messages: [
+                {
+                    id: "msg_checkpoint_gen_c1",
+                    role: "user",
+                    content: [{ type: "text", text: checkpointBody }],
+                },
+                {
+                    id: "msg_standalone_gen_c1",
+                    role: "user",
+                    content: [{ type: "text", text: standaloneNoticeText }],
+                },
+            ],
+            tools: [],
+        }
+
+        await generateHook(generateInput)
+
+        assert.equal(generateInput.messages.length, 1, "generate hook should keep checkpoint and drop standalone notice")
+        assert.equal(generateInput.messages[0].id, "msg_checkpoint_gen_c1")
+        const genCheckpointText = generateInput.messages[0].content[0].text
+        assert.equal(genCheckpointText.includes("<conversation-checkpoint>"), true)
+        assert.equal(genCheckpointText.includes("[User]: Please inspect src/auth.ts"), true)
+        assert.equal(genCheckpointText.includes("[Assistant]: I inspected src/auth.ts and found the bug."), true)
+        assert.equal(genCheckpointText.includes(DCP_SYNTHETIC_MARKER), false)
+        assert.equal(genCheckpointText.includes("📊 DCP Context Analysis"), false)
+
+        if (fs.existsSync(ignoredFile)) {
+            const persistedIds = JSON.parse(fs.readFileSync(ignoredFile, "utf8"))
+            assert.equal(
+                persistedIds.includes("msg_checkpoint_gen_c1"),
+                false,
+                "generate checkpoint message ID must never be persisted",
+            )
+        }
+
+        await res.cleanup()
+    })
+
+    it("I5: loads ignored-messages.json once at init (or mtime change), enforces bounded cap keeping newest IDs with 0600 mode, and strips on restart", async () => {
+        const ignoredFile = path.join(
+            tmpDir,
+            "data",
+            "opencode",
+            "storage",
+            "plugin",
+            "dcp",
+            "ignored-messages.json",
+        )
+        fs.mkdirSync(path.dirname(ignoredFile), { recursive: true })
+        fs.writeFileSync(ignoredFile, JSON.stringify(["msg_seed_init"]), { encoding: "utf8", mode: 0o600 })
+
+        const runtime = createV2AdapterRuntime()
+        assert.equal(runtime.dcpIgnoredMessageIds.has("msg_seed_init"), true, "init should load persisted IDs")
+
+        // Overwrite file on disk with a new ID while keeping the exact same mtime.
+        // Because mtime has not changed, subsequent context/generate hooks with non-cached messages
+        // must NOT re-read ignored-messages.json from disk on every message.
+        const statBefore = fs.statSync(ignoredFile)
+        fs.writeFileSync(ignoredFile, JSON.stringify(["msg_seed_init", "msg_same_mtime_unseen"]), {
+            encoding: "utf8",
+            mode: 0o600,
+        })
+        fs.utimesSync(ignoredFile, statBefore.atime, statBefore.mtime)
+
+        const generateInputSameMtime: any = {
+            sessionID: "ses_i5",
+            system: [],
+            messages: [
+                { id: "msg_seed_init", role: "user", text: "Initially ignored message" },
+                { id: "msg_same_mtime_unseen", role: "user", text: "Normal message 1" },
+                { id: "msg_normal_2", role: "user", text: "Normal message 2" },
+            ],
+            tools: [],
+        }
+        handleGenerateHook(generateInputSameMtime, runtime)
+        assert.deepEqual(
+            generateInputSameMtime.messages.map((m: any) => m.id),
+            ["msg_same_mtime_unseen", "msg_normal_2"],
+            "must not re-read ignored-messages.json per message when mtime is unchanged",
+        )
+
+        // When mtime advances externally, the updated file is reloaded.
+        const bumpedMtime = new Date(statBefore.mtimeMs + 5000)
+        fs.utimesSync(ignoredFile, bumpedMtime, bumpedMtime)
+        const generateInputBumpedMtime: any = {
+            sessionID: "ses_i5",
+            system: [],
+            messages: [
+                { id: "msg_same_mtime_unseen", role: "user", text: "Now ignored after mtime bump" },
+                { id: "msg_normal_2", role: "user", text: "Normal message 2" },
+            ],
+            tools: [],
+        }
+        handleGenerateHook(generateInputBumpedMtime, runtime)
+        assert.deepEqual(
+            generateInputBumpedMtime.messages.map((m: any) => m.id),
+            ["msg_normal_2"],
+            "should reload ignored-messages.json when mtime changes",
+        )
+
+        // Enforce bounded cap (keep newest IDs) and 0600 permissions when persisting many notices.
+        const manyNoticeMessages: any[] = []
+        for (let i = 1; i <= 600; i++) {
+            manyNoticeMessages.push({
+                id: `msg_notice_${i}`,
+                role: "user",
+                text: `${DCP_SYNTHETIC_MARKER}\nNotice #${i}`,
+            })
+        }
+        manyNoticeMessages.push({ id: "msg_keep_after_cap", role: "user", text: "Keep me" })
+
+        const capInput: any = {
+            sessionID: "ses_i5",
+            system: [],
+            messages: manyNoticeMessages,
+            tools: [],
+        }
+        handleGenerateHook(capInput, runtime)
+        assert.deepEqual(capInput.messages.map((m: any) => m.id), ["msg_keep_after_cap"])
+
+        const persistedAfterCap: string[] = JSON.parse(fs.readFileSync(ignoredFile, "utf8"))
+        assert.equal(
+            persistedAfterCap.length <= 500,
+            true,
+            `persisted ignored IDs must be capped (got ${persistedAfterCap.length})`,
+        )
+        assert.equal(persistedAfterCap.includes("msg_notice_600"), true, "newest IDs must be retained")
+        assert.equal(persistedAfterCap.includes("msg_notice_1"), false, "oldest IDs beyond cap must be evicted")
+
+        const mode = fs.statSync(ignoredFile).mode & 0o777
+        assert.equal(mode, 0o600, "ignored-messages.json must maintain 0600 permissions")
+
+        // Simulated restart with a fresh runtime must still strip persisted newest IDs even if marker was stripped.
+        const restartedRuntime = createV2AdapterRuntime()
+        const restartInput: any = {
+            sessionID: "ses_i5",
+            system: [],
+            messages: [
+                { id: "msg_notice_600", role: "user", text: "Marker already stripped before restart" },
+                { id: "msg_survives_restart", role: "user", text: "Real user message" },
+            ],
+            tools: [],
+        }
+        handleGenerateHook(restartInput, restartedRuntime)
+        assert.deepEqual(restartInput.messages.map((m: any) => m.id), ["msg_survives_restart"])
+    })
+
+    it("restores /dcp topics --llm and /dcp-compress topics --llm via side ctx.session.generate without creating visible sessions or turns", async () => {
+        const addedCommands: any[] = []
+        let generateHook: any = null
+        const generateCalls: any[] = []
+        const promptCalls: any[] = []
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_t_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Please inspect the authentication token expiry logic in src/auth.ts and explain why refresh fails.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_t_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_read_auth",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/auth.ts" },
+                            content: [{ type: "text", text: "export function verifyToken() {}\n".repeat(80) }],
+                            time: { start: 10, end: 11 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "I inspected src/auth.ts and found that clock skew is not handled.",
+                    },
+                ],
+            },
+            {
+                id: "msg_t_u2",
+                role: "user",
+                time: { created: 20 },
+                text: "Now update src/refresh.ts to add a 30-second clock skew leeway and verify.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_t_a2",
+                role: "assistant",
+                time: { created: 21 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_edit_refresh",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/refresh.ts" },
+                            content: [{ type: "text", text: "export const SKEW_SECONDS = 30;\n".repeat(80) }],
+                            time: { start: 20, end: 21 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Updated src/refresh.ts with 30-second leeway.",
+                    },
+                ],
+            },
+            {
+                id: "msg_t_u3",
+                role: "user",
+                time: { created: 30 },
+                text: "Great, summarize the current status.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_t_a3",
+                role: "assistant",
+                time: { created: 31 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [{ type: "text", text: "All changes are complete." }],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "generate") generateHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async (opts: any) => {
+                        promptCalls.push(opts)
+                        return { messageID: "msg_unexpected_prompt" }
+                    },
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_${syntheticCalls.length}` }
+                    },
+                    generate: async (opts: any) => {
+                        generateCalls.push(opts)
+                        if (generateHook) {
+                            const genHookInput: any = {
+                                sessionID: opts.sessionID,
+                                system: [{ type: "text", text: "Host system prompt" }],
+                                messages: [
+                                    ...structuredClone(sessionMessages),
+                                    {
+                                        id: "msg_side_prompt",
+                                        role: "user",
+                                        content: [{ type: "text", text: opts.prompt }],
+                                    },
+                                ],
+                                tools: [{ name: "compress" }],
+                            }
+                            await generateHook(genHookInput)
+                            // Side-LLM call must be isolated to just the single classification prompt message
+                            assert.equal(genHookInput.messages.length, 1)
+                            assert.equal(genHookInput.tools.length, 0)
+                        }
+                        return {
+                            text: JSON.stringify([
+                                {
+                                    startRef: "m0001",
+                                    endRef: "m0004",
+                                    title: "Auth token expiry & clock skew fix",
+                                    summary: "Investigated src/auth.ts and added 30s skew leeway in src/refresh.ts",
+                                },
+                            ]),
+                        }
+                    },
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
+        assert.ok(dcpCmd)
+        assert.ok(dcpCompressCmd)
+
+        await dcpCmd.execute({
+            sessionID: "ses_topics_llm",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        assert.equal(promptCalls.length, 0, "/dcp topics --llm must not call session.prompt or create visible turns")
+        assert.equal(generateCalls.length, 1, "/dcp topics --llm must invoke side ctx.session.generate")
+        assert.equal(syntheticCalls.length, 1, "/dcp topics --llm must post synthetic topic analysis notice")
+        assert.equal(syntheticCalls[0].resume, false)
+        assert.equal(
+            syntheticCalls[0].text.includes("Mode: LLM (anthropic/claude-sonnet-4)"),
+            true,
+            `expected LLM mode header in synthetic output, got:\n${syntheticCalls[0].text}`,
+        )
+        assert.equal(
+            syntheticCalls[0].text.includes("Auth token expiry & clock skew fix"),
+            true,
+            "expected LLM topic title in synthetic output",
+        )
+
+        await dcpCompressCmd.execute({
+            sessionID: "ses_topics_llm",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+        assert.equal(promptCalls.length, 0)
+        assert.equal(generateCalls.length, 2)
+        assert.equal(syntheticCalls.length, 2)
+        assert.equal(syntheticCalls[1].text.includes("Auth token expiry & clock skew fix"), true)
+
+        await res.cleanup()
+    })
+
+    it("I8a: does not rewrite an unrelated concurrent generate call on the same session while a side --llm call is pending", async () => {
+        const addedCommands: any[] = []
+        let generateHook: any = null
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_i8_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Inspect authentication token expiry in src/auth.ts and explain why refresh fails.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_read_auth",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/auth.ts" },
+                            content: [{ type: "text", text: "export function verifyToken() {}\n".repeat(80) }],
+                            time: { start: 10, end: 11 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Clock skew is not handled in src/auth.ts.",
+                    },
+                ],
+            },
+            {
+                id: "msg_i8_u2",
+                role: "user",
+                time: { created: 20 },
+                text: "Update src/refresh.ts to add a 30-second clock skew leeway and verify.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8_a2",
+                role: "assistant",
+                time: { created: 21 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_edit_refresh",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/refresh.ts" },
+                            content: [{ type: "text", text: "export const SKEW_SECONDS = 30;\n".repeat(80) }],
+                            time: { start: 20, end: 21 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Updated src/refresh.ts with 30-second leeway.",
+                    },
+                ],
+            },
+            {
+                id: "msg_i8_u3",
+                role: "user",
+                time: { created: 30 },
+                text: "Summarize the current status.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8_a3",
+                role: "assistant",
+                time: { created: 31 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [{ type: "text", text: "All changes are complete." }],
+            },
+        ]
+
+        const pendingGenerateCalls: Array<{
+            opts: any
+            resolve: (val: { text: string }) => void
+        }> = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "generate") generateHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_unexpected" }),
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_${syntheticCalls.length}` }
+                    },
+                    generate: (opts: any) =>
+                        new Promise<{ text: string }>((resolve) => {
+                            pendingGenerateCalls.push({ opts, resolve })
+                        }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        assert.ok(dcpCmd)
+        assert.ok(generateHook)
+
+        const cmdPromise = dcpCmd.execute({
+            sessionID: "ses_i8",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 1)
+        const { opts, resolve } = pendingGenerateCalls[0]
+
+        // 1. While the side --llm call is pending, an unrelated concurrent generate call
+        // on the same session runs through the generate hook first.
+        const unrelatedBeforeInput: any = {
+            sessionID: opts.sessionID,
+            system: [{ type: "text", text: "Unrelated caller system prompt" }],
+            messages: [
+                {
+                    id: "msg_hist_1",
+                    role: "user",
+                    content: [{ type: "text", text: "Existing user turn" }],
+                },
+                {
+                    id: "msg_dcp_syn_notice",
+                    role: "user",
+                    content: [{ type: "text", text: `${DCP_SYNTHETIC_MARKER}\nStandalone DCP notice` }],
+                },
+                {
+                    id: "msg_unrelated_prompt",
+                    role: "user",
+                    content: [{ type: "text", text: "Draft a commit message for the auth fix" }],
+                },
+            ],
+            tools: {
+                read: { description: "Read file", input: { type: "object" } },
+            },
+        }
+        await generateHook(unrelatedBeforeInput)
+
+        // Normal DCP notice stripping still applies, but side-call rewriting must NOT touch it
+        assert.deepEqual(unrelatedBeforeInput.system, [
+            { type: "text", text: "Unrelated caller system prompt" },
+        ])
+        assert.deepEqual(Object.keys(unrelatedBeforeInput.tools), ["read"])
+        assert.deepEqual(
+            unrelatedBeforeInput.messages.map((m: any) => m.content[0].text),
+            ["Existing user turn", "Draft a commit message for the auth fix"],
+        )
+
+        // 2. Now the side --llm call's own generate hook fires with its trailing user prompt
+        const sideHookInput: any = {
+            sessionID: opts.sessionID,
+            system: [{ type: "text", text: "Host system prompt" }],
+            messages: [
+                ...structuredClone(sessionMessages),
+                {
+                    id: "msg_side_prompt",
+                    role: "user",
+                    content: [{ type: "text", text: opts.prompt }],
+                },
+            ],
+            tools: {
+                compress: { description: "Compress", input: { type: "object" } },
+            },
+        }
+        await generateHook(sideHookInput)
+        assert.equal(sideHookInput.messages.length, 1)
+        assert.equal(sideHookInput.messages[0].content[0].text, opts.prompt)
+        assert.deepEqual(Object.keys(sideHookInput.tools), [])
+
+        // 3. Even if another generate hook fires before ctx.session.generate resolves
+        // (including one with the same trailing prompt), the already-handled tag is not consumed again
+        const duplicateOrConcurrentInput: any = {
+            sessionID: opts.sessionID,
+            system: [{ type: "text", text: "Keep this system prompt" }],
+            messages: [
+                {
+                    id: "msg_hist_2",
+                    role: "user",
+                    content: [{ type: "text", text: "Keep this history message" }],
+                },
+                {
+                    id: "msg_same_prompt_retry",
+                    role: "user",
+                    content: [{ type: "text", text: opts.prompt }],
+                },
+            ],
+            tools: {
+                bash: { description: "Bash", input: { type: "object" } },
+            },
+        }
+        await generateHook(duplicateOrConcurrentInput)
+        assert.equal(duplicateOrConcurrentInput.messages.length, 2)
+        assert.deepEqual(Object.keys(duplicateOrConcurrentInput.tools), ["bash"])
+
+        resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Auth token expiry & clock skew fix",
+                    summary: "Investigated src/auth.ts and added 30s skew leeway in src/refresh.ts",
+                },
+            ]),
+        })
+        await cmdPromise
+
+        assert.equal(syntheticCalls.length, 1)
+        assert.equal(syntheticCalls[0].text.includes("Auth token expiry & clock skew fix"), true)
+        assert.equal(res.runtime.activeSideGenerateBySession.size, 0)
+
+        await res.cleanup()
+    })
+
+    it("I8b: isolates two overlapping side --llm calls on the same session with their own prompts and cleans up both", async () => {
+        const addedCommands: any[] = []
+        let generateHook: any = null
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_ov_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Inspect authentication token expiry in src/auth.ts and explain why refresh fails.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_ov_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_read_auth",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/auth.ts" },
+                            content: [{ type: "text", text: "export function verifyToken() {}\n".repeat(80) }],
+                            time: { start: 10, end: 11 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Clock skew is not handled in src/auth.ts.",
+                    },
+                ],
+            },
+            {
+                id: "msg_ov_u2",
+                role: "user",
+                time: { created: 20 },
+                text: "Update src/refresh.ts to add a 30-second clock skew leeway and verify.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_ov_a2",
+                role: "assistant",
+                time: { created: 21 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_edit_refresh",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/refresh.ts" },
+                            content: [{ type: "text", text: "export const SKEW_SECONDS = 30;\n".repeat(80) }],
+                            time: { start: 20, end: 21 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Updated src/refresh.ts with 30-second leeway.",
+                    },
+                ],
+            },
+            {
+                id: "msg_ov_u3",
+                role: "user",
+                time: { created: 30 },
+                text: "Summarize the current status.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_ov_a3",
+                role: "assistant",
+                time: { created: 31 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [{ type: "text", text: "All changes are complete." }],
+            },
+        ]
+
+        const pendingGenerateCalls: Array<{
+            opts: any
+            resolve: (val: { text: string }) => void
+        }> = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "generate") generateHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => structuredClone(sessionMessages),
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_unexpected" }),
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_${syntheticCalls.length}` }
+                    },
+                    generate: (opts: any) =>
+                        new Promise<{ text: string }>((resolve) => {
+                            pendingGenerateCalls.push({ opts, resolve })
+                        }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
+        assert.ok(dcpCmd)
+        assert.ok(dcpCompressCmd)
+        assert.ok(generateHook)
+
+        // Start side call 1 (/dcp topics --llm) on ses_overlap
+        const call1Promise = dcpCmd.execute({
+            sessionID: "ses_overlap",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        // Wait until call 1 reaches ctx.session.generate
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 1)
+
+        // Add another turn to sessionMessages so call 2 generates a distinct promptText
+        sessionMessages.splice(
+            sessionMessages.length - 2,
+            0,
+            {
+                id: "msg_ov_u2b",
+                role: "user",
+                time: { created: 25 },
+                text: "Also migrate database connection pool settings in src/db-pool.ts.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_ov_a2b",
+                role: "assistant",
+                time: { created: 26 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_edit_db_pool",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/db-pool.ts" },
+                            content: [{ type: "text", text: "export const MAX_POOL = 20;\n".repeat(80) }],
+                            time: { start: 25, end: 26 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Updated src/db-pool.ts pool settings.",
+                    },
+                ],
+            },
+        )
+
+        // Start overlapping side call 2 (/dcp-compress topics --llm) on the SAME session before call 1's generateHook runs
+        const call2Promise = dcpCompressCmd.execute({
+            sessionID: "ses_overlap",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 2)
+
+        const prompt1 = pendingGenerateCalls[0].opts.prompt
+        const prompt2 = pendingGenerateCalls[1].opts.prompt
+        assert.notEqual(prompt1, prompt2, "two overlapping side calls should have distinct prompts")
+
+        // Run generateHook for call 1 first: must get prompt1 (not clobbered by call 2's prompt2)
+        const genHookInput1: any = {
+            sessionID: "ses_overlap",
+            system: [{ type: "text", text: "Host system prompt" }],
+            messages: [
+                ...structuredClone(sessionMessages),
+                {
+                    id: "msg_side_1",
+                    role: "user",
+                    content: [{ type: "text", text: prompt1 }],
+                },
+            ],
+            tools: [{ name: "compress" }],
+        }
+        await generateHook(genHookInput1)
+        assert.equal(genHookInput1.messages.length, 1)
+        assert.equal(genHookInput1.messages[0].content[0].text, prompt1)
+        assert.equal(genHookInput1.tools.length, 0)
+
+        // Complete call 1 so its finally block runs while call 2 is still in flight
+        pendingGenerateCalls[0].resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Call 1 Auth Topic",
+                    summary: "Auth skew fix",
+                },
+            ]),
+        })
+        await call1Promise
+
+        // Now run generateHook for call 2 AFTER call 1 cleaned up: call 2's tag must still be active and match prompt2
+        const genHookInput2: any = {
+            sessionID: "ses_overlap",
+            system: [{ type: "text", text: "Host system prompt" }],
+            messages: [
+                ...structuredClone(sessionMessages),
+                {
+                    id: "msg_side_2",
+                    role: "user",
+                    content: [{ type: "text", text: prompt2 }],
+                },
+            ],
+            tools: [{ name: "compress" }],
+        }
+        await generateHook(genHookInput2)
+        assert.equal(
+            genHookInput2.messages.length,
+            1,
+            "call 2 generateHook must still isolate messages after call 1 finally ran",
+        )
+        assert.equal(genHookInput2.messages[0].content[0].text, prompt2)
+        assert.equal(genHookInput2.tools.length, 0)
+
+        pendingGenerateCalls[1].resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0006",
+                    title: "Call 2 Auth and DB Pool Topic",
+                    summary: "Auth skew and DB pool migration",
+                },
+            ]),
+        })
+        await call2Promise
+
+        assert.equal(syntheticCalls.length, 2)
+        assert.equal(syntheticCalls[0].text.includes("Call 1 Auth Topic"), true)
+        assert.equal(syntheticCalls[1].text.includes("Call 2 Auth and DB Pool Topic"), true)
+        assert.equal(res.runtime.activeSideGenerateBySession.size, 0)
+
+        await res.cleanup()
+    })
+
+    it("I8c: matches isolated side calls across Responses/Gemini/Anthropic/Bedrock HTTP shapes while passing through unrelated concurrent or unknown-shape requests", async () => {
+        const addedCommands: any[] = []
+        let generateHook: any = null
+        let httpHook: any = null
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_i8c_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Inspect authentication token expiry in src/auth.ts and explain why refresh fails.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8c_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_read_auth",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/auth.ts" },
+                            content: [{ type: "text", text: "export function verifyToken() {}\n".repeat(80) }],
+                            time: { start: 10, end: 11 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Clock skew is not handled in src/auth.ts.",
+                    },
+                ],
+            },
+            {
+                id: "msg_i8c_u2",
+                role: "user",
+                time: { created: 20 },
+                text: "Update src/refresh.ts to add a 30-second clock skew leeway and verify.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8c_a2",
+                role: "assistant",
+                time: { created: 21 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_edit_refresh",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/refresh.ts" },
+                            content: [{ type: "text", text: "export const SKEW_SECONDS = 30;\n".repeat(80) }],
+                            time: { start: 20, end: 21 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Updated src/refresh.ts with 30-second leeway.",
+                    },
+                ],
+            },
+            {
+                id: "msg_i8c_u3",
+                role: "user",
+                time: { created: 30 },
+                text: "Summarize the current status.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8c_a3",
+                role: "assistant",
+                time: { created: 31 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                content: [{ type: "text", text: "All changes are complete." }],
+            },
+        ]
+
+        const pendingGenerateCalls: Array<{
+            opts: any
+            resolve: (val: { text: string }) => void
+        }> = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "generate") generateHook = cb
+                        if (name === "http.request") httpHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => structuredClone(sessionMessages),
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_unexpected" }),
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_${syntheticCalls.length}` }
+                    },
+                    generate: (opts: any) =>
+                        new Promise<{ text: string }>((resolve) => {
+                            pendingGenerateCalls.push({ opts, resolve })
+                        }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    compress: {
+                        model: "openai/gpt-4.1-mini",
+                    } as any,
+                },
+            },
+        )
+
+        res.runtime.sessionActiveProvider.set("ses_i8c", "openai")
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        assert.ok(dcpCmd)
+        assert.ok(generateHook)
+        assert.ok(httpHook)
+
+        const cmdPromise = dcpCmd.execute({
+            sessionID: "ses_i8c",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 1)
+        const { opts, resolve } = pendingGenerateCalls[0]
+
+        // 1. Before generateHook marks the tag handled, an http.request with the same prompt must NOT be rewritten
+        const preHandledHttpInput: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: opts.prompt }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(preHandledHttpInput)
+        assert.equal(
+            JSON.parse(await preHandledHttpInput.request.text()).model,
+            "gpt-5",
+            "http.request before generateHook handled the tag must not be rewritten",
+        )
+
+        // 2. Run the side call's generateHook so tag.handled = true and messages are isolated
+        const sideHookInput: any = {
+            sessionID: "ses_i8c",
+            system: [{ type: "text", text: "Host system prompt" }],
+            messages: [
+                ...structuredClone(sessionMessages),
+                {
+                    id: "msg_side_prompt",
+                    role: "user",
+                    content: [{ type: "text", text: opts.prompt }],
+                },
+            ],
+            tools: { read: { description: "Read", input: { type: "object" } } },
+        }
+        await generateHook(sideHookInput)
+        assert.equal(sideHookInput.messages.length, 1)
+
+        // 3. Unrelated concurrent Responses-format request (single user message with different prompt) while 1 side call is pending: MUST NOT be rewritten
+        const unrelatedResponsesSingle: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [
+                                {
+                                    type: "input_text",
+                                    text: "Draft a commit message for the auth fix",
+                                },
+                            ],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(unrelatedResponsesSingle)
+        assert.equal(
+            JSON.parse(await unrelatedResponsesSingle.request.text()).model,
+            "gpt-5",
+            "unrelated concurrent Responses-format request must NOT be rewritten",
+        )
+
+        // 4. Multi-message Responses-format request whose trailing user message happens to match opts.prompt: MUST NOT be rewritten (not isolated)
+        const multiTurnResponsesSameTrailing: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: "Earlier user turn" }],
+                        },
+                        {
+                            type: "message",
+                            role: "assistant",
+                            status: "completed",
+                            content: [{ type: "output_text", text: "Earlier assistant reply" }],
+                        },
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: opts.prompt }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(multiTurnResponsesSameTrailing)
+        assert.equal(
+            JSON.parse(await multiTurnResponsesSameTrailing.request.text()).model,
+            "gpt-5",
+            "multi-turn Responses request must NOT be rewritten even if trailing user text matches",
+        )
+
+        // 5. Multi-message Chat Completions request whose trailing user message matches opts.prompt: MUST NOT be rewritten (not isolated)
+        const multiTurnChatSameTrailing: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/chat/completions", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    messages: [
+                        { role: "user", content: "Earlier user turn" },
+                        { role: "user", content: opts.prompt },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(multiTurnChatSameTrailing)
+        assert.equal(
+            JSON.parse(await multiTurnChatSameTrailing.request.text()).model,
+            "gpt-5",
+            "multi-user-message chat-completions request must NOT be rewritten",
+        )
+
+        // 6. Unknown body shape during pending side call: MUST pass through untouched
+        const unknownBodyShapeInput: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/custom", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    prompt: opts.prompt,
+                    customEnvelope: { text: opts.prompt },
+                }),
+            }),
+        }
+        await httpHook(unknownBodyShapeInput)
+        assert.equal(
+            JSON.parse(await unknownBodyShapeInput.request.text()).model,
+            "gpt-5",
+            "unknown body shape must pass through without rewrite",
+        )
+
+        // 7. Side call in OpenAI Responses format (isolated single user message with input_text): MUST be rewritten
+        const sideResponsesHttpInput: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    instructions: "Host system prompt",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: opts.prompt }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(sideResponsesHttpInput)
+        assert.equal(
+            JSON.parse(await sideResponsesHttpInput.request.text()).model,
+            "gpt-4.1-mini",
+            "isolated side call in Responses format must be rewritten to compress.model",
+        )
+
+        // 8. Duplicate/subsequent Responses request with the same prompt before generate resolves: MUST NOT be rewritten (already httpHandled)
+        const duplicateResponsesHttpInput: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: opts.prompt }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(duplicateResponsesHttpInput)
+        assert.equal(
+            JSON.parse(await duplicateResponsesHttpInput.request.text()).model,
+            "gpt-5",
+            "already-consumed httpHandled tag must not rewrite a second HTTP request",
+        )
+
+        resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Auth token expiry & clock skew fix",
+                    summary: "Investigated src/auth.ts and added 30s skew leeway in src/refresh.ts",
+                },
+            ]),
+        })
+        await cmdPromise
+
+        // 9. Also verify Gemini (contents[].parts[].text) and Bedrock/Anthropic (messages[].content[].text) shapes on subsequent side calls
+        for (const msg of sessionMessages) {
+            if (msg.model) msg.model.providerID = "google"
+        }
+        res.runtime.sessionActiveProvider.set("ses_i8c", "google")
+        res.config!.compress.model = "google/gemini-2.5-flash"
+        const geminiCmdPromise = dcpCmd.execute({
+            sessionID: "ses_i8c",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 2)
+        const geminiCall = pendingGenerateCalls[1]
+        await generateHook({
+            sessionID: "ses_i8c",
+            system: [],
+            messages: [{ role: "user", content: [{ type: "text", text: geminiCall.opts.prompt }] }],
+            tools: {},
+        })
+        const geminiHttpInput: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "google", id: "gemini-2.5-pro" },
+            kind: "generate",
+            request: new Request("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gemini-2.5-pro",
+                    contents: [
+                        {
+                            role: "user",
+                            parts: [{ text: geminiCall.opts.prompt }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(geminiHttpInput)
+        assert.equal(
+            JSON.parse(await geminiHttpInput.request.text()).model,
+            "gemini-2.5-flash",
+            "isolated side call in Gemini contents[].parts[].text format must be rewritten",
+        )
+        geminiCall.resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Gemini Auth Topic",
+                    summary: "Gemini topic summary",
+                },
+            ]),
+        })
+        await geminiCmdPromise
+
+        for (const msg of sessionMessages) {
+            if (msg.model) msg.model.providerID = "bedrock"
+        }
+        res.runtime.sessionActiveProvider.set("ses_i8c", "bedrock")
+        res.config!.compress.model = "bedrock/anthropic.claude-3-5-haiku"
+        const bedrockCmdPromise = dcpCmd.execute({
+            sessionID: "ses_i8c",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 3)
+        const bedrockCall = pendingGenerateCalls[2]
+        await generateHook({
+            sessionID: "ses_i8c",
+            system: [],
+            messages: [{ role: "user", content: [{ type: "text", text: bedrockCall.opts.prompt }] }],
+            tools: {},
+        })
+        const bedrockHttpInput: any = {
+            sessionID: "ses_i8c",
+            agent: "build",
+            model: { providerID: "bedrock", id: "anthropic.claude-sonnet-4" },
+            kind: "generate",
+            request: new Request("https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4/converse-stream", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    modelId: "anthropic.claude-sonnet-4",
+                    messages: [
+                        {
+                            role: "user",
+                            content: [{ text: bedrockCall.opts.prompt }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(bedrockHttpInput)
+        const parsedBedrock = JSON.parse(await bedrockHttpInput.request.text())
+        assert.equal(
+            parsedBedrock.modelId,
+            "anthropic.claude-3-5-haiku",
+            "isolated side call in Bedrock messages[].content[].text format must rewrite modelId",
+        )
+        assert.equal(
+            parsedBedrock.model,
+            "anthropic.claude-3-5-haiku",
+            "isolated side call in Bedrock format must also set model",
+        )
+        bedrockCall.resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Bedrock Auth Topic",
+                    summary: "Bedrock topic summary",
+                },
+            ]),
+        })
+        await bedrockCmdPromise
+
+        await res.cleanup()
+    })
+
+    it("I8d: rewrites two overlapping identical-prompt side calls with different requestedModel once each to its own model", async () => {
+        const addedCommands: any[] = []
+        let generateHook: any = null
+        let httpHook: any = null
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_i8d_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Inspect authentication token expiry in src/auth.ts and explain why refresh fails.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8d_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_read_auth",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/auth.ts" },
+                            content: [{ type: "text", text: "export function verifyToken() {}\n".repeat(80) }],
+                            time: { start: 10, end: 11 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Clock skew is not handled in src/auth.ts.",
+                    },
+                ],
+            },
+            {
+                id: "msg_i8d_u2",
+                role: "user",
+                time: { created: 20 },
+                text: "Update src/refresh.ts to add a 30-second clock skew leeway and verify.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8d_a2",
+                role: "assistant",
+                time: { created: 21 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_edit_refresh",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/refresh.ts" },
+                            content: [{ type: "text", text: "export const SKEW_SECONDS = 30;\n".repeat(80) }],
+                            time: { start: 20, end: 21 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Updated src/refresh.ts with 30-second leeway.",
+                    },
+                ],
+            },
+            {
+                id: "msg_i8d_u3",
+                role: "user",
+                time: { created: 30 },
+                text: "Summarize the current status.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_i8d_a3",
+                role: "assistant",
+                time: { created: 31 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                content: [{ type: "text", text: "All changes are complete." }],
+            },
+        ]
+
+        const pendingGenerateCalls: Array<{
+            opts: any
+            resolve: (val: { text: string }) => void
+        }> = []
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "generate") generateHook = cb
+                        if (name === "http.request") httpHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => structuredClone(sessionMessages),
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_unexpected" }),
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_${syntheticCalls.length}` }
+                    },
+                    generate: (opts: any) =>
+                        new Promise<{ text: string }>((resolve) => {
+                            pendingGenerateCalls.push({ opts, resolve })
+                        }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    compress: {
+                        model: "openai/gpt-4.1-mini",
+                    } as any,
+                },
+            },
+        )
+
+        res.runtime.sessionActiveProvider.set("ses_i8d", "openai")
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
+        assert.ok(dcpCmd)
+        assert.ok(dcpCompressCmd)
+        assert.ok(generateHook)
+        assert.ok(httpHook)
+
+        // Start call 1 with compress.model = openai/gpt-4.1-mini
+        const call1Promise = dcpCmd.execute({
+            sessionID: "ses_i8d",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 1)
+
+        // Update compress.model to openai/gpt-4.1-nano and start overlapping call 2 on the exact same messages
+        res.config!.compress.model = "openai/gpt-4.1-nano"
+        const call2Promise = dcpCompressCmd.execute({
+            sessionID: "ses_i8d",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+        await waitForPendingGenerateCalls(pendingGenerateCalls, 2)
+
+        const prompt1 = pendingGenerateCalls[0].opts.prompt
+        const prompt2 = pendingGenerateCalls[1].opts.prompt
+        assert.equal(prompt1, prompt2, "both overlapping side calls must have identical promptText")
+
+        // 1. Run generateHook for call 1 (marks tag 1 handled = true; tag 2 is still handled = false)
+        const genHook1: any = {
+            sessionID: "ses_i8d",
+            system: [{ type: "text", text: "Host system" }],
+            messages: [
+                ...structuredClone(sessionMessages),
+                { id: "m_side_1", role: "user", content: [{ type: "text", text: prompt1 }] },
+            ],
+            tools: [{ name: "compress" }],
+        }
+        await generateHook(genHook1)
+        assert.equal(genHook1.messages.length, 1)
+
+        // 2. Run http.request for call 1: must match tag 1 and rewrite to gpt-4.1-mini
+        const httpInput1: any = {
+            sessionID: "ses_i8d",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: prompt1 }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(httpInput1)
+        assert.equal(
+            JSON.parse(await httpInput1.request.text()).model,
+            "gpt-4.1-mini",
+            "first identical-prompt side call must be rewritten to its own requestedModel (gpt-4.1-mini)",
+        )
+
+        // 3. Before call 2's generateHook runs (tag 2 handled === false), an http.request with the same prompt must NOT consume tag 2 or re-consume tag 1
+        const prematureHttpInput: any = {
+            sessionID: "ses_i8d",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: prompt2 }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(prematureHttpInput)
+        assert.equal(
+            JSON.parse(await prematureHttpInput.request.text()).model,
+            "gpt-5",
+            "must not rewrite before second tag is handled by generateHook",
+        )
+
+        // 4. Now run generateHook for call 2 (marks tag 2 handled = true)
+        const genHook2: any = {
+            sessionID: "ses_i8d",
+            system: [{ type: "text", text: "Host system" }],
+            messages: [
+                ...structuredClone(sessionMessages),
+                { id: "m_side_2", role: "user", content: [{ type: "text", text: prompt2 }] },
+            ],
+            tools: [{ name: "compress" }],
+        }
+        await generateHook(genHook2)
+        assert.equal(genHook2.messages.length, 1)
+
+        // 5. Run http.request for call 2: must skip httpHandled tag 1 and match tag 2, rewriting to gpt-4.1-nano
+        const httpInput2: any = {
+            sessionID: "ses_i8d",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: prompt2 }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(httpInput2)
+        assert.equal(
+            JSON.parse(await httpInput2.request.text()).model,
+            "gpt-4.1-nano",
+            "second identical-prompt side call must be rewritten to its own requestedModel (gpt-4.1-nano)",
+        )
+
+        // 6. A 3rd http.request with the same prompt while both calls are still in flight must NOT be rewritten
+        const extraHttpInput: any = {
+            sessionID: "ses_i8d",
+            agent: "build",
+            model: { providerID: "openai", id: "gpt-5" },
+            kind: "generate",
+            request: new Request("https://api.openai.com/v1/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: prompt2 }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await httpHook(extraHttpInput)
+        assert.equal(
+            JSON.parse(await extraHttpInput.request.text()).model,
+            "gpt-5",
+            "third HTTP request with identical prompt after both tags are httpHandled must not be rewritten",
+        )
+
+        pendingGenerateCalls[0].resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Call 1 Mini Topic",
+                    summary: "Mini summary",
+                },
+            ]),
+        })
+        pendingGenerateCalls[1].resolve({
+            text: JSON.stringify([
+                {
+                    startRef: "m0001",
+                    endRef: "m0004",
+                    title: "Call 2 Nano Topic",
+                    summary: "Nano summary",
+                },
+            ]),
+        })
+        await Promise.all([call1Promise, call2Promise])
+
+        assert.equal(syntheticCalls.length, 2)
+        assert.equal(syntheticCalls[0].text.includes("Call 1 Mini Topic"), true)
+        assert.equal(syntheticCalls[1].text.includes("Call 2 Nano Topic"), true)
+        assert.equal(res.runtime.activeSideGenerateBySession.size, 0)
+
+        await res.cleanup()
+    })
+
+    it("Row #10: maps real 2.1.4 ctx.agent.list ({ location, data: Agent.Info[] }) and ctx.mcp.list ({ location, data: Mcp.Server[] }) shapes into agentPrompts and active mcpServers for /dcp context", async () => {
+        const addedCommands: any[] = []
+        const syntheticCalls: any[] = []
+        let contextHook: any = null
+
+        const buildSystemPrompt =
+            "You are Build with a custom 2.1.4 agent.system prompt for floor token estimation. ".repeat(200)
+        const sessionMessages: any[] = [
+            {
+                id: "msg_r10_u1",
+                role: "user",
+                time: { created: 100 },
+                text: "Check context breakdown",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_r10_a1",
+                role: "assistant",
+                time: { created: 101 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                tokens: { input: 200, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+                content: [{ type: "text", text: "Checking context." }],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                agent: {
+                    list: async () =>
+                        ({
+                            location: { directory: tmpDir, worktree: tmpDir },
+                            data: [
+                                {
+                                    id: "build",
+                                    name: "Build",
+                                    mode: "primary",
+                                    hidden: false,
+                                    native: true,
+                                    system: buildSystemPrompt,
+                                    permissions: [{ action: "*", resource: "*", effect: "allow" }],
+                                    options: {},
+                                },
+                            ],
+                        }) as any,
+                },
+                mcp: {
+                    list: async () =>
+                        ({
+                            location: { directory: tmpDir, worktree: tmpDir },
+                            data: [
+                                { name: "serena", status: { status: "connected" } },
+                                { name: "my_custom_mcp", status: { status: "pending" } },
+                                { name: "disabled_custom_mcp", status: { status: "disabled" } },
+                            ],
+                        }) as any,
+                },
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async ({ sessionID }: any) => ({
+                        id: sessionID,
+                        parentID: null,
+                        permissions: [{ action: "*", resource: "*", effect: "ask" }],
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p_r10" }),
+                    synthetic: async (arg: any) => {
+                        syntheticCalls.push(arg)
+                        return { messageID: "msg_s_r10" }
+                    },
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.ok(contextHook)
+        assert.equal(res.hostPermissions?.agentPrompts?.build, buildSystemPrompt)
+        assert.equal(res.hostPermissions?.agentPrompts?.Build, buildSystemPrompt)
+        assert.deepEqual(res.hostPermissions?.mcpServers, ["serena", "my_custom_mcp"])
+
+        // Populate seenToolDefinitions via context hook (without system strings so /dcp context uses agentPrompts floor)
+        const buildContextInput: any = {
+            sessionID: "ses_r10_build",
+            agent: "build",
+            model: { providerID: "anthropic", id: "claude-sonnet-4", limit: { context: 200_000 } },
+            messages: structuredClone(sessionMessages),
+            tools: {
+                serena_find_symbol: {
+                    description: "Find symbol in workspace ".repeat(20),
+                    input: { type: "object", properties: { name: { type: "string" } } },
+                },
+                my_custom_mcp_query: {
+                    description: "Query custom MCP server ".repeat(20),
+                    input: { type: "object", properties: { query: { type: "string" } } },
+                },
+                disabled_custom_mcp_ping: {
+                    description: "Ping disabled server ".repeat(20),
+                    input: { type: "object", properties: {} },
+                },
+            },
+            skills: [],
+        }
+        await contextHook(buildContextInput)
+
+        const dcpCmd = addedCommands.find((c) => c.name === "dcp")
+        assert.ok(dcpCmd)
+        await dcpCmd.execute({
+            sessionID: "ses_r10_resumed",
+            prompt: { text: "context" },
+            delivery: "steer",
+        })
+        assert.equal(syntheticCalls.length, 1)
+        const contextReport = syntheticCalls[0].text as string
+        assert.equal(
+            contextReport.includes("MCP: serena"),
+            true,
+            "/dcp context must group active 'connected' MCP server tools under MCP: serena",
+        )
+        assert.equal(
+            contextReport.includes("MCP: my_custom"),
+            true,
+            "/dcp context must match non-disabled 'pending' multi-underscore MCP server from hostPermissions.mcpServers",
+        )
+        assert.equal(
+            contextReport.includes("MCP: disabled_custom"),
+            false,
+            "/dcp context must not include 'disabled' MCP server in hostPermissions.mcpServers",
+        )
+        const stateAfterContext = res.store?.get("ses_r10_resumed")
+        assert.equal(
+            (stateAfterContext?.rawSystemPromptBreakdown?.agentAndEnv ?? 0) > 2000,
+            true,
+            "/dcp context must use discovered 2.1.4 agent.system prompt (>2000 tok vs 1200 default floor) when rawSystemPromptTokens is absent",
+        )
+
+        await res.cleanup()
+    })
+
+    it("Row #12: setupDcpTuiCompanion uses a single ctx.data.listen toast listener without opening an extra makeRpc SSE stream when both exist, and unwraps the real 2.1.4 makeRpc RpcEventPayload envelope when using ctx.client.rpc fallback", async () => {
+        const { makeRpc } = await import("../node_modules/@opencode/client/dist/promise/rpc.js")
+        const queueFile = path.join(tmpDir, "state", "dcp-toasts-r12.json")
+
+        let eventsSubscribeCount = 0
+        const activeSubscribers = new Set<(evt: any) => void>()
+        const rpcApi = makeRpc(
+            {} as never,
+            {
+                subscribe({ signal }: { signal?: AbortSignal } = {}) {
+                    eventsSubscribeCount += 1
+                    const queue: any[] = []
+                    let resolveNext: ((res: IteratorResult<any>) => void) | undefined
+                    const push = (evt: any) => {
+                        if (resolveNext) {
+                            const r = resolveNext
+                            resolveNext = undefined
+                            r({ value: evt, done: false })
+                        } else {
+                            queue.push(evt)
+                        }
+                    }
+                    activeSubscribers.add(push)
+                    signal?.addEventListener(
+                        "abort",
+                        () => {
+                            activeSubscribers.delete(push)
+                            if (resolveNext) {
+                                const r = resolveNext
+                                resolveNext = undefined
+                                r({ value: undefined, done: true })
+                            }
+                        },
+                        { once: true },
+                    )
+                    return {
+                        [Symbol.asyncIterator]() {
+                            return {
+                                next(): Promise<IteratorResult<any>> {
+                                    if (queue.length > 0) {
+                                        return Promise.resolve({ value: queue.shift()!, done: false })
+                                    }
+                                    if (signal?.aborted) {
+                                        return Promise.resolve({ value: undefined, done: true })
+                                    }
+                                    return new Promise((resolve) => {
+                                        resolveNext = resolve
+                                    })
+                                },
+                                return(): Promise<IteratorResult<any>> {
+                                    activeSubscribers.delete(push)
+                                    return Promise.resolve({ value: undefined, done: true })
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        )
+
+        // Part 1: Real 2.1.4 TUI host context with BOTH ctx.data.listen and ctx.client.rpc
+        const dataListeners: Array<(evt: any) => void> = []
+        const toastShowCalls: any[] = []
+        const companionBoth = setupDcpTuiCompanion(
+            {
+                client: { rpc: rpcApi },
+                data: {
+                    listen(cb: (evt: any) => void) {
+                        dataListeners.push(cb)
+                        return () => {
+                            const idx = dataListeners.indexOf(cb)
+                            if (idx >= 0) dataListeners.splice(idx, 1)
+                        }
+                    },
+                },
+                ui: {
+                    toast: {
+                        show(toast: any) {
+                            toastShowCalls.push(toast)
+                        },
+                        dismiss() {},
+                    },
+                },
+            } as unknown as TuiPluginNs.Context,
+            { queuePath: queueFile, pollIntervalMs: 0 },
+        )
+
+        assert.equal(dataListeners.length, 1, "must register a single ctx.data.listen handler")
+        assert.equal(
+            eventsSubscribeCount,
+            0,
+            "must not open a second SSE connection via client.rpc(DcpToastRpc).events.on when ctx.data.listen is present",
+        )
+
+        dataListeners[0]({
+            details: {
+                id: "evt_data_1",
+                created: Date.now(),
+                type: "rpc.opencode-dcp.toast",
+                data: {
+                    id: "toast_data_1",
+                    variant: "info",
+                    title: "DCP Pruned",
+                    message: "Delivered via shared TUI data.listen",
+                    duration: 4000,
+                },
+            },
+        })
+        assert.equal(toastShowCalls.length, 1)
+        assert.equal(toastShowCalls[0].message, "Delivered via shared TUI data.listen")
+        companionBoth.dispose()
+
+        // Part 2: Fallback when ctx.data.listen is absent — real 2.1.4 makeRpc passes full RpcEventPayload { id, created, type, data }
+        const fallbackToasts: any[] = []
+        const companionRpcOnly = setupDcpTuiCompanion(
+            {
+                client: { rpc: rpcApi },
+                ui: {
+                    toast: {
+                        show(toast: any) {
+                            fallbackToasts.push(toast)
+                        },
+                        dismiss() {},
+                    },
+                },
+            } as unknown as TuiPluginNs.Context,
+            { queuePath: queueFile, pollIntervalMs: 0 },
+        )
+
+        assert.equal(eventsSubscribeCount, 1, "fallback must subscribe via makeRpc when ctx.data.listen is absent")
+        for (const push of activeSubscribers) {
+            push({
+                id: "evt_rpc_1",
+                created: Date.now(),
+                type: "rpc.opencode-dcp.toast",
+                data: {
+                    id: "toast_rpc_1",
+                    variant: "warning",
+                    title: "DCP Fallback",
+                    message: "Unwrapped from 2.1.4 RpcEventPayload envelope",
+                    duration: 3500,
+                },
+            })
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+        assert.equal(fallbackToasts.length, 1)
+        assert.deepEqual(fallbackToasts[0], {
+            variant: "warning",
+            title: "DCP Fallback",
+            message: "Unwrapped from 2.1.4 RpcEventPayload envelope",
+            duration: 3500,
+        })
+        companionRpcOnly.dispose()
+        assert.equal(activeSubscribers.size, 0, "disposing fallback must abort the makeRpc SSE stream")
+    })
+
+    it("v2 tool-name aliases: preserves subagent on dcp_prune all/--skip-subagents, protects subagent via protectedTools task, selects across task/subagent and bash/shell and apply_patch/patch, and injects extended subagent results while keeping v2 tool names in display", async () => {
+        const { Schema } = await import("effect")
+        const { SessionMessage } = await import("@opencode/schema/session-message")
+        const { Message, ToolCallPart, ToolResultPart } = await import("@opencode/ai")
+        const { injectExtendedSubAgentResults } = await import(
+            "../lib/messages/inject/subagent-results"
+        )
+        const decodeSessionMessage = Schema.decodeUnknownSync(SessionMessage.Info)
+
+        const addedTools: any[] = []
+        const addedCommands: any[] = []
+        const syntheticCalls: any[] = []
+        let contextHook: any = null
+
+        const completedSubagentOutput =
+            '<subagent sessionID="ses_child_sub_1" state="completed">\nplaceholder subagent output\n</subagent>'
+        const backgroundSubagentOutput = [
+            "The subagent is working in the background (sessionID: ses_child_sub_1). You will be notified automatically when it finishes.",
+            "DO NOT sleep, poll for progress, ask the subagent for status, or duplicate this subagent's work; avoid working with the same files or topics it is using.",
+            "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
+        ].join("\n")
+
+        const makeSessionMessages = () =>
+            [
+                {
+                    type: "user",
+                    id: "msg_u1",
+                    time: { created: 100 },
+                    text: "Run subagent and shell checks",
+                },
+                {
+                    type: "assistant",
+                    id: "msg_a1",
+                    time: { created: 200, streamed: 204, completed: 250 },
+                    agent: "build",
+                    model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                    tokens: {
+                        input: 500,
+                        output: 120,
+                        reasoning: 0,
+                        cache: { read: 0, write: 0 },
+                    },
+                    content: [
+                        {
+                            type: "tool",
+                            id: "call_sub_1",
+                            name: "subagent",
+                            state: {
+                                status: "completed",
+                                input: {
+                                    agent: "implementer",
+                                    description: "Audit auth module",
+                                    prompt: "Detailed subagent instructions ".repeat(30),
+                                },
+                                content: [{ type: "text", text: completedSubagentOutput }],
+                                metadata: {
+                                    sessionID: "ses_child_sub_1",
+                                    status: "completed",
+                                },
+                            },
+                            time: { created: 200, ran: 205, completed: 240 },
+                        },
+                        {
+                            type: "tool",
+                            id: "call_sub_bg",
+                            name: "subagent",
+                            state: {
+                                status: "completed",
+                                input: {
+                                    agent: "implementer",
+                                    description: "Background audit",
+                                    prompt: "Background subagent instructions ".repeat(10),
+                                    sessionID: "ses_child_sub_1",
+                                    background: true,
+                                },
+                                content: [{ type: "text", text: backgroundSubagentOutput }],
+                                metadata: {
+                                    sessionID: "ses_child_sub_1",
+                                    status: "running",
+                                },
+                            },
+                            time: { created: 205, ran: 206, completed: 210 },
+                        },
+                        {
+                            type: "tool",
+                            id: "call_sh_1",
+                            name: "shell",
+                            state: {
+                                status: "completed",
+                                input: {
+                                    description: "Run test suite",
+                                    command: "npm test -- --grep auth ".repeat(20),
+                                },
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: "PASS auth suite output ".repeat(40),
+                                    },
+                                ],
+                            },
+                            time: { created: 210, ran: 211, completed: 245 },
+                        },
+                        {
+                            type: "tool",
+                            id: "call_patch_1",
+                            name: "patch",
+                            state: {
+                                status: "completed",
+                                input: {
+                                    patchText:
+                                        "*** Begin Patch\n*** Update File: src/protected.ts\n@@\n-old\n+new\n".repeat(
+                                            15,
+                                        ),
+                                },
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: "Applied patch to src/protected.ts ".repeat(25),
+                                    },
+                                ],
+                            },
+                            time: { created: 220, ran: 221, completed: 248 },
+                        },
+                    ],
+                },
+                {
+                    type: "user",
+                    id: "msg_u2",
+                    time: { created: 300 },
+                    text: "Continue with next step",
+                },
+                {
+                    type: "assistant",
+                    id: "msg_a2",
+                    time: { created: 400, completed: 450 },
+                    agent: "build",
+                    model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                    tokens: {
+                        input: 600,
+                        output: 80,
+                        reasoning: 0,
+                        cache: { read: 0, write: 0 },
+                    },
+                    content: [{ type: "text", text: "Ready for pruning." }],
+                },
+            ].map((m) => decodeSessionMessage(m))
+
+        const childMessages = [
+            {
+                type: "assistant",
+                id: "msg_child_a1",
+                // Created at 230: AFTER call_sub_1.time.created (200) and BEFORE call_sub_1.time.completed (240)
+                time: { created: 230, completed: 235 },
+                agent: "implementer",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "text",
+                        text: "Extended subagent finding from child session ses_child_sub_1",
+                    },
+                ],
+            },
+            {
+                type: "assistant",
+                id: "msg_child_a2",
+                // Created at 260: AFTER call_sub_1.time.completed (240) — must be excluded by endTime filtering
+                time: { created: 260, completed: 265 },
+                agent: "implementer",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                content: [
+                    {
+                        type: "text",
+                        text: "Later child message after call_sub_1 completed",
+                    },
+                ],
+            },
+        ].map((m) => decodeSessionMessage(m))
+
+        let currentMessages = makeSessionMessages()
+
+        // Lower SessionMessage.Info[] into @opencode/ai Message[] using the exact 2.1.4 toLLMMessages
+        // toolCall/toolResult constructors (which drop tool.state.metadata and tool.time).
+        const lowerTo214LlmMessages = (sessionMsgs: ReadonlyArray<any>) =>
+            sessionMsgs.flatMap((msg) => {
+                if (msg.type === "user") {
+                    return [
+                        Message.make({
+                            id: msg.id,
+                            role: "user",
+                            content: [Message.text(msg.text)],
+                        }),
+                    ]
+                }
+                if (msg.type === "assistant") {
+                    const toolItems = msg.content.filter((item: any) => item.type === "tool")
+                    const meaningful = msg.content.flatMap((item: any) => {
+                        if (item.type === "text") return [{ type: "text" as const, text: item.text }]
+                        if (item.type === "tool") {
+                            return [
+                                ToolCallPart.make({
+                                    id: item.id,
+                                    name: item.name,
+                                    input: item.state.input,
+                                    providerExecuted: item.executed,
+                                }),
+                            ]
+                        }
+                        return []
+                    })
+                    const toolResultMsgs = toolItems.map((item: any) =>
+                        Message.tool(
+                            ToolResultPart.make({
+                                id: item.id,
+                                name: item.name,
+                                result: {
+                                    type: "text" as const,
+                                    value: item.state.content[0].text,
+                                },
+                                providerExecuted: item.executed,
+                            }),
+                        ),
+                    )
+                    return [
+                        Message.make({
+                            id: msg.id,
+                            role: "assistant",
+                            content: meaningful,
+                        }),
+                        ...toolResultMsgs,
+                    ]
+                }
+                return []
+            })
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async () => ({ dispose: async () => {} }),
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(t: any) {
+                                addedTools.push(t)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedTools,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async ({ sessionID }: any) => ({
+                        id: sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async ({ sessionID }: any) =>
+                        sessionID === "ses_child_sub_1" ? childMessages : currentMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p_alias" }),
+                    synthetic: async (arg: any) => {
+                        syntheticCalls.push(arg)
+                        return { messageID: `msg_s_alias_${syntheticCalls.length}` }
+                    },
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    commands: {
+                        enabled: true,
+                        protectedTools: ["task"],
+                    },
+                    compress: {
+                        protectedTools: ["task"],
+                    } as any,
+                    experimental: {
+                        allowSubAgents: true,
+                        customPrompts: false,
+                    },
+                    protectedFilePatterns: ["src/protected.ts"],
+                },
+            },
+        )
+
+        const pruneTool = addedTools.find((t) => t.name === "dcp_prune")
+        const dcpCmd = addedCommands.find((c) => c.name === "dcp")
+        assert.ok(pruneTool)
+        assert.ok(dcpCmd)
+        assert.ok(contextHook)
+
+        // Verify extractToolStateFromSessionItem maps 2.1.4 AssistantTool time.completed (240)
+        // so endTime filtering includes msg_child_a1 (created: 230) and excludes msg_child_a2 (created: 260)
+        const convertedParent = convertV2MessagesToWithParts(
+            "ses_alias_1",
+            currentMessages,
+            res.runtime,
+        )
+        const convertedSubTool = convertedParent
+            .flatMap((m) => m.parts)
+            .find((p: any) => p.type === "tool" && p.callID === "call_sub_1") as any
+        assert.equal(
+            convertedSubTool?.state?.time?.start,
+            200,
+            "extractToolStateFromSessionItem must map 2.1.4 DateTime.Utc time.created to start ms",
+        )
+        assert.equal(
+            convertedSubTool?.state?.time?.end,
+            240,
+            "extractToolStateFromSessionItem must map 2.1.4 DateTime.Utc time.completed to end ms",
+        )
+
+        // 1. Default /dcp prune --older-than 1 --dry-run (no explicit --tools):
+        //    `commands.protectedTools: ["task"]` must protect `subagent` calls,
+        //     while `shell` and `patch` are eligible and displayed as `shell` and `patch`.
+        await dcpCmd.execute({
+            sessionID: "ses_alias_1",
+            prompt: { text: "prune --older-than 1 --dry-run" },
+            delivery: "steer",
+        })
+        const defaultDryRunText = syntheticCalls.at(-1)?.text as string
+        assert.match(defaultDryRunText, /\bshell\b/)
+        assert.doesNotMatch(defaultDryRunText, /\bsubagent\b/)
+        assert.match(defaultDryRunText, /2 protected/)
+
+        // 2. `dcp_prune` with `all --tool-arguments`:
+        //    `all` adds `--skip-subagents` and `--tools *`, so `subagent` input & output MUST be preserved,
+        //    while `shell` and `patch` are pruned.
+        const allResult = await pruneTool.execute(
+            { args: "all --tool-arguments" },
+            {
+                sessionID: "ses_alias_1",
+                messageID: "msg_a2",
+                id: "call_prune_all",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        const allText = typeof allResult === "string" ? allResult : allResult.output
+        assert.match(allText, /\bshell\b/)
+        assert.doesNotMatch(allText, /\bsubagent\b/)
+
+        const state1 = res.store!.get("ses_alias_1")
+        assert.equal(
+            state1.prune.tools.has("call_sub_1"),
+            false,
+            "dcp_prune all must preserve subagent output via --skip-subagents",
+        )
+        assert.equal(
+            state1.prune.toolArguments.has("call_sub_1"),
+            false,
+            "dcp_prune all --tool-arguments must preserve subagent input via --skip-subagents",
+        )
+        assert.equal(state1.prune.tools.has("call_sh_1"), true)
+        assert.equal(state1.prune.toolArguments.has("call_sh_1"), true)
+
+        // 3. Outbound context hook transform on real 2.1.4 toLLMMessages shapes (no tool.state.metadata on tool-result):
+        //    - Completed `subagent` (`call_sub_1`) receives extended subagent result from `ses_child_sub_1`
+        //      inside `<subagent sessionID="ses_child_sub_1" state="completed">...</subagent>`, bounded by time.completed (240)
+        //    - Background `subagent` (`call_sub_bg`) placeholder is NOT expanded even though input.sessionID is set
+        //    - `shell` output IS pruned
+        const llmContextMessages: any[] = lowerTo214LlmMessages(
+            currentMessages.slice(0, 3),
+        )
+        await contextHook({
+            sessionID: "ses_alias_1",
+            agent: "build",
+            model: { providerID: "anthropic", id: "claude-sonnet-4", limit: { context: 200_000 } },
+            system: [{ type: "text", text: "System prompt" }],
+            messages: llmContextMessages,
+            tools: {},
+        })
+        const transformedToolResults = llmContextMessages
+            .filter((m) => m.role === "tool")
+            .flatMap((m) => m.content)
+        const subResult = transformedToolResults.find((c: any) => c.id === "call_sub_1")
+        const bgResult = transformedToolResults.find((c: any) => c.id === "call_sub_bg")
+        const shResult = transformedToolResults.find((c: any) => c.id === "call_sh_1")
+        assert.match(
+            subResult.result.value,
+            /<subagent sessionID="ses_child_sub_1" state="completed">\s*Extended subagent finding from child session ses_child_sub_1\s*<\/subagent>/,
+            "injectExtendedSubAgentResults must expand 2.1.4 <subagent ... state=\"completed\"> block when tool-result metadata was dropped by toLLMMessages",
+        )
+        assert.doesNotMatch(
+            subResult.result.value,
+            /Later child message after call_sub_1 completed/,
+            "injectExtendedSubAgentResults must bound child messages by AssistantTool time.completed",
+        )
+        assert.match(
+            bgResult.result.value,
+            /^The subagent is working in the background \(sessionID: ses_child_sub_1\)\./,
+            "background subagent launch placeholder must remain unchanged even when input.sessionID is present",
+        )
+        assert.doesNotMatch(
+            bgResult.result.value,
+            /Extended subagent finding/,
+            "background subagent launch placeholder must not expand child session messages",
+        )
+        assert.match(shResult.result.value, /\[Output removed to save context/)
+
+        // 4. Explicit `--tools task` selects `subagent` call (and keeps display name `subagent`),
+        //    and explicit `--tools subagent` also selects `subagent` call:
+        const dryRunBySubagent = await pruneTool.execute(
+            { args: "--older-than 1 --tools subagent --dry-run" },
+            {
+                sessionID: "ses_alias_1",
+                messageID: "msg_a2",
+                id: "call_prune_sub_dry",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        const dryRunSubText =
+            typeof dryRunBySubagent === "string" ? dryRunBySubagent : dryRunBySubagent.output
+        assert.match(dryRunSubText, /1 subagent \| 2 \|/)
+
+        const pruneByTaskSelector = await pruneTool.execute(
+            { args: "--older-than 1 --tools task" },
+            {
+                sessionID: "ses_alias_1",
+                messageID: "msg_a2",
+                id: "call_prune_task_sel",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        const pruneByTaskText =
+            typeof pruneByTaskSelector === "string"
+                ? pruneByTaskSelector
+                : pruneByTaskSelector.output
+        assert.match(
+            pruneByTaskText,
+            /1 subagent \| 2 \|/,
+            "--tools task must select subagent call and display its actual tool name subagent",
+        )
+        assert.equal(state1.prune.tools.has("call_sub_1"), true)
+
+        // 5. Unprune and verify `--tools bash` selects `shell` and `--tools apply_patch` selects `patch`:
+        await dcpCmd.execute({
+            sessionID: "ses_alias_1",
+            prompt: { text: "unprune --all" },
+            delivery: "steer",
+        })
+        assert.equal(state1.prune.tools.size, 0)
+
+        const dryRunBash = await pruneTool.execute(
+            { args: "--older-than 1 --tools bash,apply_patch --dry-run" },
+            {
+                sessionID: "ses_alias_1",
+                messageID: "msg_a2",
+                id: "call_prune_bash_patch",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        const dryRunBashText =
+            typeof dryRunBash === "string" ? dryRunBash : dryRunBash.output
+        assert.match(dryRunBashText, /\bshell \| 1 \|/)
+        assert.match(dryRunBashText, /\bpatch \| 1 \|/)
+
+        // 6. Sweep respects `protectedTools: ["task"]` for `subagent` and `protectedFilePatterns` for `patch`:
+        await dcpCmd.execute({
+            sessionID: "ses_alias_2",
+            prompt: { text: "sweep 10" },
+            delivery: "steer",
+        })
+        const sweepState = res.store!.get("ses_alias_2")
+        assert.equal(
+            sweepState.prune.tools.has("call_sub_1"),
+            false,
+            "sweep must skip subagent when protectedTools includes task",
+        )
+        assert.equal(
+            sweepState.prune.tools.has("call_patch_1"),
+            false,
+            "sweep must skip patch when patchText touches a file matching protectedFilePatterns",
+        )
+        assert.equal(
+            sweepState.prune.tools.has("call_sh_1"),
+            true,
+            "sweep must prune unprotected shell call",
+        )
+        const sweepNotice = syntheticCalls.at(-1)?.text as string
+        assert.match(
+            sweepNotice,
+            /→ shell: Run test suite/,
+            "sweep notification must extract shell description/command and display tool name shell",
+        )
+
+        await res.cleanup()
+    })
+
+    it("v2 permission aliasing and edit normalization: groupToolSchemas and filterContextToolsAndSkillsInPlugin agree on edit/write/patch/apply_patch and subagent/task and shell/bash rules", async () => {
+        const { groupToolSchemas } = await import("../lib/commands/context")
+        const { isToolDisabledByPermissions } = await import("../lib/host-permissions")
+        const { normalizeToPermissionConfig } = await import("../src/v2-adapter")
+
+        // 1. 2.1.4 `edit: "deny"` (including 2.1.4 Permission.Ruleset `{ action: "edit", resource: "*", effect: "deny" }`)
+        //    must disable `edit`, `write`, `patch`, and `apply_patch` in BOTH groupToolSchemas and filterContextToolsAndSkillsInPlugin
+        const editDenyPermissions = {
+            global: normalizeToPermissionConfig([
+                { action: "edit", resource: "*", effect: "deny" },
+            ]),
+            agents: {},
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        }
+        for (const toolId of ["edit", "write", "patch", "apply_patch"]) {
+            assert.equal(
+                isToolDisabledByPermissions(toolId, editDenyPermissions, "build"),
+                true,
+                `edit: deny must disable ${toolId} in isToolDisabledByPermissions`,
+            )
+        }
+        const schemaGroupsUnderEditDeny = groupToolSchemas(
+            [
+                { id: "edit", description: "Edit file", parameters: {} },
+                { id: "write", description: "Write file", parameters: {} },
+                { id: "patch", description: "Patch file", parameters: {} },
+                { id: "apply_patch", description: "Apply patch", parameters: {} },
+                { id: "read", description: "Read file", parameters: {} },
+            ],
+            editDenyPermissions,
+            "build",
+        )
+        assert.equal(schemaGroupsUnderEditDeny.length, 1)
+        assert.equal(
+            schemaGroupsUnderEditDeny[0].toolCount,
+            1,
+            "groupToolSchemas must exclude edit, write, patch, and apply_patch when edit is denied, keeping only read",
+        )
+
+        const contextUnderEditDeny = {
+            agent: "build",
+            tools: {
+                edit: { description: "Edit file", input: {} },
+                write: { description: "Write file", input: {} },
+                patch: { description: "Patch file", input: {} },
+                apply_patch: { description: "Apply patch", input: {} },
+                read: { description: "Read file", input: {} },
+            } as Record<string, { description: string; input: any }>,
+        }
+        filterContextToolsAndSkillsInPlugin(contextUnderEditDeny, editDenyPermissions)
+        assert.deepEqual(Object.keys(contextUnderEditDeny.tools), ["read"])
+
+        // 2. Tool-specific write/patch/apply_patch rules in hostPermissions must be honored by BOTH
+        //    filterContextToolsAndSkillsInPlugin and groupToolSchemas (without collapsing everything to "edit")
+        const toolSpecificPermissions = {
+            global: {
+                edit: "allow" as const,
+                apply_patch: "deny" as const,
+                write: "deny" as const,
+                task: "deny" as const,
+                bash: "deny" as const,
+            },
+            agents: {
+                build: {
+                    write: "allow" as const,
+                },
+            },
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        }
+        const contextToolSpecific = {
+            agent: "build",
+            tools: {
+                edit: { description: "Edit file", input: {} },
+                write: { description: "Write file", input: {} },
+                patch: { description: "Patch file", input: {} },
+                apply_patch: { description: "Apply patch", input: {} },
+                subagent: { description: "Subagent", input: {} },
+                shell: { description: "Shell", input: {} },
+            } as Record<string, { description: string; input: any }>,
+        }
+        filterContextToolsAndSkillsInPlugin(contextToolSpecific, toolSpecificPermissions)
+        assert.deepEqual(
+            Object.keys(contextToolSpecific.tools),
+            ["edit", "write"],
+            "filterContextToolsAndSkillsInPlugin must honor tool-specific apply_patch/write/task/bash rules and agent overrides",
+        )
+
+        const schemaGroupsToolSpecific = groupToolSchemas(
+            [
+                { id: "edit", description: "Edit file", parameters: {} },
+                { id: "write", description: "Write file", parameters: {} },
+                { id: "patch", description: "Patch file", parameters: {} },
+                { id: "apply_patch", description: "Apply patch", parameters: {} },
+                { id: "subagent", description: "Subagent", parameters: {} },
+                { id: "shell", description: "Shell", parameters: {} },
+            ],
+            toolSpecificPermissions,
+            "build",
+        )
+        assert.equal(schemaGroupsToolSpecific.length, 1)
+        assert.equal(
+            schemaGroupsToolSpecific[0].toolCount,
+            2,
+            "groupToolSchemas must agree with filterContextToolsAndSkillsInPlugin and keep only edit and write",
+        )
+    })
+})
+
+
+
+
+
+

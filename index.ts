@@ -38,6 +38,10 @@ const server: Plugin = (async (ctx) => {
     const hostPermissions: HostPermissionSnapshot = {
         global: undefined,
         agents: {},
+        mcpServers: [],
+        instructions: [],
+        agentPrompts: {},
+        seenToolDefinitions: new Map(),
     }
 
     if (isSecureMode()) {
@@ -66,6 +70,7 @@ const server: Plugin = (async (ctx) => {
             logger,
             config,
             prompts,
+            ctx.client,
         ),
         "experimental.chat.messages.transform": createChatMessageTransformHandler(
             ctx.client,
@@ -84,7 +89,16 @@ const server: Plugin = (async (ctx) => {
             config,
             ctx.directory,
             hostPermissions,
+            prompts,
         ),
+        "tool.definition": async (input, output) => {
+            if (input?.toolID && hostPermissions.seenToolDefinitions) {
+                hostPermissions.seenToolDefinitions.set(input.toolID, {
+                    description: output?.description ?? "",
+                    parameters: output?.parameters ?? {},
+                })
+            }
+        },
         event: createEventHandler(store, logger),
         tool: {
             ...(config.prune.enabled &&
@@ -99,11 +113,11 @@ const server: Plugin = (async (ctx) => {
             }),
         },
         config: async (opencodeConfig) => {
-            if (
-                resolvePruneHostPermission({ global: opencodeConfig.permission, agents: {} }) ===
-                "deny"
-            )
-                config.prune.permission = "deny"
+            const preGlobalPrunePermission = resolvePruneHostPermission({
+                global: opencodeConfig.permission,
+                agents: {},
+            })
+            if (preGlobalPrunePermission === "deny") config.prune.permission = "deny"
             if (
                 config.compress.permission !== "deny" &&
                 compressDisabledByOpencode(opencodeConfig.permission)
@@ -114,12 +128,19 @@ const server: Plugin = (async (ctx) => {
             if (config.commands.enabled && config.compress.permission !== "deny") {
                 opencodeConfig.command ??= {}
                 opencodeConfig.command["dcp"] = {
+                    ...opencodeConfig.command["dcp"],
                     template: "",
                     description: "Show available DCP commands",
                 }
+                const existingCompressCommand = opencodeConfig.command["dcp-compress"]
                 opencodeConfig.command["dcp-compress"] = {
+                    ...existingCompressCommand,
                     template: "",
-                    description: "Trigger DCP manual compression with: /dcp-compress [focus]",
+                    description:
+                        "Trigger DCP manual compression with: /dcp-compress [focus|mXXXX..mYYYY|topics [--llm]]",
+                    ...(existingCompressCommand?.model ?? config.compress.model
+                        ? { model: existingCompressCommand?.model ?? config.compress.model }
+                        : {}),
                 }
             }
 
@@ -151,15 +172,24 @@ const server: Plugin = (async (ctx) => {
                     typeof permission === "object"
                         ? (permission as Record<string, any>).dcp_prune
                         : undefined
-                opencodeConfig.permission = {
-                    ...(typeof permission === "string" ? { "*": permission } : permission),
-                    dcp_prune:
-                        existing && typeof existing === "object"
-                            ? Object.prototype.hasOwnProperty.call(existing, "*")
-                                ? existing
-                                : { "*": config.prune.permission, ...existing }
-                            : (existing ?? config.prune.permission),
-                } as unknown as typeof permission
+                if (existing && typeof existing === "object") {
+                    opencodeConfig.permission = {
+                        ...permission,
+                        dcp_prune: Object.prototype.hasOwnProperty.call(existing, "*")
+                            ? existing
+                            : {
+                                  "*": preGlobalPrunePermission ?? config.prune.permission,
+                                  ...existing,
+                              },
+                    } as unknown as typeof permission
+                } else if (existing === undefined && preGlobalPrunePermission === undefined) {
+                    opencodeConfig.permission = {
+                        ...(typeof permission === "string" ? { "*": permission } : permission),
+                        dcp_prune: config.prune.permission,
+                    } as unknown as typeof permission
+                } else if (typeof permission === "string") {
+                    opencodeConfig.permission = { "*": permission } as unknown as typeof permission
+                }
             }
             hostPermissions.global = structuredClone(opencodeConfig.permission)
             hostPermissions.agents = Object.fromEntries(
@@ -167,6 +197,17 @@ const server: Plugin = (async (ctx) => {
                     name,
                     structuredClone(agent?.permission),
                 ]),
+            )
+            hostPermissions.mcpServers = Object.entries(opencodeConfig.mcp ?? {})
+                .filter(([, mcpCfg]) => (mcpCfg as any)?.enabled !== false)
+                .map(([name]) => name)
+            hostPermissions.instructions = Array.isArray((opencodeConfig as any).instructions)
+                ? [...(opencodeConfig as any).instructions]
+                : []
+            hostPermissions.agentPrompts = Object.fromEntries(
+                Object.entries(opencodeConfig.agent ?? {})
+                    .filter(([, agent]) => typeof (agent as any)?.prompt === "string")
+                    .map(([name, agent]) => [name, (agent as any).prompt as string]),
             )
         },
     }
