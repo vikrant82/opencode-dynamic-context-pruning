@@ -658,7 +658,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.ok(compressTool.input)
 
         const progressCalls: any[] = []
-        await compressTool.execute(
+        const compressResult = await compressTool.execute(
             {
                 topic: "auth",
                 content: [
@@ -680,6 +680,43 @@ describe("07-opencode-dcp v2 port seams", () => {
                 },
             },
         )
+        assert.equal("output" in compressResult, false)
+        assert.deepEqual(compressResult, {
+            content: [
+                {
+                    type: "text",
+                    text: "Compressed 2 messages into [Compressed conversation section].",
+                },
+            ],
+        })
+
+        const pruneResult = await pruneTool.execute(
+            { args: "--dry-run" },
+            {
+                sessionID: "ses_tool_1",
+                messageID: "m2",
+                id: "call_prune_1",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        assert.equal("output" in pruneResult, false)
+        assert.deepEqual(pruneResult, {
+            content: [
+                {
+                    type: "text",
+                    text: [
+                        "DCP prune opportunity (dry-run)",
+                        "# tool | calls | estimated net tokens",
+                        "Last reported prompt: unavailable tokens",
+                        "Estimated net tool savings: 0 tokens",
+                        "Tool figures estimate net payload reduction, not measured prompt or billing savings.",
+                        "Reasoning potential separately: 0 tokens (not included in tool savings).",
+                        "Reasoning is selected by all or explicit --reasoning, only saves context on models retaining prior reasoning, and cannot be restored by current /dcp unprune.",
+                    ].join("\n"),
+                },
+            ],
+        })
 
         assert.equal(assertCalls.length, 1)
         assert.equal(assertCalls[0].action, "compress")
@@ -3868,7 +3905,8 @@ describe("07-opencode-dcp v2 port seams", () => {
                 signal: new AbortController().signal,
             },
         )
-        const allText = typeof allResult === "string" ? allResult : allResult.output
+        assert.equal("output" in allResult, false)
+        const allText = allResult.content[0].text
         assert.match(allText, /\bshell\b/)
         assert.doesNotMatch(allText, /\bsubagent\b/)
 
@@ -3942,8 +3980,8 @@ describe("07-opencode-dcp v2 port seams", () => {
                 signal: new AbortController().signal,
             },
         )
-        const dryRunSubText =
-            typeof dryRunBySubagent === "string" ? dryRunBySubagent : dryRunBySubagent.output
+        assert.equal("output" in dryRunBySubagent, false)
+        const dryRunSubText = dryRunBySubagent.content[0].text
         assert.match(dryRunSubText, /1 subagent \| 2 \|/)
 
         const pruneByTaskSelector = await pruneTool.execute(
@@ -3956,10 +3994,8 @@ describe("07-opencode-dcp v2 port seams", () => {
                 signal: new AbortController().signal,
             },
         )
-        const pruneByTaskText =
-            typeof pruneByTaskSelector === "string"
-                ? pruneByTaskSelector
-                : pruneByTaskSelector.output
+        assert.equal("output" in pruneByTaskSelector, false)
+        const pruneByTaskText = pruneByTaskSelector.content[0].text
         assert.match(
             pruneByTaskText,
             /1 subagent \| 2 \|/,
@@ -3985,8 +4021,8 @@ describe("07-opencode-dcp v2 port seams", () => {
                 signal: new AbortController().signal,
             },
         )
-        const dryRunBashText =
-            typeof dryRunBash === "string" ? dryRunBash : dryRunBash.output
+        assert.equal("output" in dryRunBash, false)
+        const dryRunBashText = dryRunBash.content[0].text
         assert.match(dryRunBashText, /\bshell \| 1 \|/)
         assert.match(dryRunBashText, /\bpatch \| 1 \|/)
 

@@ -705,7 +705,6 @@ export async function setupDcpServer(
                             })
                         }
                         return {
-                            output: outputText,
                             content: [{ type: "text" as const, text: outputText }],
                         }
                     } catch (err) {
