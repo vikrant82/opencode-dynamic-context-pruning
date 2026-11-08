@@ -415,7 +415,14 @@ export async function setupDcpServer(
                     )
                     const sessionMsgTimeById = new Map<
                         string,
-                        { created: number; completed?: number }
+                        {
+                            created: number
+                            completed?: number
+                            providerID?: string
+                            modelID?: string
+                            agent?: string
+                            variant?: string
+                        }
                     >()
                     const sessionToolStateByCallId = new Map<
                         string,
@@ -429,6 +436,14 @@ export async function setupDcpServer(
                             sessionMsgTimeById.set(sm.info.id, {
                                 created: sm.info.time.created,
                                 completed: (sm.info.time as { completed?: number }).completed,
+                                ...(sm.info.role === "assistant"
+                                    ? {
+                                          providerID: sm.info.providerID,
+                                          modelID: sm.info.modelID,
+                                          agent: sm.info.agent,
+                                          variant: sm.info.variant,
+                                      }
+                                    : {}),
                             })
                         }
                         for (const sp of sm.parts) {
@@ -456,6 +471,21 @@ export async function setupDcpServer(
                             ) {
                                 ;(wm.info.time as { completed?: number }).completed =
                                     msgTime.completed
+                            }
+                            if (wm.info.role === "assistant") {
+                                if (msgTime.providerID) {
+                                    wm.info.providerID = msgTime.providerID
+                                }
+                                if (msgTime.modelID) {
+                                    wm.info.modelID = msgTime.modelID
+                                }
+                                if (msgTime.agent) {
+                                    wm.info.agent = msgTime.agent
+                                    wm.info.mode = msgTime.agent
+                                }
+                                if (msgTime.variant !== undefined) {
+                                    wm.info.variant = msgTime.variant
+                                }
                             }
                         }
                         for (const wp of wm.parts) {

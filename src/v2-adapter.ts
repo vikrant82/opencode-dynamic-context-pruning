@@ -4,7 +4,13 @@ import * as path from "node:path"
 import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/service"
 import type { Plugin as ServerPlugin } from "@opencode/plugin"
-import type { Part, ToolPart, TextPart, ReasoningPart } from "@opencode-ai/sdk/v2"
+import type {
+    Part,
+    ProviderMetadata,
+    ToolPart,
+    TextPart,
+    ReasoningPart,
+} from "@opencode-ai/sdk/v2"
 import type { WithParts } from "../lib/state/types"
 import {
     isSkillDisabledByPermissions,
@@ -924,7 +930,10 @@ function convertSessionMessageInfoToWithParts(
                             messageID: msg.id,
                             type: "reasoning",
                             text: item.text ?? "",
-                            metadata: item.providerMetadata ?? item.metadata,
+                            ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                            ...(item.providerMetadata !== undefined
+                                ? { providerMetadata: item.providerMetadata }
+                                : {}),
                             time: { start: createdMs, end: createdMs },
                         })
                     } else if (item.type === "text") {
@@ -934,7 +943,10 @@ function convertSessionMessageInfoToWithParts(
                             messageID: msg.id,
                             type: "text",
                             text: item.text ?? "",
-                            metadata: item.providerMetadata ?? item.metadata,
+                            ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                            ...(item.providerMetadata !== undefined
+                                ? { providerMetadata: item.providerMetadata }
+                                : {}),
                         })
                     } else if (item.type === "tool") {
                         const toolState = extractToolStateFromSessionItem(item, createdMs)
@@ -946,7 +958,10 @@ function convertSessionMessageInfoToWithParts(
                             callID: item.id ?? `call_${idx}`,
                             tool: item.name ?? item.tool,
                             state: toolState,
-                            metadata: item.providerMetadata ?? item.metadata,
+                            ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                            ...(item.providerMetadata !== undefined
+                                ? { providerMetadata: item.providerMetadata }
+                                : {}),
                         })
                     }
                 }
@@ -1056,7 +1071,12 @@ function convertLlmMessagesToWithParts(
 
     const toolResultsByCallId = new Map<
         string,
-        { status: "completed" | "error"; output: string; metadata?: Record<string, unknown> }
+        {
+            status: "completed" | "error"
+            output: string
+            metadata?: Record<string, unknown>
+            providerMetadata?: ProviderMetadata
+        }
     >()
     for (const msg of llmMessages) {
         if (!msg || !Array.isArray(msg.content)) continue
@@ -1074,7 +1094,8 @@ function convertLlmMessagesToWithParts(
                             typeof res.value === "string"
                                 ? res.value
                                 : JSON.stringify(res.value ?? ""),
-                        metadata: part.providerMetadata ?? part.metadata,
+                        metadata: part.metadata,
+                        providerMetadata: part.providerMetadata,
                     })
                 } else {
                     const val =
@@ -1086,7 +1107,8 @@ function convertLlmMessagesToWithParts(
                     toolResultsByCallId.set(part.id, {
                         status: "completed",
                         output: val,
-                        metadata: part.providerMetadata ?? part.metadata,
+                        metadata: part.metadata,
+                        providerMetadata: part.providerMetadata,
                     })
                 }
             }
@@ -1124,7 +1146,10 @@ function convertLlmMessagesToWithParts(
                         messageID: msgId,
                         type: "text",
                         text: cleanText,
-                        metadata: item.providerMetadata ?? item.metadata,
+                        ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                        ...(item.providerMetadata !== undefined
+                            ? { providerMetadata: item.providerMetadata }
+                            : {}),
                         ...(ignored || item.ignored ? { ignored: true, synthetic: true } : {}),
                     })
                 } else if (item?.type === "media") {
@@ -1208,7 +1233,10 @@ function convertLlmMessagesToWithParts(
                         messageID: msgId,
                         type: "reasoning",
                         text: item.text ?? "",
-                        metadata: item.providerMetadata ?? item.metadata,
+                        ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                        ...(item.providerMetadata !== undefined
+                            ? { providerMetadata: item.providerMetadata }
+                            : {}),
                         time: { start: createdMs, end: createdMs },
                     })
                 } else if (item.type === "text") {
@@ -1218,7 +1246,10 @@ function convertLlmMessagesToWithParts(
                         messageID: msgId,
                         type: "text",
                         text: item.text ?? "",
-                        metadata: item.providerMetadata ?? item.metadata,
+                        ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                        ...(item.providerMetadata !== undefined
+                            ? { providerMetadata: item.providerMetadata }
+                            : {}),
                     })
                 } else if (item.type === "tool-call") {
                     const callId = item.id ?? `call_${idx}`
@@ -1230,6 +1261,9 @@ function convertLlmMessagesToWithParts(
                                   input: (item.input as Record<string, unknown>) ?? {},
                                   error: toolRes.output,
                                   metadata: toolRes.metadata ?? {},
+                                  ...(toolRes.providerMetadata !== undefined
+                                      ? { providerMetadata: toolRes.providerMetadata }
+                                      : {}),
                                   time: { start: createdMs, end: createdMs },
                               }
                             : {
@@ -1238,6 +1272,9 @@ function convertLlmMessagesToWithParts(
                                   output: toolRes?.output ?? "",
                                   title: item.name,
                                   metadata: toolRes?.metadata ?? {},
+                                  ...(toolRes?.providerMetadata !== undefined
+                                      ? { providerMetadata: toolRes.providerMetadata }
+                                      : {}),
                                   time: { start: createdMs, end: createdMs },
                               }
 
@@ -1249,7 +1286,10 @@ function convertLlmMessagesToWithParts(
                         callID: callId,
                         tool: item.name,
                         state: toolState,
-                        metadata: item.providerMetadata ?? item.metadata,
+                        ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                        ...(item.providerMetadata !== undefined
+                            ? { providerMetadata: item.providerMetadata }
+                            : {}),
                     })
                 } else if (item.type === "tool") {
                     const callId = item.id ?? item.callID ?? `call_${idx}`
@@ -1262,7 +1302,10 @@ function convertLlmMessagesToWithParts(
                         callID: callId,
                         tool: item.name ?? item.tool,
                         state: toolState,
-                        metadata: item.providerMetadata ?? item.metadata,
+                        ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+                        ...(item.providerMetadata !== undefined
+                            ? { providerMetadata: item.providerMetadata }
+                            : {}),
                     })
                 }
             }
@@ -1391,7 +1434,8 @@ export function applyWithPartsToV2Messages(
                 newContent.push({
                     type: "text",
                     text: tp.text,
-                    ...(tp.metadata ? { providerMetadata: tp.metadata, metadata: tp.metadata } : {}),
+                    ...(tp.metadata ? { metadata: tp.metadata } : {}),
+                    ...(tp.providerMetadata ? { providerMetadata: tp.providerMetadata } : {}),
                 })
             }
 
@@ -1421,7 +1465,8 @@ export function applyWithPartsToV2Messages(
                 const newContent = nonIgnoredTextParts.map((tp) => ({
                     type: "text",
                     text: tp.text,
-                    ...(tp.metadata ? { providerMetadata: tp.metadata, metadata: tp.metadata } : {}),
+                    ...(tp.metadata ? { metadata: tp.metadata } : {}),
+                    ...(tp.providerMetadata ? { providerMetadata: tp.providerMetadata } : {}),
                 }))
                 updatedMessages.push({
                     ...orig,
@@ -1437,13 +1482,14 @@ export function applyWithPartsToV2Messages(
                 if (!p) continue
                 if (p.type === "reasoning") {
                     const rp = p as ReasoningPart
-                    if (!rp.text && !rp.metadata) {
+                    if (!rp.text && !rp.metadata && !rp.providerMetadata) {
                         continue
                     }
                     newAssistantContent.push({
                         type: "reasoning",
                         text: rp.text,
-                        ...(rp.metadata ? { providerMetadata: rp.metadata, metadata: rp.metadata } : {}),
+                        ...(rp.metadata ? { metadata: rp.metadata } : {}),
+                        ...(rp.providerMetadata ? { providerMetadata: rp.providerMetadata } : {}),
                     })
                 } else if (p.type === "text") {
                     const tp = p as TextPart
@@ -1451,7 +1497,8 @@ export function applyWithPartsToV2Messages(
                     newAssistantContent.push({
                         type: "text",
                         text: tp.text,
-                        ...(tp.metadata ? { providerMetadata: tp.metadata, metadata: tp.metadata } : {}),
+                        ...(tp.metadata ? { metadata: tp.metadata } : {}),
+                        ...(tp.providerMetadata ? { providerMetadata: tp.providerMetadata } : {}),
                     })
                 } else if (p.type === "tool") {
                     const toolPart = p as ToolPart
@@ -1461,22 +1508,14 @@ export function applyWithPartsToV2Messages(
                         id: toolPart.callID,
                         name: toolPart.tool,
                         input: toolPart.state?.input ?? {},
-                        ...(toolPart.metadata
-                            ? { providerMetadata: toolPart.metadata, metadata: toolPart.metadata }
+                        ...(toolPart.metadata ? { metadata: toolPart.metadata } : {}),
+                        ...(toolPart.providerMetadata
+                            ? { providerMetadata: toolPart.providerMetadata }
                             : {}),
                     })
 
                     const origResultPart = origToolResultByCallId.get(toolPart.callID)
                     if (origResultPart) {
-                        const stateMeta = (toolPart.state as any)?.metadata
-                        if (
-                            stateMeta &&
-                            typeof stateMeta === "object" &&
-                            Object.keys(stateMeta).length > 0 &&
-                            !origResultPart.providerMetadata
-                        ) {
-                            origResultPart.providerMetadata = stateMeta
-                        }
                         if (toolPart.state.status === "completed") {
                             origResultPart.result = {
                                 type: "text",
@@ -1491,6 +1530,14 @@ export function applyWithPartsToV2Messages(
                                         : "error",
                                 value: toolPart.state.error,
                             }
+                        }
+                        const nextResultProviderMeta = (
+                            toolPart.state as { providerMetadata?: ProviderMetadata }
+                        )?.providerMetadata
+                        if (nextResultProviderMeta !== undefined) {
+                            origResultPart.providerMetadata = nextResultProviderMeta
+                        } else {
+                            delete origResultPart.providerMetadata
                         }
                     }
                 }
@@ -1533,6 +1580,13 @@ export function applyWithPartsToV2Messages(
                             stateMeta &&
                             typeof stateMeta === "object" &&
                             Object.keys(stateMeta).length > 0
+                        const stateProviderMeta = (
+                            toolPart.state as { providerMetadata?: ProviderMetadata }
+                        )?.providerMetadata
+                        const hasStateProviderMeta =
+                            stateProviderMeta &&
+                            typeof stateProviderMeta === "object" &&
+                            Object.keys(stateProviderMeta).length > 0
                         synthToolResults.push({
                             type: "tool-result",
                             id: callId,
@@ -1541,8 +1595,9 @@ export function applyWithPartsToV2Messages(
                                 toolPart.state.status === "error"
                                     ? { type: "error", value: toolPart.state.error }
                                     : { type: "text", value: toolPart.state.output },
-                            ...(hasStateMeta
-                                ? { providerMetadata: stateMeta, metadata: stateMeta }
+                            ...(hasStateMeta ? { metadata: stateMeta } : {}),
+                            ...(hasStateProviderMeta
+                                ? { providerMetadata: stateProviderMeta }
                                 : {}),
                         })
                     }
@@ -1885,6 +1940,129 @@ function extractIsolatedSidePromptFromHttpBody(parsedBody: any): string | undefi
     return undefined
 }
 
+type SideGenerateEndpointFamily =
+    | "anthropic-messages"
+    | "openai-responses"
+    | "openai-chat"
+    | "google-generate-content"
+    | "bedrock-converse"
+    | "unknown"
+
+function inferRequestEndpointFamily(
+    requestUrl: string,
+    parsedBody: any,
+): SideGenerateEndpointFamily {
+    let pathname = ""
+    try {
+        pathname = new URL(requestUrl).pathname
+    } catch {
+        return "unknown"
+    }
+    if (!pathname || !parsedBody || typeof parsedBody !== "object") {
+        return "unknown"
+    }
+    if (pathname.endsWith("/messages") && Array.isArray(parsedBody.messages)) {
+        return "anthropic-messages"
+    }
+    if (pathname.endsWith("/responses") && Array.isArray(parsedBody.input)) {
+        return "openai-responses"
+    }
+    if (pathname.endsWith("/chat/completions") && Array.isArray(parsedBody.messages)) {
+        return "openai-chat"
+    }
+    if (
+        (pathname.includes(":generateContent") || pathname.includes(":streamGenerateContent")) &&
+        Array.isArray(parsedBody.contents)
+    ) {
+        return "google-generate-content"
+    }
+    if (
+        (pathname.endsWith("/converse") || pathname.endsWith("/converse-stream")) &&
+        Array.isArray(parsedBody.messages)
+    ) {
+        return "bedrock-converse"
+    }
+    return "unknown"
+}
+
+function inferCopilotModelEndpoint(cleanModelId: string): SideGenerateEndpointFamily {
+    if (cleanModelId.startsWith("claude-")) {
+        return "anthropic-messages"
+    }
+    const gpt = /^gpt-(\d+)/.exec(cleanModelId)
+    if (
+        (gpt !== null && Number(gpt[1]) >= 5 && !cleanModelId.startsWith("gpt-5-mini")) ||
+        cleanModelId.startsWith("grok-") ||
+        cleanModelId.startsWith("mai-code-")
+    ) {
+        return "openai-responses"
+    }
+    if (
+        cleanModelId.startsWith("gpt-4") ||
+        cleanModelId.startsWith("gpt-3.5") ||
+        cleanModelId.startsWith("gpt-5-mini") ||
+        cleanModelId.startsWith("gemini-") ||
+        /^o[134](-|$)/.test(cleanModelId)
+    ) {
+        return "openai-chat"
+    }
+    return "unknown"
+}
+
+function isTargetModelEndpointCompatible(
+    providerID: string,
+    currentModelID: string,
+    targetModelID: string,
+    requestUrl: string,
+    parsedBody: any,
+): boolean {
+    const requestEndpoint = inferRequestEndpointFamily(requestUrl, parsedBody)
+    if (requestEndpoint === "unknown") return false
+
+    const cleanTarget = targetModelID.split("#")[0].trim().toLowerCase()
+    const cleanCurrent = currentModelID.split("#")[0].trim().toLowerCase()
+    if (!cleanTarget) return false
+
+    if (providerID === "github-copilot") {
+        const targetEndpoint = inferCopilotModelEndpoint(cleanTarget)
+        return targetEndpoint !== "unknown" && targetEndpoint === requestEndpoint
+    }
+
+    switch (requestEndpoint) {
+        case "anthropic-messages":
+            return cleanTarget.startsWith("claude-") || cleanTarget.includes("/claude-")
+        case "openai-responses":
+            return (
+                cleanTarget.startsWith("gpt-") ||
+                /^o[134](-|$)/.test(cleanTarget) ||
+                cleanTarget.startsWith("codex-")
+            )
+        case "openai-chat":
+            if (providerID === "openai") {
+                return cleanTarget.startsWith("gpt-") || /^o[134](-|$)/.test(cleanTarget)
+            }
+            if (cleanTarget.startsWith("claude-") && !cleanCurrent.startsWith("claude-")) {
+                return false
+            }
+            if (cleanTarget.startsWith("gemini-") && !cleanCurrent.startsWith("gemini-")) {
+                return false
+            }
+            return true
+        case "google-generate-content":
+            return cleanTarget.startsWith("gemini-") && cleanCurrent.startsWith("gemini-")
+        case "bedrock-converse": {
+            const currentDot = cleanCurrent.indexOf(".")
+            const targetDot = cleanTarget.indexOf(".")
+            if (currentDot > 0 && targetDot > 0) {
+                return cleanCurrent.slice(0, currentDot) === cleanTarget.slice(0, targetDot)
+            }
+            return false
+        }
+        default:
+            return false
+    }
+}
+
 /**
  * Rewrites `input.request` model for tagged same-provider `generate` requests when
  * `compression.model` (`config.compress.model`) specifies a different model on the same provider.
@@ -1947,30 +2125,55 @@ export async function handleSideGenerateHttpRequest(
 
     if (!targetProviderID || !targetModelID) return
 
+    const cleanTargetModelID = targetModelID.split("#")[0].trim()
+    if (!cleanTargetModelID) return
+
     if (targetProviderID !== input.model.providerID) {
         runtime.crossProviderSkips.push({
             sessionID: input.sessionID,
             requestedProviderID: targetProviderID,
-            requestedModelID: targetModelID,
+            requestedModelID: cleanTargetModelID,
             activeProviderID: input.model.providerID,
             timestamp: Date.now(),
         })
         logger?.warn(
             "Cross-provider compression.model is unsupported in v2 plugin without host credentials; keeping active provider model",
             {
-                requested: `${targetProviderID}/${targetModelID}`,
+                requested: `${targetProviderID}/${cleanTargetModelID}`,
                 active: `${input.model.providerID}/${input.model.id}`,
             },
         )
         return
     }
 
-    if (targetModelID === input.model.id) return
+    if (cleanTargetModelID === input.model.id) return
+
+    if (
+        !isTargetModelEndpointCompatible(
+            targetProviderID,
+            input.model.id,
+            cleanTargetModelID,
+            input.request.url,
+            parsedBody,
+        )
+    ) {
+        logger?.warn(
+            "Skipping generate http.request model rewrite due to incompatible endpoint/package",
+            {
+                sessionID: input.sessionID,
+                providerID: targetProviderID,
+                fromModel: input.model.id,
+                toModel: cleanTargetModelID,
+                url: input.request.url,
+            },
+        )
+        return
+    }
 
     if (parsedBody && typeof parsedBody === "object") {
-        parsedBody.model = targetModelID
+        parsedBody.model = cleanTargetModelID
         if ("modelId" in parsedBody) {
-            parsedBody.modelId = targetModelID
+            parsedBody.modelId = cleanTargetModelID
         }
         input.request = new Request(input.request, {
             body: JSON.stringify(parsedBody),
@@ -1979,7 +2182,7 @@ export async function handleSideGenerateHttpRequest(
             sessionID: input.sessionID,
             providerID: targetProviderID,
             fromModel: input.model.id,
-            toModel: targetModelID,
+            toModel: cleanTargetModelID,
         })
     }
 }
@@ -1996,7 +2199,7 @@ export function handleGenerateHook(
             type: "text"
             text: string
             metadata?: Record<string, unknown>
-            providerMetadata?: Record<string, unknown>
+            providerMetadata?: ProviderMetadata
         }>
         messages: Array<any>
         tools: Record<string, any> | Array<any>
@@ -2056,6 +2259,7 @@ export function handleGenerateHook(
 
 type V2HostSessionApi = ServerPlugin.Context["session"]
 type V2HostPromptOptions = Parameters<V2HostSessionApi["prompt"]>[0]
+type V2HostGenerateApi = ServerPlugin.Context["generate"]
 
 function extractInboxMessageId(
     res: { readonly messageID?: string; readonly id?: string } | null | undefined,
@@ -2077,6 +2281,7 @@ export function createV2CompatClient(
             }
         }
         directory?: string
+        generate?: Partial<V2HostGenerateApi>
         session: Pick<V2HostSessionApi, "get" | "context" | "synthetic" | "generate"> &
             Partial<Pick<V2HostSessionApi, "prompt" | "switchAgent" | "switchModel">>
     },
@@ -2201,6 +2406,49 @@ export function createV2CompatClient(
                         .filter((p) => p?.type === "text" && typeof p.text === "string")
                         .map((p) => p.text!)
                         .join("\n")
+
+                    if (typeof ctx.generate?.text === "function") {
+                        const fullPrompt =
+                            typeof body.system === "string" && body.system.trim().length > 0
+                                ? `${body.system}\n\n${promptText}`
+                                : promptText
+                        let modelRef:
+                            | { providerID: string; id: string; variant?: string }
+                            | undefined
+                        if (body.model?.providerID && body.model?.modelID) {
+                            const rawModelId = body.model.modelID.trim()
+                            const hashIdx = rawModelId.indexOf("#")
+                            const cleanId =
+                                hashIdx > 0 ? rawModelId.slice(0, hashIdx) : rawModelId
+                            const inlineVariant =
+                                hashIdx > 0 && hashIdx < rawModelId.length - 1
+                                    ? rawModelId.slice(hashIdx + 1)
+                                    : undefined
+                            const variant = body.variant ?? inlineVariant
+                            if (cleanId) {
+                                modelRef = {
+                                    providerID: body.model.providerID,
+                                    id: cleanId,
+                                    ...(variant ? { variant } : {}),
+                                }
+                            }
+                        }
+                        const genRes = await ctx.generate.text({
+                            prompt: fullPrompt,
+                            ...(modelRef ? { model: modelRef as any } : {}),
+                        })
+                        const text =
+                            typeof genRes?.text === "string"
+                                ? genRes.text
+                                : typeof (genRes as any)?.data?.text === "string"
+                                  ? (genRes as any).data.text
+                                  : ""
+                        return {
+                            data: {
+                                parts: [{ type: "text", text }],
+                            },
+                        }
+                    }
 
                     const activeProvider =
                         options?.getSessionActiveProvider?.(parentSessionID) ??

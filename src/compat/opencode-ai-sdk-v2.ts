@@ -22,6 +22,8 @@ export interface FilePartSource {
     clientName?: string
 }
 
+export type ProviderMetadata = Record<string, Record<string, unknown>>
+
 export interface TextPart {
     id: string
     sessionID: string
@@ -35,6 +37,7 @@ export interface TextPart {
         end?: number
     }
     metadata?: Record<string, unknown>
+    providerMetadata?: ProviderMetadata
 }
 
 export interface ReasoningPart {
@@ -44,6 +47,7 @@ export interface ReasoningPart {
     type: "reasoning"
     text: string
     metadata?: Record<string, unknown>
+    providerMetadata?: ProviderMetadata
     time: {
         start: number
         end?: number
@@ -83,6 +87,7 @@ export interface ToolStateCompleted {
     output: string
     title: string
     metadata: Record<string, unknown>
+    providerMetadata?: ProviderMetadata
     time: {
         start: number
         end: number
@@ -96,6 +101,7 @@ export interface ToolStateError {
     input: Record<string, unknown>
     error: string
     metadata?: Record<string, unknown>
+    providerMetadata?: ProviderMetadata
     time: {
         start: number
         end: number
@@ -117,6 +123,7 @@ export interface ToolPart {
     tool: string
     state: ToolState
     metadata?: Record<string, unknown>
+    providerMetadata?: ProviderMetadata
 }
 
 export interface StepStartPart {

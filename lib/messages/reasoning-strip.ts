@@ -29,11 +29,34 @@ export function stripStaleMetadata(messages: WithParts[]): void {
                 return part
             }
 
-            if (!("metadata" in part)) {
+            const hasTopMeta = "metadata" in part || "providerMetadata" in part
+            const hasToolStateProviderMeta =
+                part.type === "tool" &&
+                part.state !== undefined &&
+                "providerMetadata" in part.state
+
+            if (!hasTopMeta && !hasToolStateProviderMeta) {
                 return part
             }
 
-            const { metadata: _metadata, ...rest } = part
+            const {
+                metadata: _metadata,
+                providerMetadata: _providerMetadata,
+                ...rest
+            } = part as typeof part & {
+                metadata?: unknown
+                providerMetadata?: unknown
+            }
+
+            if (rest.type === "tool" && hasToolStateProviderMeta) {
+                const { providerMetadata: _stateProviderMetadata, ...restState } =
+                    rest.state as typeof rest.state & { providerMetadata?: unknown }
+                return {
+                    ...rest,
+                    state: restState,
+                }
+            }
+
             return rest
         })
     })

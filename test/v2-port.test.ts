@@ -4134,6 +4134,857 @@ describe("07-opencode-dcp v2 port seams", () => {
             "groupToolSchemas must agree with filterContextToolsAndSkillsInPlugin and keep only edit and write",
         )
     })
+
+    it("separates flat metadata from providerMetadata when hydrating tool state.metadata in setupDcpServer context hook so all output messages pass @opencode/ai Message.make", async () => {
+        const { Schema } = await import("effect")
+        const { SessionMessage } = await import("@opencode/schema/session-message")
+        const { Message, ToolCallPart, ToolResultPart } = await import("@opencode/ai")
+        const decodeSessionMessage = Schema.decodeUnknownSync(SessionMessage.Info)
+
+        let contextHook: any = null
+
+        const skillFlatMetadata = {
+            name: "start-session",
+            directory: "/path",
+            truncated: false,
+        }
+        const bashFlatMetadata = {
+            truncated: false,
+        }
+        const nestedProviderMeta = {
+            anthropic: {
+                cacheControl: { type: "ephemeral" },
+            },
+        }
+
+        const sessionMessages = [
+            {
+                type: "user",
+                id: "msg_meta_u1",
+                time: { created: 100 },
+                text: "Start session and run status check",
+            },
+            {
+                type: "assistant",
+                id: "msg_meta_a1",
+                time: { created: 200, streamed: 205, completed: 260 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                tokens: {
+                    input: 400,
+                    output: 100,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                },
+                content: [
+                    {
+                        type: "reasoning",
+                        text: "Checking session state",
+                    },
+                    {
+                        type: "text",
+                        text: "Loading start-session skill and running git status.",
+                    },
+                    {
+                        type: "tool",
+                        id: "call_skill_start",
+                        name: "skill",
+                        state: {
+                            status: "completed",
+                            input: { name: "start-session" },
+                            content: [{ type: "text", text: "Loaded start-session skill instructions." }],
+                            metadata: skillFlatMetadata,
+                        },
+                        time: { created: 210, ran: 212, completed: 230 },
+                    },
+                    {
+                        type: "tool",
+                        id: "call_bash_status",
+                        name: "bash",
+                        state: {
+                            status: "completed",
+                            input: { command: "git status --short" },
+                            content: [{ type: "text", text: "M src/v2-adapter.ts" }],
+                            metadata: bashFlatMetadata,
+                        },
+                        time: { created: 235, ran: 236, completed: 255 },
+                    },
+                ],
+            },
+        ].map((m) => decodeSessionMessage(m))
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async ({ sessionID }: any) => ({
+                        id: sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p_meta" }),
+                    synthetic: async () => ({ messageID: "msg_s_meta" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.ok(contextHook)
+
+        const llmMessages: any[] = [
+            Message.make({
+                id: "msg_meta_u1",
+                role: "user",
+                content: [
+                    {
+                        type: "text" as const,
+                        text: "Start session and run status check",
+                        metadata: { clientTag: "user_flat" },
+                        providerMetadata: nestedProviderMeta,
+                    },
+                ],
+            }),
+            Message.make({
+                id: "msg_meta_a1",
+                role: "assistant",
+                content: [
+                    {
+                        type: "reasoning" as const,
+                        text: "Checking session state",
+                        metadata: { stepIndex: 1 },
+                        providerMetadata: { anthropic: { signature: "sig_reason_1" } },
+                    },
+                    {
+                        type: "text" as const,
+                        text: "Loading start-session skill and running git status.",
+                        metadata: { textFlat: true },
+                        providerMetadata: nestedProviderMeta,
+                    },
+                    ToolCallPart.make({
+                        id: "call_skill_start",
+                        name: "skill",
+                        input: { name: "start-session" },
+                        metadata: { callFlat: "skill_call" },
+                        providerMetadata: nestedProviderMeta,
+                    }),
+                    ToolCallPart.make({
+                        id: "call_bash_status",
+                        name: "bash",
+                        input: { command: "git status --short" },
+                    }),
+                ],
+            }),
+            Message.tool(
+                ToolResultPart.make({
+                    id: "call_skill_start",
+                    name: "skill",
+                    result: { type: "text" as const, value: "Loaded start-session skill instructions." },
+                }),
+            ),
+            Message.tool(
+                ToolResultPart.make({
+                    id: "call_bash_status",
+                    name: "bash",
+                    result: { type: "text" as const, value: "M src/v2-adapter.ts" },
+                    providerMetadata: nestedProviderMeta,
+                }),
+            ),
+        ]
+
+        const contextInput: any = {
+            sessionID: "ses_meta_1",
+            agent: "build",
+            model: { providerID: "anthropic", id: "claude-sonnet-4", limit: { context: 200_000 } },
+            system: [{ type: "text", text: "System prompt" }],
+            messages: llmMessages,
+            tools: {},
+        }
+
+        await contextHook(contextInput)
+
+        // Every output message must pass @opencode/ai Message.make schema validation
+        const validated = contextInput.messages.map((m: any) => Message.make(m))
+        assert.equal(validated.length, 4)
+
+        const userPart = validated[0].content[0] as any
+        assert.deepEqual(userPart.providerMetadata, nestedProviderMeta)
+        assert.deepEqual(userPart.metadata, { clientTag: "user_flat" })
+
+        const reasoningPart = validated[1].content[0] as any
+        const assistantTextPart = validated[1].content[1] as any
+        const skillCallPart = validated[1].content[2] as any
+        const bashCallPart = validated[1].content[3] as any
+        assert.deepEqual(reasoningPart.providerMetadata, { anthropic: { signature: "sig_reason_1" } })
+        assert.deepEqual(reasoningPart.metadata, { stepIndex: 1 })
+        assert.deepEqual(assistantTextPart.providerMetadata, nestedProviderMeta)
+        assert.deepEqual(assistantTextPart.metadata, { textFlat: true })
+        assert.deepEqual(skillCallPart.providerMetadata, nestedProviderMeta)
+        assert.deepEqual(skillCallPart.metadata, { callFlat: "skill_call" })
+        assert.equal(bashCallPart.providerMetadata, undefined)
+
+        const skillResultPart = validated[2].content[0] as any
+        const bashResultPart = validated[3].content[0] as any
+        assert.equal(
+            skillResultPart.providerMetadata,
+            undefined,
+            "hydrated flat tool state.metadata must never be written into ToolResult.providerMetadata",
+        )
+        assert.deepEqual(
+            bashResultPart.providerMetadata,
+            nestedProviderMeta,
+            "original nested providerMetadata on ToolResult must survive round-trip untouched",
+        )
+
+        await res.cleanup()
+    })
+
+    it("strips stale providerMetadata and metadata on reasoning/text/tool-call/tool-result from a different provider/model while preserving them on same-model turns", async () => {
+        const { Schema } = await import("effect")
+        const { SessionMessage } = await import("@opencode/schema/session-message")
+        const { Message, ToolCallPart, ToolResultPart } = await import("@opencode/ai")
+        const decodeSessionMessage = Schema.decodeUnknownSync(SessionMessage.Info)
+
+        let contextHook: any = null
+
+        const staleOpenAiProviderMeta = {
+            openai: {
+                itemId: "rs_stale_openai_item",
+                encryptedContent: "enc_stale_payload",
+            },
+        }
+        const activeAnthropicProviderMeta = {
+            anthropic: {
+                signature: "sig_active_claude",
+                cacheControl: { type: "ephemeral" },
+            },
+        }
+
+        const sessionMessages = [
+            {
+                type: "user",
+                id: "msg_switch_u1",
+                time: { created: 100 },
+                text: "Inspect config with gpt-5",
+            },
+            {
+                type: "assistant",
+                id: "msg_switch_a1",
+                time: { created: 200, streamed: 205, completed: 250 },
+                agent: "build",
+                model: { providerID: "openai", id: "gpt-5" },
+                tokens: {
+                    input: 300,
+                    output: 80,
+                    reasoning: 20,
+                    cache: { read: 0, write: 0 },
+                },
+                content: [
+                    {
+                        type: "reasoning",
+                        text: "Thinking in gpt-5",
+                        providerMetadata: staleOpenAiProviderMeta,
+                    },
+                    {
+                        type: "text",
+                        text: "Running read with gpt-5.",
+                        providerMetadata: staleOpenAiProviderMeta,
+                    },
+                    {
+                        type: "tool",
+                        id: "call_switch_old",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "a.ts" },
+                            content: [{ type: "text", text: "const a = 1;" }],
+                            metadata: { truncated: false },
+                        },
+                        providerMetadata: staleOpenAiProviderMeta,
+                        time: { created: 210, ran: 212, completed: 240 },
+                    },
+                ],
+            },
+            {
+                type: "user",
+                id: "msg_switch_u2",
+                time: { created: 300 },
+                text: "Switch to claude-sonnet-4 and inspect b.ts",
+            },
+            {
+                type: "assistant",
+                id: "msg_switch_a2",
+                time: { created: 400, streamed: 405, completed: 450 },
+                agent: "build",
+                model: { providerID: "anthropic", id: "claude-sonnet-4" },
+                tokens: {
+                    input: 350,
+                    output: 90,
+                    reasoning: 25,
+                    cache: { read: 0, write: 0 },
+                },
+                content: [
+                    {
+                        type: "reasoning",
+                        text: "Thinking in claude-sonnet-4",
+                        providerMetadata: activeAnthropicProviderMeta,
+                    },
+                    {
+                        type: "text",
+                        text: "Running read with claude-sonnet-4.",
+                        providerMetadata: activeAnthropicProviderMeta,
+                    },
+                    {
+                        type: "tool",
+                        id: "call_switch_same",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "b.ts" },
+                            content: [{ type: "text", text: "const b = 2;" }],
+                            metadata: { truncated: false },
+                        },
+                        providerMetadata: activeAnthropicProviderMeta,
+                        time: { created: 410, ran: 412, completed: 440 },
+                    },
+                ],
+            },
+            {
+                type: "user",
+                id: "msg_switch_u3",
+                time: { created: 500 },
+                text: "Continue on claude-sonnet-4",
+            },
+        ].map((m) => decodeSessionMessage(m))
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, cb: any) => {
+                        if (name === "context") contextHook = cb
+                        return { dispose: async () => {} }
+                    },
+                    get: async ({ sessionID }: any) => ({
+                        id: sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p_switch" }),
+                    synthetic: async () => ({ messageID: "msg_s_switch" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+        )
+
+        assert.ok(contextHook)
+
+        const llmMessages: any[] = [
+            Message.make({
+                id: "msg_switch_u1",
+                role: "user",
+                content: [{ type: "text" as const, text: "Inspect config with gpt-5" }],
+            }),
+            Message.make({
+                id: "msg_switch_a1",
+                role: "assistant",
+                content: [
+                    {
+                        type: "reasoning" as const,
+                        text: "Thinking in gpt-5",
+                        metadata: { staleFlat: "r1" },
+                        providerMetadata: staleOpenAiProviderMeta,
+                    },
+                    {
+                        type: "text" as const,
+                        text: "Running read with gpt-5.",
+                        metadata: { staleFlat: "t1" },
+                        providerMetadata: staleOpenAiProviderMeta,
+                    },
+                    ToolCallPart.make({
+                        id: "call_switch_old",
+                        name: "read",
+                        input: { filePath: "a.ts" },
+                        metadata: { staleFlat: "tc1" },
+                        providerMetadata: staleOpenAiProviderMeta,
+                    }),
+                ],
+            }),
+            Message.tool(
+                ToolResultPart.make({
+                    id: "call_switch_old",
+                    name: "read",
+                    result: { type: "text" as const, value: "const a = 1;" },
+                    providerMetadata: staleOpenAiProviderMeta,
+                }),
+            ),
+            Message.make({
+                id: "msg_switch_u2",
+                role: "user",
+                content: [{ type: "text" as const, text: "Switch to claude-sonnet-4 and inspect b.ts" }],
+            }),
+            Message.make({
+                id: "msg_switch_a2",
+                role: "assistant",
+                content: [
+                    {
+                        type: "reasoning" as const,
+                        text: "Thinking in claude-sonnet-4",
+                        metadata: { activeFlat: "r2" },
+                        providerMetadata: activeAnthropicProviderMeta,
+                    },
+                    {
+                        type: "text" as const,
+                        text: "Running read with claude-sonnet-4.",
+                        metadata: { activeFlat: "t2" },
+                        providerMetadata: activeAnthropicProviderMeta,
+                    },
+                    ToolCallPart.make({
+                        id: "call_switch_same",
+                        name: "read",
+                        input: { filePath: "b.ts" },
+                        metadata: { activeFlat: "tc2" },
+                        providerMetadata: activeAnthropicProviderMeta,
+                    }),
+                ],
+            }),
+            Message.tool(
+                ToolResultPart.make({
+                    id: "call_switch_same",
+                    name: "read",
+                    result: { type: "text" as const, value: "const b = 2;" },
+                    providerMetadata: activeAnthropicProviderMeta,
+                }),
+            ),
+            Message.make({
+                id: "msg_switch_u3",
+                role: "user",
+                content: [{ type: "text" as const, text: "Continue on claude-sonnet-4" }],
+            }),
+        ]
+
+        const contextInput: any = {
+            sessionID: "ses_model_switch_1",
+            agent: "build",
+            model: { providerID: "anthropic", id: "claude-sonnet-4", limit: { context: 200_000 } },
+            system: [{ type: "text", text: "System prompt" }],
+            messages: llmMessages,
+            tools: {},
+        }
+
+        await contextHook(contextInput)
+
+        const validated = contextInput.messages.map((m: any) => Message.make(m))
+        assert.equal(validated.length, 7)
+
+        // Different-model assistant turn (openai/gpt-5) and its tool-result must have NO stale metadata or providerMetadata
+        const staleAssistant = validated[1]
+        const staleReasoning = staleAssistant.content[0] as any
+        const staleText = staleAssistant.content[1] as any
+        const staleToolCall = staleAssistant.content[2] as any
+        const staleToolResult = validated[2].content[0] as any
+        assert.equal(staleReasoning.metadata, undefined)
+        assert.equal(staleReasoning.providerMetadata, undefined)
+        assert.equal(staleText.metadata, undefined)
+        assert.equal(staleText.providerMetadata, undefined)
+        assert.equal(staleToolCall.metadata, undefined)
+        assert.equal(staleToolCall.providerMetadata, undefined)
+        assert.equal(staleToolResult.providerMetadata, undefined)
+
+        // Same-model assistant turn (anthropic/claude-sonnet-4) and its tool-result must preserve metadata and providerMetadata
+        const sameAssistant = validated[4]
+        const sameReasoning = sameAssistant.content[0] as any
+        const sameText = sameAssistant.content[1] as any
+        const sameToolCall = sameAssistant.content[2] as any
+        const sameToolResult = validated[5].content[0] as any
+        assert.deepEqual(sameReasoning.metadata, { activeFlat: "r2" })
+        assert.deepEqual(sameReasoning.providerMetadata, activeAnthropicProviderMeta)
+        assert.deepEqual(sameText.metadata, { activeFlat: "t2" })
+        assert.deepEqual(sameText.providerMetadata, activeAnthropicProviderMeta)
+        assert.deepEqual(sameToolCall.metadata, { activeFlat: "tc2" })
+        assert.deepEqual(sameToolCall.providerMetadata, activeAnthropicProviderMeta)
+        assert.deepEqual(sameToolResult.providerMetadata, activeAnthropicProviderMeta)
+
+        await res.cleanup()
+    })
+
+    it("routes /dcp-compress topics --llm through stateless ctx.generate.text with compress.model when session uses a different Copilot endpoint (claude-opus-5.5 -> gpt-6-luna)", async () => {
+        const addedCommands: any[] = []
+        const generateTextCalls: any[] = []
+        const sessionGenerateCalls: any[] = []
+        const promptCalls: any[] = []
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_cop_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Fix DCP v2 port Schema validation failure for metadata vs providerMetadata.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_cop_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build_peer",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_read_v2",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/v2-adapter.ts" },
+                            content: [{ type: "text", text: "export function applyWithPartsToV2Messages() {}\n".repeat(60) }],
+                            time: { start: 10, end: 11 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Split flat metadata from nested providerMetadata in src/v2-adapter.ts.",
+                    },
+                ],
+            },
+            {
+                id: "msg_cop_u2",
+                role: "user",
+                time: { created: 20 },
+                text: "Verify model-switch stripping of stale providerMetadata across parts.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_cop_a2",
+                role: "assistant",
+                time: { created: 21 },
+                agent: "build_peer",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                content: [
+                    {
+                        type: "text",
+                        text: "Verified stripStaleMetadata removes stale providerMetadata on model switch.",
+                    },
+                ],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                generate: {
+                    text: async (input: any) => {
+                        generateTextCalls.push(input)
+                        return {
+                            text: JSON.stringify([
+                                {
+                                    startRef: "m0001",
+                                    endRef: "m0004",
+                                    title: "DCP v2 providerMetadata & model-switch fix",
+                                    summary: "Split metadata from providerMetadata and stripped stale providerMetadata across model switches.",
+                                },
+                            ]),
+                        }
+                    },
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async (opts: any) => {
+                        promptCalls.push(opts)
+                        return { messageID: "msg_unexpected_prompt" }
+                    },
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_cop_${syntheticCalls.length}` }
+                    },
+                    generate: async (opts: any) => {
+                        sessionGenerateCalls.push(opts)
+                        throw new Error(
+                            "Provider request failed with HTTP 400: no model endpoints available given user constraints",
+                        )
+                    },
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    compress: {
+                        model: "github-copilot/gpt-6-luna",
+                    } as any,
+                },
+            },
+        )
+
+        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
+        assert.ok(dcpCompressCmd)
+
+        await dcpCompressCmd.execute({
+            sessionID: "ses_copilot_opus",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        assert.equal(promptCalls.length, 0, "must not call session.prompt or create visible turns")
+        assert.equal(
+            sessionGenerateCalls.length,
+            0,
+            "must not call session-scoped ctx.session.generate when stateless ctx.generate.text is available",
+        )
+        assert.equal(generateTextCalls.length, 1, "must invoke ctx.generate.text once")
+        assert.deepEqual(generateTextCalls[0].model, {
+            providerID: "github-copilot",
+            id: "gpt-6-luna",
+        })
+        assert.equal(
+            generateTextCalls[0].prompt.includes("m0001..m0002"),
+            true,
+            "prompt passed to ctx.generate.text must include turn skeleton",
+        )
+        assert.equal(
+            res.runtime.ephemeralSessions.size,
+            0,
+            "ephemeral session must be cleaned up after completion",
+        )
+        assert.equal(syntheticCalls.length, 1)
+        assert.equal(syntheticCalls[0].resume, false)
+        assert.equal(
+            syntheticCalls[0].text.includes("Mode: LLM (github-copilot/gpt-6-luna)"),
+            true,
+            `expected Mode: LLM (github-copilot/gpt-6-luna), got:\n${syntheticCalls[0].text}`,
+        )
+        assert.equal(
+            syntheticCalls[0].text.includes("DCP v2 providerMetadata & model-switch fix"),
+            true,
+            "expected LLM topic title in report",
+        )
+
+        await res.cleanup()
+    })
+
+    it("falls back to local topics with diagnostic note when ctx.generate.text fails during /dcp-compress topics --llm", async () => {
+        const addedCommands: any[] = []
+        const generateTextCalls: any[] = []
+        const promptCalls: any[] = []
+        const syntheticCalls: any[] = []
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_fail_u1",
+                role: "user",
+                time: { created: 10 },
+                text: "Investigate why /dcp-compress topics --llm fell back to local topics.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_fail_a1",
+                role: "assistant",
+                time: { created: 11 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                content: [
+                    {
+                        type: "text",
+                        text: "Found endpoint mismatch on /v1/messages when rewriting to gpt-6-luna.",
+                    },
+                ],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                command: {
+                    list: async () => [],
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(cmd: any) {
+                                addedCommands.push(cmd)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedCommands,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                generate: {
+                    text: async (input: any) => {
+                        generateTextCalls.push(input)
+                        throw new Error("Generate.UnavailableError: upstream rate limit exceeded")
+                    },
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        messages: sessionMessages,
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async (opts: any) => {
+                        promptCalls.push(opts)
+                        return { messageID: "msg_unexpected_prompt" }
+                    },
+                    synthetic: async (opts: any) => {
+                        syntheticCalls.push(opts)
+                        return { messageID: `msg_syn_fail_${syntheticCalls.length}` }
+                    },
+                    generate: async () => ({ text: "[]" }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    compress: {
+                        model: "github-copilot/gpt-6-luna",
+                    } as any,
+                },
+            },
+        )
+
+        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
+        assert.ok(dcpCompressCmd)
+
+        await dcpCompressCmd.execute({
+            sessionID: "ses_copilot_fail",
+            prompt: { text: "topics --llm" },
+            delivery: "steer",
+        })
+
+        assert.equal(generateTextCalls.length, 1)
+        assert.equal(promptCalls.length, 0)
+        assert.equal(res.runtime.ephemeralSessions.size, 0)
+        assert.equal(syntheticCalls.length, 1)
+        assert.equal(syntheticCalls[0].resume, false)
+        assert.equal(
+            syntheticCalls[0].text.includes("Mode: Local (instant)"),
+            true,
+            `expected local fallback mode header, got:\n${syntheticCalls[0].text}`,
+        )
+        assert.equal(
+            syntheticCalls[0].text.includes(
+                "Note: LLM topic analysis unavailable (Generate.UnavailableError: upstream rate limit exceeded); showing local topics.",
+            ),
+            true,
+            `expected fallback reason note, got:\n${syntheticCalls[0].text}`,
+        )
+
+        await res.cleanup()
+    })
+
+    it("guards handleSideGenerateHttpRequest against cross-endpoint model rewrites while preserving compatible same-endpoint rewrites", async () => {
+        const runtime = createV2AdapterRuntime()
+        runtime.activeSideGenerateBySession.set(
+            "ses_ep_guard",
+            new Set([
+                {
+                    sessionID: "ses_ep_guard",
+                    promptText: "Cluster turns into topics",
+                    requestedModel: {
+                        providerID: "github-copilot",
+                        modelID: "gpt-6-luna",
+                    },
+                    createdAt: Date.now(),
+                    handled: true,
+                    httpHandled: false,
+                },
+                {
+                    sessionID: "ses_ep_guard",
+                    promptText: "Cluster turns on responses endpoint",
+                    requestedModel: {
+                        providerID: "github-copilot",
+                        modelID: "gpt-6-luna",
+                    },
+                    createdAt: Date.now(),
+                    handled: true,
+                    httpHandled: false,
+                },
+            ]),
+        )
+
+        // 1. Incompatible endpoint: active session is claude-opus-5.5 on /v1/messages, target is gpt-6-luna (/responses)
+        const anthropicMessagesInput = {
+            sessionID: "ses_ep_guard",
+            agent: "build_peer",
+            model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+            kind: "generate" as const,
+            request: new Request("https://api.githubcopilot.com/v1/messages", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "claude-opus-5.5",
+                    messages: [{ role: "user", content: [{ type: "text", text: "Cluster turns into topics" }] }],
+                }),
+            }),
+        }
+        await handleSideGenerateHttpRequest(anthropicMessagesInput, runtime)
+        assert.equal(
+            JSON.parse(await anthropicMessagesInput.request.text()).model,
+            "claude-opus-5.5",
+            "must NOT rewrite /v1/messages request model to a /responses model (gpt-6-luna)",
+        )
+
+        // 2. Compatible endpoint: active session is gpt-5.5 on /responses, target is gpt-6-luna (/responses)
+        const copilotResponsesInput = {
+            sessionID: "ses_ep_guard",
+            agent: "build",
+            model: { providerID: "github-copilot", id: "gpt-5.5" },
+            kind: "generate" as const,
+            request: new Request("https://api.githubcopilot.com/responses", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    model: "gpt-5.5",
+                    input: [
+                        {
+                            type: "message",
+                            role: "user",
+                            content: [{ type: "input_text", text: "Cluster turns on responses endpoint" }],
+                        },
+                    ],
+                }),
+            }),
+        }
+        await handleSideGenerateHttpRequest(copilotResponsesInput, runtime)
+        assert.equal(
+            JSON.parse(await copilotResponsesInput.request.text()).model,
+            "gpt-6-luna",
+            "must rewrite compatible /responses request model from gpt-5.5 to gpt-6-luna",
+        )
+    })
 })
 
 
