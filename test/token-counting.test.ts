@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { WithParts } from "../lib/state"
+import { createSessionState } from "../lib/state"
 import {
     COMPACTED_TOOL_OUTPUT_PLACEHOLDER,
     countAllMessageTokens,
@@ -8,6 +9,7 @@ import {
     estimateTokensBatch,
     extractCompletedToolOutput,
     extractToolContent,
+    getCurrentTokenUsage,
 } from "../lib/token-utils"
 
 function buildToolMessage(part: Record<string, any>): WithParts {
@@ -171,4 +173,60 @@ test("counting uses the compacted tool placeholder for completed outputs", () =>
 
     assert.equal(extractCompletedToolOutput(part), COMPACTED_TOOL_OUTPUT_PLACEHOLDER)
     assertCounted(part, [JSON.stringify(input), COMPACTED_TOOL_OUTPUT_PLACEHOLDER])
+})
+
+test("getCurrentTokenUsage returns 0 until a fresh assistant follows compaction", () => {
+    const sessionID = "ses_compaction_token_usage"
+    const messages: WithParts[] = [
+        {
+            info: {
+                id: "msg-assistant-summary",
+                role: "assistant",
+                sessionID,
+                agent: "assistant",
+                summary: true,
+                time: { created: 2 },
+                tokens: {
+                    input: 86000,
+                    output: 1200,
+                    reasoning: 300,
+                    cache: { read: 5000, write: 0 },
+                },
+            } as WithParts["info"],
+            parts: [{ id: "p1", messageID: "msg-assistant-summary", sessionID, type: "text", text: "Summary" }],
+        },
+        {
+            info: {
+                id: "msg-user-follow-up",
+                role: "user",
+                sessionID,
+                agent: "assistant",
+                time: { created: 3 },
+            } as WithParts["info"],
+            parts: [{ id: "p2", messageID: "msg-user-follow-up", sessionID, type: "text", text: "Continue" }],
+        },
+    ]
+    const state = createSessionState()
+    state.lastCompaction = 2
+
+    assert.equal(getCurrentTokenUsage(state, messages), 0)
+
+    messages.push({
+        info: {
+            id: "msg-assistant-post-compaction",
+            role: "assistant",
+            sessionID,
+            agent: "assistant",
+            time: { created: 4 },
+            tokens: {
+                input: 2400,
+                output: 600,
+                reasoning: 150,
+                cache: { read: 300, write: 0 },
+            },
+        } as WithParts["info"],
+        parts: [{ id: "p3", messageID: "msg-assistant-post-compaction", sessionID, type: "text", text: "Done" }],
+    })
+
+    assert.equal(getCurrentTokenUsage(state, messages), 2400 + 600 + 150 + 300)
 })

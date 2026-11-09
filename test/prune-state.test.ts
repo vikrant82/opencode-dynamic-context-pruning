@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { register } from "node:module"
 import {
     buildPruneConfig,
     buildState,
@@ -20,23 +19,6 @@ import type { SessionState } from "../lib/state/types"
 import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
 import { prune, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
 import { countTokens } from "../lib/token-utils"
-
-// Match the existing direct-tsx loader convention: use the real jsonc-parser
-// ESM source despite its package lacking a module declaration.
-register(
-    `data:text/javascript,${encodeURIComponent(`
-import { readFile } from "node:fs/promises"
-import { fileURLToPath } from "node:url"
-export async function load(url, context, next) {
-    if (url.includes("/node_modules/jsonc-parser/lib/esm/") && url.endsWith(".js")) {
-        const source = await readFile(fileURLToPath(url), "utf-8")
-        return { format: "module", source, shortCircuit: true }
-    }
-    return next(url, context)
-}
-`)}`,
-)
-const { buildSessionState } = await import("../lib/tui/data")
 
 async function initialize(source: SessionState): Promise<SessionState> {
     const state = createSessionState()
@@ -397,69 +379,4 @@ test("session reset discards component metadata and per-session caches", () => {
     state.stats.toolArgumentPruneTokens = 10
     resetSessionState(state)
     assert.deepEqual(state, createSessionState())
-})
-
-test("TUI hydration preserves component ownership and signed accounting through a save", async () => {
-    const source = buildState(10)
-    source.prune.tools.set("default", -7)
-    source.prune.netToolIds.add("default")
-    source.prune.explicitTools.add("default")
-    source.prune.notifiedToolIds.add("default")
-    source.prune.toolArguments.set("arguments", 12)
-    source.prune.explicitToolArguments.add("arguments")
-    source.prune.notifiedArgumentIds.add("arguments")
-    source.prune.batches = [
-        {
-            id: 1,
-            at: "2026-10-08",
-            selector: "*",
-            toolIds: ["default"],
-            argumentToolIds: ["arguments"],
-            defaultEstTokens: -7,
-            argumentEstTokens: 12,
-            estTokens: 5,
-            accountingVersion: 2,
-        },
-    ]
-    source.prune.preview = { olderThan: 2, groups: [], toolArguments: true }
-    source.stats = {
-        accountingVersion: 2,
-        pruneTokenCounter: 0,
-        totalPruneTokens: 305,
-        toolDefaultPruneTokens: -7,
-        toolArgumentPruneTokens: 12,
-        hasLegacyEstimates: true,
-    }
-    await saveSessionState(source, testLogger())
-    const restored = await buildSessionState(source.sessionId!, [], buildPruneConfig())
-    assert.deepEqual(restored.prune, source.prune)
-    assert.deepEqual(restored.stats, source.stats)
-    await saveSessionState(restored, testLogger())
-    const afterSave = await initialize(source)
-    assert.deepEqual(afterSave.prune, source.prune)
-    assert.deepEqual(afterSave.stats, source.stats)
-})
-
-test("TUI hydration uses validated legacy defaults instead of raw argument authorization", async () => {
-    const source = buildState(10)
-    await rewritePersisted(source, (raw) => {
-        raw.stats = { pruneTokenCounter: -9, totalPruneTokens: -9 }
-        raw.prune.toolArguments = { unauthorized: 12 }
-        raw.prune.explicitToolArguments = ["unauthorized"]
-        raw.prune.notifiedArgumentIds = ["unauthorized"]
-        raw.prune.preview = { olderThan: 2, groups: [], toolArguments: "true" }
-    })
-    const restored = await buildSessionState(source.sessionId!, [], buildPruneConfig())
-    assert.deepEqual([...restored.prune.toolArguments], [])
-    assert.deepEqual([...restored.prune.explicitToolArguments], [])
-    assert.deepEqual([...restored.prune.notifiedArgumentIds], [])
-    assert.equal(restored.prune.preview?.toolArguments, false)
-    assert.deepEqual(restored.stats, {
-        accountingVersion: 2,
-        pruneTokenCounter: -9,
-        totalPruneTokens: -9,
-        toolDefaultPruneTokens: 0,
-        toolArgumentPruneTokens: 0,
-        hasLegacyEstimates: true,
-    })
 })

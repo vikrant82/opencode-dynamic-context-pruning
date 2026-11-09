@@ -19,55 +19,12 @@ import {
     type WithParts,
 } from "../lib/state"
 
+import { buildPruneConfig } from "./prune-helpers"
+
 function buildConfig(permission: "allow" | "ask" | "deny" = "allow"): PluginConfig {
-    return {
-        enabled: true,
-        debug: false,
-        pruneNotification: "off",
-        pruneNotificationType: "chat",
-        commands: {
-            enabled: true,
-            protectedTools: [],
-        },
-        manualMode: {
-            enabled: false,
-            automaticStrategies: true,
-        },
-        turnProtection: {
-            enabled: false,
-            turns: 4,
-        },
-        experimental: {
-            allowSubAgents: false,
-            customPrompts: false,
-        },
-        protectedFilePatterns: [],
-        compress: {
-            mode: "message",
-            permission,
-            showCompression: false,
-            maxContextLimit: 150000,
-            minContextLimit: 50000,
-            nudgeFrequency: 5,
-            iterationNudgeThreshold: 15,
-            nudgeForce: "soft",
-            protectedTools: ["task"],
-            protectTags: false,
-            protectUserMessages: false,
-        },
-        strategies: {
-            deduplication: {
-                enabled: true,
-                protectedTools: [],
-            },
-            purgeErrors: {
-                enabled: true,
-                turns: 4,
-                protectedTools: [],
-            },
-            staleTools: { enabled: false, turns: 3, protectedTools: [] },
-        },
-    }
+    const config = buildPruneConfig()
+    config.compress.permission = permission
+    return config
 }
 
 function buildMessage(id: string, role: "user" | "assistant", text: string): WithParts {
@@ -135,6 +92,7 @@ test("chat message transform strips hallucinated tags even when compress is deni
             },
         } as any,
         { global: undefined, agents: {} },
+        "/tmp",
     )
     const output = {
         messages: [buildMessage("assistant-1", "assistant", "alpha <dcp>beta</dcp> omega")],
@@ -162,6 +120,7 @@ test("chat message transform drops messages without info instead of crashing", a
             },
         } as any,
         { global: undefined, agents: {} },
+        "/tmp",
     )
     const output = {
         messages: [

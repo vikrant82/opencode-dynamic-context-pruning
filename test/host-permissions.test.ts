@@ -71,7 +71,7 @@ test("compress permission resolution works without Array.findLast", () => {
     const originalFindLast = Array.prototype.findLast
 
     try {
-        delete (Array.prototype as Array<unknown> & { findLast?: unknown }).findLast
+        delete (Array.prototype as any).findLast
 
         assert.equal(
             compressDisabledByOpencode({
@@ -94,7 +94,7 @@ test("explicit permission detection works without Object.hasOwn", () => {
     const originalHasOwn = Object.hasOwn
 
     try {
-        delete (Object as typeof Object & { hasOwn?: unknown }).hasOwn
+        delete (Object as any).hasOwn
 
         assert.equal(hasExplicitToolPermission({ compress: "ask" }, "compress"), true)
         assert.equal(hasExplicitToolPermission({ "*": "deny" }, "compress"), false)

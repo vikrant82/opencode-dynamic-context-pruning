@@ -124,7 +124,10 @@ function buildDelegatedFixture() {
 
     const logger = testLogger()
     const stateStore = new SessionStateStore()
-    const hostPermissions = { global: { dcp_compress: "ask" as const }, agents: {} }
+    const hostPermissions: { global: Record<string, any>; agents: Record<string, any> } = {
+        global: { dcp_compress: "ask" },
+        agents: {},
+    }
 
     // 5 turns total:
     // Turn 1 (turnsAgo=4): auth login investigation (files: src/auth.ts, tool: read)
@@ -901,7 +904,6 @@ test("(b) dcp_prune inside a selected range between topics and --rows succeeds, 
         logger: f.logger,
         config: f.config,
         prompts: new PromptStore(f.logger, "/tmp", false),
-        workingDirectory: "/tmp",
     })
     await rangeCompressTool.execute(
         {
@@ -1145,7 +1147,7 @@ test("calibrated model (scale != 1): topics row token sum == dry-run == applied 
     for (let i = 0; i < 4; i++) {
         assert.equal(
             defaultScaledTopics[i]!.remainingTokens,
-            listing.rows[i]!.messageIds.reduce((sum, msgId) => {
+            listing.rows[i]!.messageIds.reduce((sum: number, msgId: string): number => {
                 const msg = f.messages.find((m) => m.info.id === msgId)!
                 const unscaledMsg = buildLocalTopics(state, [msg], { unscaledTokens: true }).allUncompressedTurns[0]?.remainingTokens ?? 0
                 return sum + scaleTokenCount(unscaledMsg, calibrationScale)

@@ -589,7 +589,6 @@ test("stats and context track peer_message prunes and unprunes", async () => {
         sessionId: state.sessionId!,
         messages,
         args: [],
-        workingDirectory: "/tmp",
     })
 
     const restoredCtx = analyzeContextTokens(state, messages)

@@ -965,7 +965,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         await serverRes.cleanup()
     })
 
-    it("B1: loads built dist/server.js, dist/tui.js, and dist/index.js in plain Node ESM without register-hooks.mjs", async () => {
+    it("B1: loads built dist/server.js and dist/tui.js in plain Node ESM without register-hooks.mjs", async () => {
         const { spawnSync } = await import("node:child_process")
         const portRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..")
         assert.equal(
@@ -973,12 +973,17 @@ describe("07-opencode-dcp v2 port seams", () => {
             false,
             "register-hooks.mjs should be removed once bundling and direct imports are fixed",
         )
+        assert.equal(
+            fs.existsSync(path.join(portRoot, "dist/index.js")),
+            false,
+            "1.x dist/index.js should not be emitted",
+        )
         const res = spawnSync(
             process.execPath,
             [
                 "--input-type=module",
                 "-e",
-                'const s = await import("./dist/server.js"); const t = await import("./dist/tui.js"); const i = await import("./dist/index.js"); if (!s.default || !t.default || !i.default) process.exit(1);',
+                'const s = await import("./dist/server.js"); const t = await import("./dist/tui.js"); if (!s.default || !t.default) process.exit(1);',
             ],
             {
                 cwd: portRoot,

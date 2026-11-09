@@ -1080,7 +1080,6 @@ test("config prune.permission allow respects explicit ask and deny overrides and
         logger: nudgeAllowF.logger,
         config: nudgeAllowF.config,
         hostPermissions: nudgeAllowF.hostPermissions,
-        workingDirectory: "/tmp",
     })
     assert.match(allowTool.description, /Configured prune permission: allow\./)
     assert.match(allowTool.description, /Follow the dcp-pruning skill\./)

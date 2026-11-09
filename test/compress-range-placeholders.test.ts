@@ -18,6 +18,7 @@ function createBlock(blockId: number, body: string): CompressionBlock {
         deactivatedByUser: false,
         compressedTokens: 0,
         summaryTokens: 0,
+        durationMs: 0,
         topic: `Block ${blockId}`,
         startId: "m0001",
         endId: "m0002",

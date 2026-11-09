@@ -19,6 +19,6 @@
       "@opencode-ai/sdk/v2": ["./src/compat/opencode-ai-sdk-v2.ts"]
     }
   },
-  "include": ["src/**/*", "lib/**/*", "test/**/*", "index.ts"],
+  "include": ["src/**/*", "lib/**/*", "test/**/*"],
   "exclude": ["node_modules", "dist"]
 }

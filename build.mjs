@@ -1,9 +1,10 @@
 import { build } from "esbuild"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+rmSync(path.join(__dirname, "dist"), { recursive: true, force: true })
 mkdirSync(path.join(__dirname, "dist"), { recursive: true })
 
 const alias = {
@@ -25,7 +26,6 @@ await build({
     entryPoints: [
         path.join(__dirname, "src/server.ts"),
         path.join(__dirname, "src/tui.tsx"),
-        path.join(__dirname, "src/index.ts"),
     ],
     outdir: path.join(__dirname, "dist"),
     bundle: true,
@@ -47,9 +47,4 @@ writeFileSync(
     `import type { Plugin } from "@opencode/plugin/tui";\ndeclare const plugin: Plugin.Definition;\nexport default plugin;\nexport * from "../src/tui.js";\n`,
 )
 
-writeFileSync(
-    path.join(__dirname, "dist/index.d.ts"),
-    `export { default } from "./server.js";\nexport * from "./server.js";\n`,
-)
-
-console.log("Built dist/server.js, dist/tui.js, dist/index.js")
+console.log("Built dist/server.js, dist/tui.js")

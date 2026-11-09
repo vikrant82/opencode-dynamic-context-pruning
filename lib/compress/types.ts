@@ -100,7 +100,7 @@ export interface AppliedCompressionResult {
 
 export interface CompressionStateInput {
     topic: string
-    batchTopic: string
+    batchTopic?: string
     startId: string
     endId: string
     mode: CompressionMode

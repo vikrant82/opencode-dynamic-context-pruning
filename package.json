@@ -37,7 +37,6 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:pinned": "tsc --noEmit -p tsconfig.pinned.json",
     "test": "node --import tsx --test test/*.test.ts",
-    "test:1x": "node --import 'data:text/javascript,import{registerHooks}from\"node:module\";registerHooks({load(u,c,n){const r=n(u,c);if(u.endsWith(\"/lib/compress/index.ts\")&&r?.source){const t=typeof r.source===\"string\"?r.source:Buffer.from(r.source).toString(\"utf8\");return{...r,source:t.replaceAll(\"export { ToolContext } from \\\"./types\\\"\",\"\")}}return r}})' --import tsx --test tests/*.test.ts",
     "test:v2": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
