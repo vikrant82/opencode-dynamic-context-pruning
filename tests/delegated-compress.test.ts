@@ -582,19 +582,62 @@ test("chunks oversized ranges exceeding maxRangeTokens and runs a final merge ca
         return `Chunk/Merge summary #${callIndex + 1}`
     })
 
+    const keepHint = "keep auth and billing details plus future_only_concept_xyz"
     const result = await f.tool.execute(
-        { args: '--older-than 3 --keep "keep auth and billing details"' },
+        { args: `--older-than 3 --keep "${keepHint}"` },
         f.toolCtx,
     )
 
     // Turns 1 and 2 merge into 1 contiguous range with 4 messages (4 segments > 40 tokens),
     // so each segment becomes a chunk + 1 final merge call.
     assert.ok(promptsSeen.length >= 3)
-    assert.match(promptsSeen[0]!, /Segment: turn -4\.\.turn -3 \(2 turns\) \(chunk 1 of \d+\)/)
+    const chunkPrompt = promptsSeen[0]!
+    const mergePrompt = promptsSeen[promptsSeen.length - 1]!
+
+    assert.match(chunkPrompt, /Segment: turn -4\.\.turn -3 \(2 turns\) \(chunk 1 of \d+\)/)
     assert.match(
-        promptsSeen[promptsSeen.length - 1]!,
-        /Merge the following chronological partial summaries/,
+        chunkPrompt,
+        /The transcript below is the ONLY source of facts\. State only what the transcript shows; never add, infer, or reconcile facts from the --keep hint\./,
     )
+    assert.match(
+        chunkPrompt,
+        /The --keep hint only selects what to preserve and how much detail to retain when present in the transcript; it may mention things outside this range — ignore those rather than connecting them to the transcript\./,
+    )
+    assert.match(
+        chunkPrompt,
+        /If something the --keep hint asks to keep is not in the transcript, omit it silently/,
+    )
+    assert.match(
+        chunkPrompt,
+        /Do not equate, alias, or merge distinct names, tools, files, or symbols; preserve them exactly as written in the transcript\./,
+    )
+    const transcriptHeader = "Conversation transcript to summarize:\n"
+    const transcriptIdx = chunkPrompt.indexOf(transcriptHeader)
+    assert.ok(transcriptIdx > 0)
+    assert.ok(chunkPrompt.indexOf(keepHint) > 0 && chunkPrompt.indexOf(keepHint) < transcriptIdx)
+    const transcriptBody = chunkPrompt.slice(transcriptIdx + transcriptHeader.length)
+    assert.equal(transcriptBody.includes(keepHint), false)
+
+    assert.match(mergePrompt, /Merge the following chronological partial summaries/)
+    assert.match(
+        mergePrompt,
+        /The partial summaries below are the ONLY source of facts\. Combine only the chunk summaries' content; never add, infer, or reconcile facts from the --keep hint\./,
+    )
+    assert.match(
+        mergePrompt,
+        /The --keep hint only selects what to preserve and how much detail to retain; ignore any hint items absent from the chunk summaries and omit them silently/,
+    )
+    assert.match(
+        mergePrompt,
+        /Do not equate, alias, or merge distinct names, tools, files, or symbols; preserve them exactly as written\./,
+    )
+    const mergePartsHeader = "Partial summaries to merge:\n"
+    const mergePartsIdx = mergePrompt.indexOf(mergePartsHeader)
+    assert.ok(mergePartsIdx > 0)
+    assert.ok(mergePrompt.indexOf(keepHint) > 0 && mergePrompt.indexOf(keepHint) < mergePartsIdx)
+    const mergePartsBody = mergePrompt.slice(mergePartsIdx + mergePartsHeader.length)
+    assert.equal(mergePartsBody.includes(keepHint), false)
+
     assert.match(result, /turn -4\.\.turn -3 \(2 turns\) → b1/)
     assert.equal(f.deletedSessions.length, f.createdSessions.length)
 })
