@@ -729,6 +729,163 @@ describe("07-opencode-dcp v2 port seams", () => {
         await res.cleanup()
     })
 
+    it("wires dcp_compress via editor.add without output key and hides dcp_compress/dcp_prune from subagent tool schemas in context hook", async () => {
+        const addedTools: any[] = []
+        let contextHookFn: ((input: any) => Promise<void>) | undefined
+        let isSubAgentSession = false
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async () => ({ dispose: async () => {} }),
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(tool: any) {
+                                addedTools.push(tool)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedTools,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (hookName: string, fn: any) => {
+                        if (hookName === "context") {
+                            contextHookFn = fn
+                        }
+                        return { dispose: async () => {} }
+                    },
+                    get: async (arg: any) => ({
+                        id: typeof arg === "string" ? arg : (arg?.id ?? "ses_dc_1"),
+                        ...(isSubAgentSession ? { parentID: "ses_parent_root" } : {}),
+                    }),
+                    context: async () => [
+                        {
+                            type: "user",
+                            id: "m1",
+                            time: { created: 1000 },
+                            text: "first user message on auth",
+                        },
+                        {
+                            type: "assistant",
+                            id: "m2",
+                            time: { created: 2000, updated: 2000 },
+                            content: [{ type: "text", text: "assistant reply on auth" }],
+                        },
+                        {
+                            type: "user",
+                            id: "m3",
+                            time: { created: 3000 },
+                            text: "active user message",
+                        },
+                    ],
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p1" }),
+                    synthetic: async () => ({ messageID: "msg_syn" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    delegatedCompress: {
+                        enabled: true,
+                        permission: "ask",
+                        concurrency: 2,
+                        protectRecentTurns: 1,
+                        maxRangeTokens: 60000,
+                        nudge: {
+                            enabled: true,
+                            contextThreshold: 100000,
+                            staleTurns: 6,
+                            minStaleTokens: 10000,
+                            growthTokens: 30000,
+                        },
+                    },
+                },
+            },
+        )
+
+        const delegatedTool = addedTools.find((t) => t.name === "dcp_compress")
+        assert.ok(delegatedTool)
+        assert.deepEqual(delegatedTool.options, { codemode: false })
+        assert.ok(delegatedTool.input)
+
+        const topicsResult = await delegatedTool.execute(
+            { args: "topics" },
+            {
+                sessionID: "ses_dc_1",
+                messageID: "m3",
+                id: "call_dc_1",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        assert.equal("output" in topicsResult, false)
+        assert.equal(topicsResult.content.length, 1)
+        assert.equal(topicsResult.content[0].type, "text")
+        assert.match(topicsResult.content[0].text, /#1 first user message on auth/)
+        assert.doesNotMatch(topicsResult.content[0].text, /\bm\d{4,}\b/i)
+
+        // Verify context hook keeps dcp_compress on primary session and deletes it on subagent session
+        assert.ok(contextHookFn)
+        const primaryTools: Record<string, any> = {
+            dcp_compress: { description: "delegated" },
+            dcp_prune: { description: "prune" },
+            read: { description: "read" },
+        }
+        await contextHookFn({
+            sessionID: "ses_dc_1",
+            agent: { name: "build", permission: [] },
+            system: [],
+            messages: [
+                {
+                    type: "user",
+                    id: "m1",
+                    time: { created: 1000 },
+                    text: "hello",
+                },
+            ],
+            tools: primaryTools,
+            skills: [],
+        })
+        assert.ok(primaryTools.dcp_compress)
+        assert.ok(primaryTools.dcp_prune)
+
+        isSubAgentSession = true
+        const subagentTools: Record<string, any> = {
+            dcp_compress: { description: "delegated" },
+            dcp_prune: { description: "prune" },
+            compress: { description: "compress" },
+            read: { description: "read" },
+        }
+        await contextHookFn({
+            sessionID: "ses_dc_sub_1",
+            agent: { name: "implementer", permission: [] },
+            system: [],
+            messages: [
+                {
+                    type: "user",
+                    id: "m_sub_1",
+                    time: { created: 1000 },
+                    text: "subagent task",
+                },
+            ],
+            tools: subagentTools,
+            skills: [],
+        })
+        assert.equal("dcp_compress" in subagentTools, false)
+        assert.equal("dcp_prune" in subagentTools, false)
+        assert.equal("compress" in subagentTools, false)
+        assert.ok(subagentTools.read)
+
+        await res.cleanup()
+    })
+
     it("delivers server-emitted toasts over the official 2.1.4 RPC/data event stream and cleans up opt-in 0600 fallback file", async () => {
         const toastShowCalls: any[] = []
         const dataListeners: Array<(evt: any) => void> = []

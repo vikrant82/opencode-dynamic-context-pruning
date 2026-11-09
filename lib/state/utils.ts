@@ -383,6 +383,8 @@ export function resetOnCompaction(state: SessionState): void {
     state.prune.pendingDefaultToolIds.clear()
     state.prune.pendingArgumentToolIds.clear()
     state.pruneEpisode = undefined
+    state.delegatedCompressEpisode = undefined
+    state.delegatedCompressListing = undefined
     state.toolParameters.clear()
     state.prune.tools = new Map<string, number>()
     state.prune.toolArguments = new Map<string, number>()

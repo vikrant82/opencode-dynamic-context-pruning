@@ -5,6 +5,7 @@ import {
     canonicalizeToolName,
     getFilePathsFromParameters,
     isFilePathProtected,
+    isSelfProtectedDcpTool,
     isToolNameProtected,
 } from "../protected-patterns"
 import { commitDefaultToolPrunes } from "../state/utils"
@@ -51,7 +52,7 @@ export const deduplicate = (
             // logger.warn(`Missing metadata for tool call ID: ${id}`)
             continue
         }
-        if (metadata.tool === "dcp_prune") continue
+        if (isSelfProtectedDcpTool(metadata.tool)) continue
 
         // Skip protected tools
         if (isToolNameProtected(metadata.tool, protectedTools)) {

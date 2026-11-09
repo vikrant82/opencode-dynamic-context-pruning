@@ -4,6 +4,7 @@ import { createCompressMessageTool, createCompressRangeTool } from "./lib/compre
 import {
     compressDisabledByOpencode,
     hasExplicitToolPermission,
+    resolveDelegatedCompressHostPermission,
     resolvePruneHostPermission,
     type HostPermissionSnapshot,
 } from "./lib/host-permissions"
@@ -20,6 +21,7 @@ import {
 import { configureClientAuth, isSecureMode } from "./lib/auth"
 import { startAutoUpdate } from "./lib/update"
 import { createAgentPruneTool } from "./lib/agent-prune"
+import { createDelegatedCompressTool } from "./lib/delegated-compress"
 
 declare const __DCP_VERSION__: string
 
@@ -105,6 +107,13 @@ const server: Plugin = (async (ctx) => {
                 config.prune.permission !== "deny" && {
                     dcp_prune: createAgentPruneTool({ ...compressToolContext, hostPermissions }),
                 }),
+            ...(config.delegatedCompress.enabled &&
+                config.delegatedCompress.permission !== "deny" && {
+                    dcp_compress: createDelegatedCompressTool({
+                        ...compressToolContext,
+                        hostPermissions,
+                    }),
+                }),
             ...(config.compress.permission !== "deny" && {
                 compress:
                     config.compress.mode === "message"
@@ -118,6 +127,13 @@ const server: Plugin = (async (ctx) => {
                 agents: {},
             })
             if (preGlobalPrunePermission === "deny") config.prune.permission = "deny"
+            const preGlobalDelegatedCompressPermission = resolveDelegatedCompressHostPermission({
+                global: opencodeConfig.permission,
+                agents: {},
+            })
+            if (preGlobalDelegatedCompressPermission === "deny") {
+                config.delegatedCompress.permission = "deny"
+            }
             if (
                 config.compress.permission !== "deny" &&
                 compressDisabledByOpencode(opencodeConfig.permission)
@@ -146,6 +162,7 @@ const server: Plugin = (async (ctx) => {
 
             const toolsToAdd: string[] = []
             if (config.prune.enabled) toolsToAdd.push("dcp_prune")
+            if (config.delegatedCompress.enabled) toolsToAdd.push("dcp_compress")
             if (config.compress.permission !== "deny" && !config.experimental.allowSubAgents) {
                 toolsToAdd.push("compress")
             }
@@ -186,6 +203,36 @@ const server: Plugin = (async (ctx) => {
                     opencodeConfig.permission = {
                         ...(typeof permission === "string" ? { "*": permission } : permission),
                         dcp_prune: config.prune.permission,
+                    } as unknown as typeof permission
+                } else if (typeof permission === "string") {
+                    opencodeConfig.permission = { "*": permission } as unknown as typeof permission
+                }
+            }
+            if (config.delegatedCompress.enabled) {
+                const permission = opencodeConfig.permission ?? {}
+                const existing =
+                    typeof permission === "object"
+                        ? (permission as Record<string, any>).dcp_compress
+                        : undefined
+                if (existing && typeof existing === "object") {
+                    opencodeConfig.permission = {
+                        ...permission,
+                        dcp_compress: Object.prototype.hasOwnProperty.call(existing, "*")
+                            ? existing
+                            : {
+                                  "*":
+                                      preGlobalDelegatedCompressPermission ??
+                                      config.delegatedCompress.permission,
+                                  ...existing,
+                              },
+                    } as unknown as typeof permission
+                } else if (
+                    existing === undefined &&
+                    preGlobalDelegatedCompressPermission === undefined
+                ) {
+                    opencodeConfig.permission = {
+                        ...(typeof permission === "string" ? { "*": permission } : permission),
+                        dcp_compress: config.delegatedCompress.permission,
                     } as unknown as typeof permission
                 } else if (typeof permission === "string") {
                     opencodeConfig.permission = { "*": permission } as unknown as typeof permission

@@ -14,6 +14,7 @@ import {
 } from "./query"
 import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { deduplicate, purgeErrors, staleTools } from "../strategies"
+import { isSelfProtectedDcpTool } from "../protected-patterns"
 import { applyToolPruneEffects, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
 export {
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
@@ -75,7 +76,7 @@ const pruneFullTool = (state: SessionState, logger: Logger, messages: WithParts[
             if (part.type !== "tool") {
                 continue
             }
-            if (part.tool === "dcp_prune") continue
+            if (isSelfProtectedDcpTool(part.tool)) continue
 
             if (!state.prune.tools.has(part.callID)) {
                 continue
@@ -139,7 +140,7 @@ const pruneToolPayloads = (state: SessionState, messages: WithParts[]): string[]
             if (part.type !== "tool") {
                 continue
             }
-            if (part.tool === "dcp_prune") continue
+            if (isSelfProtectedDcpTool(part.tool)) continue
             const defaultPruned = state.prune.tools.has(part.callID)
             const argumentsPruned = state.prune.toolArguments.has(part.callID)
             if (!defaultPruned && !argumentsPruned) continue

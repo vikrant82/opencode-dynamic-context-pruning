@@ -46,8 +46,12 @@ export interface TopicsCommandContext {
 export interface CompressibleTopicSegment {
     startRef: string
     endRef: string
+    startMessageId: string
+    endMessageId: string
+    messageIds: string[]
     messageCount: number
     turnCount: number
+    lastActiveTurnsAgo: number
     remainingTokens: number
     prunedTokens: number
     title: string
@@ -56,7 +60,9 @@ export interface CompressibleTopicSegment {
     topFiles: string[]
 }
 
-interface TurnEntry {
+export interface TurnEntry {
+    turnIndex: number
+    turnsAgo: number
     startRef: string
     endRef: string
     messageIds: string[]
@@ -209,19 +215,25 @@ function deriveTurnTitle(turns: TurnEntry[]): string {
     return "Conversation segment"
 }
 
-function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
+export function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
     const first = turns[0]!
     const last = turns[turns.length - 1]!
     const toolCounts = new Map<string, number>()
     const files = new Set<string>()
+    const messageIds: string[] = []
     let messageCount = 0
     let remainingTokens = 0
     let rawTokens = 0
+    let lastActiveTurnsAgo = Number.POSITIVE_INFINITY
 
     for (const turn of turns) {
+        messageIds.push(...turn.messageIds)
         messageCount += turn.messageIds.length
         remainingTokens += turn.remainingTokens
         rawTokens += turn.rawTokens
+        if (turn.turnsAgo < lastActiveTurnsAgo) {
+            lastActiveTurnsAgo = turn.turnsAgo
+        }
         for (const [tool, count] of turn.toolCounts) {
             toolCounts.set(tool, (toolCounts.get(tool) ?? 0) + count)
         }
@@ -237,8 +249,12 @@ function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
     return {
         startRef: first.startRef,
         endRef: last.endRef,
+        startMessageId: first.messageIds[0] ?? "",
+        endMessageId: last.messageIds[last.messageIds.length - 1] ?? "",
+        messageIds,
         messageCount,
         turnCount: turns.length,
+        lastActiveTurnsAgo: Number.isFinite(lastActiveTurnsAgo) ? lastActiveTurnsAgo : 0,
         remainingTokens,
         prunedTokens: Math.max(0, rawTokens - remainingTokens),
         title: deriveTurnTitle(turns),
@@ -247,7 +263,7 @@ function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
     }
 }
 
-function groupIslandTurnsIntoTopics(turns: TurnEntry[]): CompressibleTopicSegment[] {
+export function groupIslandTurnsIntoTopics(turns: TurnEntry[]): CompressibleTopicSegment[] {
     if (turns.length === 0) return []
 
     const groups: TurnEntry[][] = []
@@ -297,6 +313,7 @@ function groupIslandTurnsIntoTopics(turns: TurnEntry[]): CompressibleTopicSegmen
 export function buildLocalTopics(
     state: SessionState,
     messages: WithParts[],
+    options?: { excludeRecentTurns?: number },
 ): {
     activeBlocks: Array<{
         block: CompressionBlock
@@ -305,6 +322,8 @@ export function buildLocalTopics(
     }>
     topics: CompressibleTopicSegment[]
     allTurns: TurnEntry[]
+    allUncompressedTurns: TurnEntry[]
+    totalTurns: number
 } {
     const scale = getTokenCalibrationScale(messages, state)
     const compressedMessageIds = new Set<string>()
@@ -330,6 +349,8 @@ export function buildLocalTopics(
     const islands: TurnEntry[][] = []
     let currentIsland: TurnEntry[] = []
     let currentTurn: TurnEntry | null = null
+    let nextTurnIndex = 0
+    let activeTurnIndex = -1
 
     const flushTurn = () => {
         if (currentTurn && currentTurn.messageIds.length > 0) {
@@ -348,11 +369,27 @@ export function buildLocalTopics(
 
     for (const msg of messages) {
         if (!msg?.info?.id) continue
-        if (isMessageCompacted(state, msg) || isIgnoredUserMessage(msg)) {
+        if (msg.info.id.startsWith("msg_dcp_summary_")) {
+            const firstText = Array.isArray(msg.parts)
+                ? (msg.parts.find((p: any) => p?.type === "text") as any)?.text
+                : undefined
+            if (
+                typeof firstText === "string" &&
+                firstText.startsWith("[Compressed conversation section]")
+            ) {
+                flushIsland()
+            }
+            continue
+        }
+        if (msg.info.time.created < state.lastCompaction || isIgnoredUserMessage(msg)) {
             continue
         }
 
-        if (compressedMessageIds.has(msg.info.id)) {
+        if (msg.info.role === "user" || activeTurnIndex < 0) {
+            activeTurnIndex = nextTurnIndex++
+        }
+
+        if (compressedMessageIds.has(msg.info.id) || isMessageCompacted(state, msg)) {
             flushIsland()
             continue
         }
@@ -367,6 +404,8 @@ export function buildLocalTopics(
             flushTurn()
             const { promptLine, isPeerContinuation } = extractUserTurnSummary(msg)
             currentTurn = {
+                turnIndex: activeTurnIndex,
+                turnsAgo: 0,
                 startRef: ref,
                 endRef: ref,
                 messageIds: [msg.info.id],
@@ -381,6 +420,8 @@ export function buildLocalTopics(
         } else {
             if (!currentTurn) {
                 currentTurn = {
+                    turnIndex: activeTurnIndex,
+                    turnsAgo: 0,
                     startRef: ref,
                     endRef: ref,
                     messageIds: [msg.info.id],
@@ -404,14 +445,31 @@ export function buildLocalTopics(
     }
     flushIsland()
 
+    const totalTurns = nextTurnIndex
+    const allUncompressedTurns: TurnEntry[] = []
+    for (const island of islands) {
+        for (const turn of island) {
+            turn.turnsAgo = Math.max(0, totalTurns - 1 - turn.turnIndex)
+            allUncompressedTurns.push(turn)
+        }
+    }
+
+    const minTurnsAgo =
+        typeof options?.excludeRecentTurns === "number" && options.excludeRecentTurns > 0
+            ? options.excludeRecentTurns
+            : 0
+
     const topics: CompressibleTopicSegment[] = []
     const allTurns: TurnEntry[] = []
     for (const island of islands) {
-        allTurns.push(...island)
-        topics.push(...groupIslandTurnsIntoTopics(island))
+        const eligibleIsland =
+            minTurnsAgo > 0 ? island.filter((turn) => turn.turnsAgo >= minTurnsAgo) : island
+        if (eligibleIsland.length === 0) continue
+        allTurns.push(...eligibleIsland)
+        topics.push(...groupIslandTurnsIntoTopics(eligibleIsland))
     }
 
-    return { activeBlocks, topics, allTurns }
+    return { activeBlocks, topics, allTurns, allUncompressedTurns, totalTurns }
 }
 
 export function parseConfiguredModel(
@@ -437,7 +495,7 @@ export function parseConfiguredModel(
     return null
 }
 
-async function generateLlmTopics(
+export async function generateLlmTopics(
     ctx: TopicsCommandContext,
     allTurns: TurnEntry[],
     fallbackTopics: CompressibleTopicSegment[],
@@ -496,7 +554,10 @@ async function generateLlmTopics(
     let tempSessionId: string | undefined
     try {
         const created = await ctx.client.session.create({
-            body: { title: "DCP Topic Analysis (ephemeral)" },
+            body: {
+                parentID: ctx.sessionId,
+                title: "DCP Topic Analysis (ephemeral)",
+            },
         })
         tempSessionId = created?.data?.id ?? created?.id
         if (!tempSessionId) {

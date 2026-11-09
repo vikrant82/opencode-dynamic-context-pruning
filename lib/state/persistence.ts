@@ -58,6 +58,8 @@ export interface PersistedNudges {
 
 export interface PersistedSessionState {
     pruneEpisode?: SessionState["pruneEpisode"]
+    delegatedCompressEpisode?: SessionState["delegatedCompressEpisode"]
+    delegatedCompressListing?: SessionState["delegatedCompressListing"]
     sessionName?: string
     manualMode?: boolean
     rawSystemPromptTokens?: number
@@ -116,6 +118,8 @@ export async function saveSessionState(
 
         const state: PersistedSessionState = {
             pruneEpisode: sessionState.pruneEpisode,
+            delegatedCompressEpisode: sessionState.delegatedCompressEpisode,
+            delegatedCompressListing: sessionState.delegatedCompressListing,
             sessionName: sessionName,
             manualMode: !!sessionState.manualMode,
             ...(typeof sessionState.rawSystemPromptTokens === "number" &&

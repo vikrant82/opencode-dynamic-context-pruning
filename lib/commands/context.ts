@@ -168,6 +168,7 @@ const CORE_AND_PLUGIN_TOOLS = new Set([
     "invalid",
     "compress",
     "dcp_prune",
+    "dcp_compress",
     "plan_enter",
     "plan_exit",
     "peer_send",

@@ -6,14 +6,16 @@ import { getConfig, type PluginConfig } from "../lib/config"
 import { createCompressMessageTool } from "../lib/compress/message"
 import { createCompressRangeTool } from "../lib/compress/range"
 import { createAgentPruneTool } from "../lib/agent-prune"
+import { createDelegatedCompressTool } from "../lib/delegated-compress"
 import {
     compressDisabledByOpencode,
+    resolveDelegatedCompressHostPermission,
     resolvePruneHostPermission,
     type HostPermissionSnapshot,
 } from "../lib/host-permissions"
 import { Logger } from "../lib/logger"
 import { SessionStateStore, type WithParts } from "../lib/state"
-import { resetOnCompaction } from "../lib/state/utils"
+import { isSubAgentSession, resetOnCompaction } from "../lib/state/utils"
 import { saveSessionState } from "../lib/state/persistence"
 import { PromptStore } from "../lib/prompts/store"
 import {
@@ -152,6 +154,14 @@ export async function setupDcpServer(
               prune: {
                   ...baseConfig.prune,
                   ...(options.configOverride.prune ?? {}),
+              },
+              delegatedCompress: {
+                  ...baseConfig.delegatedCompress,
+                  ...(options.configOverride.delegatedCompress ?? {}),
+                  nudge: {
+                      ...baseConfig.delegatedCompress.nudge,
+                      ...(options.configOverride.delegatedCompress?.nudge ?? {}),
+                  },
               },
               turnProtection: {
                   ...baseConfig.turnProtection,
@@ -320,6 +330,13 @@ export async function setupDcpServer(
     })
     if (preGlobalPrunePermission === "deny") {
         config.prune.permission = "deny"
+    }
+    const preGlobalDelegatedCompressPermission = resolveDelegatedCompressHostPermission({
+        global: hostPermissions.global,
+        agents: {},
+    })
+    if (preGlobalDelegatedCompressPermission === "deny") {
+        config.delegatedCompress.permission = "deny"
     }
     if (
         config.compress.permission !== "deny" &&
@@ -554,6 +571,27 @@ export async function setupDcpServer(
         // filter compressed ranges, inject [mNNNN] message IDs, inject nudges/manual triggers)
         await chatMessageTransformHandler({ sessionID }, { messages: withParts })
 
+        // Hide primary-only tools (dcp_compress, dcp_prune) from subagent tool schemas on v2
+        const initializedState = store.peekInitialized(sessionID)
+        const isSubAgent =
+            initializedState?.isSubAgent ?? (await isSubAgentSession(compatClient, sessionID))
+        if (isSubAgent && input.tools) {
+            const primaryOnlyTools = new Set(["dcp_compress", "dcp_prune"])
+            if (!config.experimental.allowSubAgents) {
+                primaryOnlyTools.add("compress")
+            }
+            if (Array.isArray(input.tools)) {
+                const kept = input.tools.filter(
+                    (t: any) => !t || !primaryOnlyTools.has(String(t.name ?? "")),
+                )
+                input.tools.splice(0, input.tools.length, ...kept)
+            } else if (typeof input.tools === "object") {
+                for (const toolName of primaryOnlyTools) {
+                    delete (input.tools as Record<string, unknown>)[toolName]
+                }
+            }
+        }
+
         // Apply mutated WithParts[] back to input.messages in-place and strip synthetic DCP notices
         applyWithPartsToV2Messages(input.messages, withParts, runtime)
     })
@@ -621,7 +659,7 @@ export async function setupDcpServer(
                     const signal: AbortSignal =
                         toolCtx?.signal ?? legacyToolCtx?.abort ?? new AbortController().signal
 
-                    if (name === "compress") {
+                    if (name === "compress" || name === "dcp_compress") {
                         await eventHandler({
                             event: {
                                 type: "message.part.updated",
@@ -630,7 +668,7 @@ export async function setupDcpServer(
                                     sessionID,
                                     part: {
                                         type: "tool",
-                                        tool: "compress",
+                                        tool: name,
                                         sessionID,
                                         messageID,
                                         callID,
@@ -685,7 +723,7 @@ export async function setupDcpServer(
 
                     try {
                         const outputText = await def.execute(args, bridgedContext)
-                        if (name === "compress") {
+                        if (name === "compress" || name === "dcp_compress") {
                             await eventHandler({
                                 event: {
                                     type: "message.part.updated",
@@ -694,7 +732,7 @@ export async function setupDcpServer(
                                         sessionID,
                                         part: {
                                             type: "tool",
-                                            tool: "compress",
+                                            tool: name,
                                             sessionID,
                                             messageID,
                                             callID,
@@ -708,7 +746,7 @@ export async function setupDcpServer(
                             content: [{ type: "text" as const, text: outputText }],
                         }
                     } catch (err) {
-                        if (name === "compress") {
+                        if (name === "compress" || name === "dcp_compress") {
                             await eventHandler({
                                 event: {
                                     type: "message.part.updated",
@@ -717,7 +755,7 @@ export async function setupDcpServer(
                                         sessionID,
                                         part: {
                                             type: "tool",
-                                            tool: "compress",
+                                            tool: name,
                                             sessionID,
                                             messageID,
                                             callID,
@@ -739,6 +777,17 @@ export async function setupDcpServer(
                 hostPermissions,
             })
             register1xTool("dcp_prune", pruneDef)
+        }
+
+        if (
+            config.delegatedCompress.enabled &&
+            config.delegatedCompress.permission !== "deny"
+        ) {
+            const delegatedCompressDef = createDelegatedCompressTool({
+                ...compressToolContext,
+                hostPermissions,
+            })
+            register1xTool("dcp_compress", delegatedCompressDef)
         }
 
         if (config.compress.permission !== "deny") {

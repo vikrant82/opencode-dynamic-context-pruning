@@ -67,6 +67,32 @@
                 }
             }
         },
+        "delegatedCompress": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "permission": {
+                    "type": "string",
+                    "enum": ["ask", "allow", "deny"],
+                    "default": "ask"
+                },
+                "concurrency": { "type": "integer", "minimum": 1, "default": 3 },
+                "protectRecentTurns": { "type": "integer", "minimum": 0, "default": 2 },
+                "maxRangeTokens": { "type": "integer", "minimum": 1, "default": 60000 },
+                "nudge": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "enabled": { "type": "boolean", "default": true },
+                        "contextThreshold": { "type": "number", "minimum": 0, "default": 100000 },
+                        "staleTurns": { "type": "integer", "minimum": 1, "default": 6 },
+                        "minStaleTokens": { "type": "number", "minimum": 0, "default": 10000 },
+                        "growthTokens": { "type": "number", "minimum": 0, "default": 30000 }
+                    }
+                }
+            }
+        },
         "commands": {
             "type": "object",
             "description": "Configuration for DCP slash commands (/dcp)",

@@ -163,6 +163,29 @@ export interface ToolSchemaGroup {
     toolCount: number
 }
 
+export interface DelegatedCompressListingRow {
+    row: number
+    title: string
+    summary?: string
+    messageIds: string[]
+    startMessageId: string
+    endMessageId: string
+    messageCount: number
+    turnCount: number
+    remainingTokens: number
+    lastActiveTurnsAgo: number
+    topTools: Array<[string, number]>
+    topFiles: string[]
+    fingerprints: Record<string, string>
+}
+
+export interface DelegatedCompressListing {
+    id: string
+    createdAt: number
+    compaction: number
+    rows: DelegatedCompressListingRow[]
+}
+
 export interface SessionState {
     pruneEpisode?: {
         baseline?: number
@@ -172,6 +195,15 @@ export interface SessionState {
         pending?: string
         compaction: number
     }
+    delegatedCompressEpisode?: {
+        baseline?: number
+        notifiedReportKey?: string
+        awaitingReportAfter?: string
+        appliedHistoryIds?: string[]
+        pending?: string
+        compaction: number
+    }
+    delegatedCompressListing?: DelegatedCompressListing
     sessionId: string | null
     isSubAgent: boolean
     manualMode: false | "active" | "compress-pending"

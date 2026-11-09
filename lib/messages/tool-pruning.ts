@@ -1,5 +1,6 @@
 import type { ToolPart } from "@opencode-ai/sdk/v2"
 import type { ToolPruneDelta, ToolPruneEffects } from "../state/types"
+import { isSelfProtectedDcpTool } from "../protected-patterns"
 import { estimateTokensBatch, extractToolContent, scaleTokenCount } from "../token-utils"
 
 export const PRUNED_TOOL_OUTPUT_REPLACEMENT =
@@ -15,7 +16,7 @@ export const PRUNED_QUESTION_INPUT_REPLACEMENT =
  * arguments on protected tools require explicitArguments. No I/O or token errors.
  */
 export function applyToolPruneEffects(part: ToolPart, effects: ToolPruneEffects): void {
-    if (part.tool === "dcp_prune") return
+    if (isSelfProtectedDcpTool(part.tool)) return
     const state = part.state
     if (state.status !== "completed" && state.status !== "error") return
     const protectedTool = ["question", "edit", "write"].includes(part.tool)

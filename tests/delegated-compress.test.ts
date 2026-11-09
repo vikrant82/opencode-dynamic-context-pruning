@@ -1,0 +1,1015 @@
+import "./prune-env"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { register } from "node:module"
+import {
+    createDelegatedCompressTool,
+    parseDelegatedCompressArgs,
+    appendDelegatedCompressNudge,
+} from "../lib/delegated-compress"
+import { appendPruneNudge, createAgentPruneTool } from "../lib/agent-prune"
+import { createCompressRangeTool } from "../lib/compress/range"
+import { prune } from "../lib/messages/prune"
+import {
+    SessionStateStore,
+    checkSession,
+    type WithParts,
+} from "../lib/state"
+import { resetOnCompaction } from "../lib/state/utils"
+import { buildPruneConfig, testLogger } from "./prune-helpers"
+import { createChatMessageTransformHandler } from "../lib/hooks"
+import { PromptStore } from "../lib/prompts/store"
+import { handleDecompressCommand } from "../lib/commands/decompress"
+
+register(
+    `data:text/javascript,${encodeURIComponent(`
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+export async function load(url, context, next) {
+    if (url.includes("/node_modules/jsonc-parser/lib/esm/") && url.endsWith(".js")) {
+        return { format: "module", source: await readFile(fileURLToPath(url), "utf-8"), shortCircuit: true }
+    }
+    return next(url, context)
+}`)}`,
+)
+const { validateConfigTypes, getInvalidConfigKeys } = await import("../lib/config")
+
+let sequence = 0
+
+function makeTurnMessages(
+    sessionID: string,
+    turnIndex: number,
+    options: {
+        userText: string
+        assistantText: string
+        toolName?: string
+        filePath?: string
+        toolOutput?: string
+        inputTokens?: number
+    },
+): WithParts[] {
+    const baseTime = turnIndex * 10
+    const userId = `u_${turnIndex}`
+    const assistantId = `a_${turnIndex}`
+    const parts: any[] = [{ type: "step-start" }]
+    if (options.toolName) {
+        parts.push({
+            type: "tool",
+            id: `part_tool_${turnIndex}`,
+            callID: `call_${turnIndex}`,
+            tool: options.toolName,
+            state: {
+                status: "completed",
+                input: options.filePath ? { filePath: options.filePath } : { query: `q_${turnIndex}` },
+                output: options.toolOutput ?? `tool result payload for turn ${turnIndex} `.repeat(350),
+                time: { start: baseTime + 1, end: baseTime + 2 },
+            },
+        })
+    }
+    parts.push({
+        type: "text",
+        id: `part_text_${turnIndex}`,
+        text: options.assistantText,
+    })
+
+    return [
+        {
+            info: {
+                id: userId,
+                sessionID,
+                role: "user",
+                agent: "build",
+                model: { providerID: "anthropic", modelID: "claude-sonnet-4-5" },
+                time: { created: baseTime },
+            },
+            parts: [{ type: "text", id: `u_text_${turnIndex}`, text: options.userText }],
+        } as any,
+        {
+            info: {
+                id: assistantId,
+                sessionID,
+                role: "assistant",
+                providerID: "anthropic",
+                modelID: "claude-sonnet-4-5",
+                time: { created: baseTime + 5 },
+                ...(options.inputTokens !== undefined
+                    ? {
+                          tokens: {
+                              input: options.inputTokens,
+                              output: 120,
+                              reasoning: 0,
+                              cache: { read: 0, write: 0 },
+                          },
+                      }
+                    : {}),
+            },
+            parts,
+        } as any,
+    ]
+}
+
+function buildDelegatedFixture() {
+    const id = `ses_delegated_compress_${process.pid}_${++sequence}`
+    const config = buildPruneConfig({ protectedTools: [] })
+    config.delegatedCompress.enabled = true
+    config.delegatedCompress.permission = "ask"
+    config.delegatedCompress.protectRecentTurns = 2
+    config.delegatedCompress.concurrency = 3
+    config.delegatedCompress.maxRangeTokens = 60000
+    config.compress.model = "openai/gpt-4.1-mini"
+
+    const logger = testLogger()
+    const stateStore = new SessionStateStore()
+    const hostPermissions = { global: { dcp_compress: "ask" as const }, agents: {} }
+
+    // 5 turns total:
+    // Turn 1 (turnsAgo=4): auth login investigation (files: src/auth.ts, tool: read)
+    // Turn 2 (turnsAgo=3): billing webhook fix (files: src/billing.ts, tool: bash)
+    // Turn 3 (turnsAgo=2): database migration (files: src/db.ts, tool: grep)
+    // Turn 4 (turnsAgo=1, protected): UI button styling (files: src/ui.tsx, tool: edit)
+    // Turn 5 (turnsAgo=0, active/protected): current turn prompt
+    let messages: WithParts[] = [
+        ...makeTurnMessages(id, 1, {
+            userText: "Investigate auth login failure in m0001 token flow",
+            assistantText: "Checked src/auth.ts and found expired JWT clock skew.",
+            toolName: "read",
+            filePath: "src/auth.ts",
+        }),
+        ...makeTurnMessages(id, 2, {
+            userText: "Fix Stripe billing webhook retry loop",
+            assistantText: "Updated webhook handler in src/billing.ts to return 200 on duplicate events.",
+            toolName: "bash",
+            filePath: "src/billing.ts",
+        }),
+        ...makeTurnMessages(id, 3, {
+            userText: "Add index to database migration table",
+            assistantText: "Added composite index on migrations(name, applied_at) in src/db.ts.",
+            toolName: "grep",
+            filePath: "src/db.ts",
+        }),
+        ...makeTurnMessages(id, 4, {
+            userText: "Update button padding in UI",
+            assistantText: "Adjusted button padding in src/ui.tsx.",
+            toolName: "edit",
+            filePath: "src/ui.tsx",
+        }),
+        ...makeTurnMessages(id, 5, {
+            userText: "Run final checks on UI",
+            assistantText: "Running checks now.",
+            inputTokens: 120000,
+        }),
+    ]
+
+    const createdSessions: Array<{ id: string; parentID?: string; title?: string }> = []
+    const deletedSessions: string[] = []
+    const sidePrompts: Array<{
+        sessionId: string
+        model: { providerID: string; modelID: string }
+        text: string
+    }> = []
+    let sessionPermissions: any[] = []
+    let parentSessionID: string | undefined = undefined
+    let sideHandler: (req: {
+        sessionId: string
+        model: { providerID: string; modelID: string }
+        text: string
+        callIndex: number
+    }) => Promise<string> = async ({ callIndex }) =>
+        `Summary output #${callIndex + 1}: preserved key decisions and file paths.`
+
+    let tempSeq = 0
+    const client = {
+        session: {
+            messages: async () => ({ data: structuredClone(messages) }),
+            get: async () => ({
+                data: {
+                    id,
+                    ...(parentSessionID ? { parentID: parentSessionID } : {}),
+                    permission: sessionPermissions,
+                },
+            }),
+            create: async (req: any) => {
+                const tempId = `ses_ephemeral_${++tempSeq}`
+                createdSessions.push({
+                    id: tempId,
+                    parentID: req?.body?.parentID,
+                    title: req?.body?.title,
+                })
+                return { data: { id: tempId } }
+            },
+            prompt: async (req: any) => {
+                const tempId = req?.path?.id
+                const text = req?.body?.parts?.[0]?.text ?? ""
+                const model = req?.body?.model
+                const callIndex = sidePrompts.length
+                sidePrompts.push({ sessionId: tempId, model, text })
+                const reply = await sideHandler({
+                    sessionId: tempId,
+                    model,
+                    text,
+                    callIndex,
+                })
+                return {
+                    data: {
+                        parts: [{ type: "text", text: reply }],
+                    },
+                }
+            },
+            delete: async (req: any) => {
+                deletedSessions.push(req?.path?.id)
+                return { data: {} }
+            },
+        },
+    }
+
+    const ctx = { client, config, logger, stateStore, hostPermissions }
+    const tool = createDelegatedCompressTool(ctx)
+    const toolCtx = {
+        sessionID: id,
+        messageID: "a_5",
+        agent: "build",
+        directory: "/tmp",
+        worktree: "/tmp",
+        abort: new AbortController().signal,
+        metadata() {},
+        ask: async (_request: any) => {},
+    }
+
+    return {
+        id,
+        config,
+        logger,
+        stateStore,
+        hostPermissions,
+        client,
+        tool,
+        toolCtx,
+        createdSessions,
+        deletedSessions,
+        sidePrompts,
+        get messages() {
+            return messages
+        },
+        set messages(v: WithParts[]) {
+            messages = v
+        },
+        setSessionPermissions(rules: any[]) {
+            sessionPermissions = rules
+        },
+        setParentSessionID(pid: string | undefined) {
+            parentSessionID = pid
+        },
+        setSideHandler(fn: typeof sideHandler) {
+            sideHandler = fn
+        },
+    }
+}
+
+test("config validation accepts delegatedCompress keys and rejects invalid types", () => {
+    const valid = {
+        delegatedCompress: {
+            enabled: true,
+            permission: "ask",
+            concurrency: 3,
+            protectRecentTurns: 2,
+            maxRangeTokens: 60000,
+            nudge: {
+                enabled: true,
+                contextThreshold: 100000,
+                staleTurns: 6,
+                minStaleTokens: 10000,
+                growthTokens: 30000,
+            },
+        },
+    }
+    assert.deepEqual(getInvalidConfigKeys(valid), [])
+    assert.deepEqual(validateConfigTypes(valid), [])
+
+    const invalidKeys = getInvalidConfigKeys({
+        delegatedCompress: {
+            unknownKey: true,
+            nudge: { badNudgeKey: 1 },
+        },
+    })
+    assert.deepEqual(invalidKeys, [
+        "delegatedCompress.unknownKey",
+        "delegatedCompress.nudge.badNudgeKey",
+    ])
+
+    const typeErrors = validateConfigTypes({
+        delegatedCompress: {
+            enabled: "yes",
+            permission: "invalid",
+            concurrency: 0,
+            protectRecentTurns: -1,
+            maxRangeTokens: -5,
+            nudge: {
+                enabled: "no",
+                contextThreshold: -1,
+                staleTurns: 0,
+                minStaleTokens: -1,
+                growthTokens: -1,
+            },
+        },
+    } as any)
+    assert.equal(typeErrors.length, 10)
+})
+
+test("parseDelegatedCompressArgs validates topics, --rows, --older-than, and mandatory --keep", () => {
+    assert.deepEqual(parseDelegatedCompressArgs("topics", 2), { mode: "topics", llm: false })
+    assert.deepEqual(parseDelegatedCompressArgs("topics --llm", 2), { mode: "topics", llm: true })
+
+    assert.deepEqual(
+        parseDelegatedCompressArgs('--rows 1,3,5-6 --keep "preserve auth & db paths" --dry-run', 2),
+        {
+            mode: "rows",
+            rows: [1, 3, 5, 6],
+            keep: "preserve auth & db paths",
+            dryRun: true,
+        },
+    )
+
+    assert.deepEqual(
+        parseDelegatedCompressArgs('--older-than 2 --keep "keep webhook decisions"', 2),
+        {
+            mode: "older-than",
+            olderThan: 2,
+            keep: "keep webhook decisions",
+            dryRun: false,
+        },
+    )
+
+    assert.throws(() => parseDelegatedCompressArgs("", 2), /Missing arguments/)
+    assert.throws(() => parseDelegatedCompressArgs("topics --rows 1", 2), /Unexpected argument/)
+    assert.throws(() => parseDelegatedCompressArgs("--rows 1,2", 2), /--keep "<hint>" is required/)
+    assert.throws(
+        () => parseDelegatedCompressArgs('--rows 1,2 --keep "   "', 2),
+        /--keep "<hint>" is required/,
+    )
+    assert.throws(
+        () => parseDelegatedCompressArgs('--older-than 1 --keep "keep x"', 2),
+        /below protectRecentTurns \(2\)/,
+    )
+    assert.throws(
+        () => parseDelegatedCompressArgs('--rows 1 --older-than 3 --keep "keep x"', 2),
+        /Cannot combine --rows and --older-than/,
+    )
+})
+
+test("topics lists unprotected rows without mNNNN refs and persists row fingerprints", async () => {
+    const f = buildDelegatedFixture()
+    const output = await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    assert.match(output, /DCP compressible topics \(3 row\(s\), recent 2 turn\(s\) protected\):/)
+    assert.match(
+        output,
+        /#1 Investigate auth login failure in token flow — 2 msgs, ~\d+ tokens, last active 4 turns ago, top tools: read, top files: auth\.ts/,
+    )
+    assert.match(
+        output,
+        /#2 Fix Stripe billing webhook retry loop — 2 msgs, ~\d+ tokens, last active 3 turns ago, top tools: bash, top files: billing\.ts/,
+    )
+    assert.match(
+        output,
+        /#3 Add index to database migration table — 2 msgs, ~\d+ tokens, last active 2 turns ago, top tools: grep, top files: db\.ts/,
+    )
+    // Protected recent turns (turns 4 and 5) must not appear
+    assert.doesNotMatch(output, /ui\.tsx/)
+    assert.doesNotMatch(output, /Run final checks on UI/)
+    // No mNNNN message refs may appear anywhere in output
+    assert.doesNotMatch(output, /\bm\d{4,}\b/i)
+
+    const state = f.stateStore.get(f.id)!
+    assert.ok(state.delegatedCompressListing)
+    assert.equal(state.delegatedCompressListing.rows.length, 3)
+    assert.deepEqual(state.delegatedCompressListing.rows[0]!.messageIds, ["u_1", "a_1"])
+    assert.ok(state.delegatedCompressListing.rows[0]!.fingerprints["u_1"])
+    assert.ok(state.delegatedCompressListing.rows[0]!.fingerprints["a_1"])
+})
+
+test("topics --llm clusters via ephemeral side session and falls back cleanly on error", async () => {
+    const f = buildDelegatedFixture()
+    f.setSideHandler(async () =>
+        JSON.stringify([
+            {
+                startRef: "m0001",
+                endRef: "m0004",
+                title: "Auth & Billing (m0001)",
+                summary: "Auth JWT skew and Stripe webhook idempotency",
+            },
+            {
+                startRef: "m0005",
+                endRef: "m0006",
+                title: "DB Migration",
+                summary: "Composite index on migrations",
+            },
+        ]),
+    )
+
+    const llmOutput = await f.tool.execute({ args: "topics --llm" }, f.toolCtx)
+    assert.equal(f.createdSessions.length, 1)
+    assert.equal(f.createdSessions[0]!.parentID, f.id)
+    assert.equal(f.deletedSessions.length, 1)
+    assert.equal(f.deletedSessions[0], f.createdSessions[0]!.id)
+    assert.match(llmOutput, /#1 Auth & Billing — 4 msgs/)
+    assert.match(llmOutput, /#2 DB Migration — 2 msgs/)
+    assert.doesNotMatch(llmOutput, /\bm\d{4,}\b/i)
+
+    // Now test fallback when side call throws
+    f.setSideHandler(async () => {
+        throw new Error("provider rate limit")
+    })
+    const fallbackOutput = await f.tool.execute({ args: "topics --llm" }, f.toolCtx)
+    assert.match(fallbackOutput, /Note: LLM topic analysis unavailable \(provider rate limit\)/)
+    assert.match(fallbackOutput, /#1 Investigate auth login failure in token flow/)
+})
+
+test("--rows fails closed when no listing exists or when a row fingerprint changes", async () => {
+    const f = buildDelegatedFixture()
+
+    await assert.rejects(
+        () => f.tool.execute({ args: '--rows 1 --keep "keep auth"' }, f.toolCtx),
+        /No active topics listing found; re-run dcp_compress\(\{ args: "topics" \}\) first/,
+    )
+
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    // Mutate a message in row 1 after listing was generated
+    ;(f.messages[1]!.parts[2] as any).text = "Mutated assistant text after topics listing"
+
+    await assert.rejects(
+        () => f.tool.execute({ args: '--rows 1 --keep "keep auth"' }, f.toolCtx),
+        /Topics listing is stale \(row #1 content changed\); re-run dcp_compress\(\{ args: "topics" \}\)/,
+    )
+})
+
+test("adjacent rows merge into one range and --dry-run previews without side calls or ask", async () => {
+    const f = buildDelegatedFixture()
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    const dryRunResult = await f.tool.execute(
+        { args: '--rows 1,2 --keep "preserve auth and billing" --dry-run' },
+        {
+            ...f.toolCtx,
+            ask: async () => {
+                throw new Error("dry-run must not ask permission")
+            },
+        },
+    )
+
+    assert.equal(f.sidePrompts.length, 0)
+    assert.equal(f.createdSessions.length, 0)
+    assert.match(dryRunResult, /DCP delegated compress preview \(dry-run\)/)
+    assert.match(
+        dryRunResult,
+        /1\. rows #1-2 \("Investigate auth login failure in token flow \/ Fix Stripe bil\.\.\."\) — 4 msgs/,
+    )
+    assert.match(dryRunResult, /Total selected: 1 range\(s\), 4 msgs/)
+})
+
+test("parallel side calls respect concurrency cap, clean up ephemeral sessions, and support /dcp decompress", async () => {
+    const f = buildDelegatedFixture()
+    f.config.manualMode.enabled = true
+    f.config.delegatedCompress.concurrency = 1
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    let activeSideCalls = 0
+    let maxObservedConcurrency = 0
+    f.setSideHandler(async ({ text, callIndex }) => {
+        activeSideCalls++
+        maxObservedConcurrency = Math.max(maxObservedConcurrency, activeSideCalls)
+        await new Promise((r) => setTimeout(r, 15))
+        activeSideCalls--
+        assert.match(text, /preserve exact file paths/)
+        return `Summary for range #${callIndex + 1}: preserved src/auth.ts and src/db.ts.`
+    })
+
+    let askedRequest: any
+    // Select non-adjacent rows 1 and 3 so 2 separate ranges are summarized
+    const result = await f.tool.execute(
+        { args: '--rows 1,3 --keep "preserve exact file paths"' },
+        {
+            ...f.toolCtx,
+            ask: async (req: any) => {
+                askedRequest = req
+            },
+        },
+    )
+
+    assert.ok(askedRequest)
+    assert.equal(askedRequest.permission, "dcp_compress")
+    assert.equal(askedRequest.metadata.keep, "preserve exact file paths")
+    assert.equal(askedRequest.metadata.ranges.length, 2)
+    assert.equal(maxObservedConcurrency, 1)
+    assert.equal(f.createdSessions.length, 2)
+    assert.deepEqual(f.deletedSessions.sort(), f.createdSessions.map((s) => s.id).sort())
+
+    assert.match(result, /row #1 → b1, ~\d+ → ~\d+ tokens/)
+    assert.match(result, /row #3 → b2, ~\d+ → ~\d+ tokens/)
+    assert.match(result, /Total saved: ~\d+ tokens \(2 compressed\)\./)
+
+    const state = f.stateStore.get(f.id)!
+    const b1 = state.prune.messages.blocksById.get(1)
+    const b2 = state.prune.messages.blocksById.get(2)
+    assert.ok(b1?.active)
+    assert.ok(b2?.active)
+    assert.match(b1!.summary, /\[Compressed conversation section\]/)
+    assert.match(b1!.summary, /<dcp-message-id>b1<\/dcp-message-id>/)
+
+    // Verify outbound chat transform in manualMode replaces compressed messages with synthetic summary and does not inject mNNNN
+    f.config.manualMode.enabled = true
+    const outbound = structuredClone(f.messages)
+    const transform = createChatMessageTransformHandler(
+        f.client,
+        f.stateStore,
+        f.logger,
+        f.config,
+        new PromptStore(f.logger, "/tmp", false),
+        f.hostPermissions,
+        "/tmp",
+    )
+    await transform({}, { messages: outbound })
+    assert.equal(
+        outbound.some((m) => m.info.id === "u_1" || m.info.id === "a_1"),
+        false,
+    )
+    assert.equal(
+        outbound.some((m) => m.info.id === "u_2" && m.parts.some((p: any) => p.text?.includes("Stripe"))),
+        true,
+    )
+    assert.equal(
+        outbound.some((m) => m.parts.some((p: any) => p.text?.includes("<dcp-message-id>b1</dcp-message-id>"))),
+        true,
+    )
+    assert.equal(
+        outbound.some((m) => m.parts.some((p: any) => /<dcp-message-id>m\d+<\/dcp-message-id>/.test(p.text ?? ""))),
+        false,
+    )
+
+    // Verify /dcp decompress b1 restores row 1 messages
+    const ignoredSent: string[] = []
+    await handleDecompressCommand({
+        client: {
+            session: {
+                prompt: async (req: any) => {
+                    ignoredSent.push(req?.body?.parts?.[0]?.text ?? "")
+                    return {}
+                },
+            },
+        },
+        state,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["b1"],
+    })
+    assert.equal(state.prune.messages.blocksById.get(1)?.active, false)
+    assert.equal(state.prune.messages.byMessageId.get("u_1")?.activeBlockIds.length ?? 0, 0)
+    assert.equal(state.prune.messages.blocksById.get(2)?.active, true)
+})
+
+test("chunks oversized ranges exceeding maxRangeTokens and runs a final merge call", async () => {
+    const f = buildDelegatedFixture()
+    f.config.delegatedCompress.maxRangeTokens = 40
+
+    const promptsSeen: string[] = []
+    f.setSideHandler(async ({ text, callIndex }) => {
+        promptsSeen.push(text)
+        return `Chunk/Merge summary #${callIndex + 1}`
+    })
+
+    const result = await f.tool.execute(
+        { args: '--older-than 3 --keep "keep auth and billing details"' },
+        f.toolCtx,
+    )
+
+    // Turns 1 and 2 merge into 1 contiguous range with 4 messages (4 segments > 40 tokens),
+    // so each segment becomes a chunk + 1 final merge call.
+    assert.ok(promptsSeen.length >= 3)
+    assert.match(promptsSeen[0]!, /Segment: turn -4\.\.turn -3 \(2 turns\) \(chunk 1 of \d+\)/)
+    assert.match(
+        promptsSeen[promptsSeen.length - 1]!,
+        /Merge the following chronological partial summaries/,
+    )
+    assert.match(result, /turn -4\.\.turn -3 \(2 turns\) → b1/)
+    assert.equal(f.deletedSessions.length, f.createdSessions.length)
+})
+
+test("partial failure and freeze mismatch skip affected ranges while applying valid ranges", async () => {
+    const f = buildDelegatedFixture()
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    f.setSideHandler(async ({ callIndex }) => {
+        if (callIndex === 0) {
+            throw new Error("side model timeout on row 1")
+        }
+        return "Summary for row 3 succeeded"
+    })
+
+    const partialResult = await f.tool.execute(
+        { args: '--rows 1,3 --keep "preserve db index"' },
+        f.toolCtx,
+    )
+
+    assert.match(partialResult, /row #3 → b1/)
+    assert.match(partialResult, /row #1 → failed \(side model timeout on row 1\)/)
+    assert.match(partialResult, /1 compressed, 1 failed\/skipped/)
+
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.prune.messages.byMessageId.get("u_1")?.activeBlockIds.length ?? 0, 0)
+    assert.deepEqual(state.prune.messages.byMessageId.get("u_3")?.activeBlockIds, [1])
+
+    // Now test freeze mismatch: row 1 mutates while side call is in flight
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    f.setSideHandler(async () => {
+        ;(f.messages[1]!.parts[2] as any).text = "Concurrent mutation during side call"
+        return "Summary for row"
+    })
+
+    const freezeResult = await f.tool.execute(
+        { args: '--rows 1,2 --keep "preserve both"' },
+        f.toolCtx,
+    )
+    assert.match(freezeResult, /rows #1-2 → skipped \(stale: messages changed during summarization\)/)
+    assert.match(freezeResult, /0 compressed, 1 failed\/skipped/)
+})
+
+test(" enforces primary-session-only, host permissions, and manualMode independence", async () => {
+    const f = buildDelegatedFixture()
+
+    // Works in manualMode without <compress triggered manually>
+    f.config.manualMode.enabled = true
+    const topicsOut = await f.tool.execute({ args: "topics" }, f.toolCtx)
+    assert.match(topicsOut, /DCP compressible topics/)
+
+    // Subagent sessions are rejected
+    f.setParentSessionID("ses_parent_main")
+    const subId = `ses_sub_${++sequence}`
+    f.messages.forEach((m) => {
+        m.info.sessionID = subId
+    })
+    await assert.rejects(
+        () => f.tool.execute({ args: "topics" }, { ...f.toolCtx, sessionID: subId }),
+        /subagent delegated compression disabled/,
+    )
+
+    // Restore primary session and test unexposed host allow when config permission is ask
+    f.setParentSessionID(undefined)
+    f.messages.forEach((m) => {
+        m.info.sessionID = f.id
+    })
+    f.hostPermissions.global = { dcp_compress: "allow" }
+    await assert.rejects(
+        () => f.tool.execute({ args: "topics" }, f.toolCtx),
+        /requires host ask permission \(effective allow\)/,
+    )
+
+    // Rejection error from toolCtx.ask records episode baseline
+    f.hostPermissions.global = { dcp_compress: "ask" }
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    await assert.rejects(
+        () =>
+            f.tool.execute(
+                { args: '--rows 1 --keep "keep auth"' },
+                {
+                    ...f.toolCtx,
+                    ask: async () => {
+                        const err = new Error("User rejected permission")
+                        err.name = "RejectedError"
+                        throw err
+                    },
+                },
+            ),
+        /User rejected permission/,
+    )
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.delegatedCompressEpisode?.baseline, 120000)
+})
+
+test("stale topics nudge checks age, file/tool overlap, growth episode, and merges with prune nudge", async () => {
+    const f = buildDelegatedFixture()
+    f.config.delegatedCompress.nudge.enabled = true
+    f.config.delegatedCompress.nudge.contextThreshold = 100000
+    f.config.delegatedCompress.nudge.staleTurns = 3
+    f.config.delegatedCompress.nudge.minStaleTokens = 50
+    f.config.delegatedCompress.nudge.growthTokens = 30000
+
+    const state = (await checkSession(
+        f.client,
+        f.stateStore,
+        f.logger,
+        f.messages,
+        f.config.manualMode.enabled,
+    ))!
+
+    // Turns 1 (turnsAgo=4, src/auth.ts, read) and 2 (turnsAgo=3, src/billing.ts, bash) are >= 3 turns old
+    // and have no file/tool overlap with turns 3..5 (src/db.ts, grep; src/ui.tsx, edit).
+    const outbound1 = structuredClone(f.messages)
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        outbound1,
+    )
+    const nudgeMsg1 = outbound1.at(-1)!
+    assert.notEqual(nudgeMsg1.info.id, "a_5")
+    assert.match(
+        (nudgeMsg1.parts[0] as any).text,
+        /DCP delegated-compress opportunity: 2 stale topic\(s\).*--rows 1,2 --keep/,
+    )
+
+    // Calling again on the same reported prompt or before growthTokens does not re-nudge
+    const outbound2 = structuredClone(f.messages)
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        outbound2,
+    )
+    assert.equal(outbound2.at(-1)!.info.id, "a_5")
+
+    // When both prune nudge and delegated-compress nudge fire on the same turn, they share 1 synthetic message
+    resetOnCompaction(state)
+    f.config.prune.enabled = true
+    f.config.prune.nudge.enabled = true
+    f.config.prune.nudge.contextThreshold = 100
+    f.config.prune.nudge.minSavingsRatio = 0.0001
+    f.hostPermissions.global = { dcp_prune: "ask", dcp_compress: "ask" }
+
+    const outboundCombined = structuredClone(f.messages)
+    const beforeCount = outboundCombined.length
+    await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, outboundCombined)
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        outboundCombined,
+    )
+    assert.equal(outboundCombined.length, beforeCount + 1)
+    const combinedText = (outboundCombined.at(-1)!.parts[0] as any).text
+    assert.match(combinedText, /DCP pruning opportunity:/)
+    assert.match(combinedText, /DCP delegated-compress opportunity: 2 stale topic\(s\)/)
+
+    // When recent turn shares a file with old topic (src/auth.ts), that topic is excluded from stale candidates
+    resetOnCompaction(state)
+    ;(f.messages[7]!.parts[1] as any).state.input = { filePath: "src/auth.ts" }
+    ;(f.messages[7]!.parts[1] as any).tool = "bash"
+    const outboundOverlap = structuredClone(f.messages)
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        outboundOverlap,
+    )
+    // Both turn 1 (src/auth.ts) and turn 2 (bash) now overlap recent turn 4, so no stale topic nudge fires
+    assert.equal(outboundOverlap.at(-1)!.info.id, "a_5")
+})
+
+test("(a) multi-step flow: topics -> outbound chat transform with strategies enabled + new step-start -> --rows 1 succeeds", async () => {
+    const f = buildDelegatedFixture()
+    f.config.strategies.deduplication.enabled = true
+    f.config.strategies.purgeErrors.enabled = true
+    f.config.strategies.staleTools = { enabled: true, turns: 2, protectedTools: [] }
+
+    // Step 1: Agent runs dcp_compress({ args: "topics" })
+    const topicsOutput = await f.tool.execute({ args: "topics" }, f.toolCtx)
+    assert.match(topicsOutput, /#1 Investigate auth login failure/)
+
+    // Between steps: outbound chat.message transform runs for the next LLM step
+    const transform = createChatMessageTransformHandler(
+        f.client,
+        f.stateStore,
+        f.logger,
+        f.config,
+        new PromptStore(f.logger, "/tmp", false),
+        f.hostPermissions,
+        "/tmp",
+    )
+    const outbound = structuredClone(f.messages)
+    await transform({}, { messages: outbound })
+
+    // Assistant starts next step in active turn (turn 5)
+    f.messages.at(-1)!.parts.push({ type: "step-start" } as any)
+
+    // Step 2: Agent runs dcp_compress({ args: '--rows 1 --keep "preserve auth"' })
+    const compressOutput = await f.tool.execute(
+        { args: '--rows 1 --keep "preserve auth"' },
+        f.toolCtx,
+    )
+    assert.match(compressOutput, /row #1 → b1/)
+})
+
+test("(b) dcp_prune inside a selected range between topics and --rows succeeds, while compress in between fails closed", async () => {
+    const f = buildDelegatedFixture()
+    f.config.prune.enabled = true
+    f.config.prune.permission = "ask"
+    f.hostPermissions.global = { dcp_prune: "ask", dcp_compress: "ask" } as any
+
+    const pruneTool = createAgentPruneTool({
+        client: f.client,
+        config: f.config,
+        logger: f.logger,
+        stateStore: f.stateStore,
+        hostPermissions: f.hostPermissions,
+    })
+
+    // 1. Run topics, then prune tool call inside row 1 (read on src/auth.ts), then compress row 1 -> succeeds
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    await pruneTool.execute({ args: "--tools read" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.prune.tools.has("call_1"), true)
+
+    const compressRes = await f.tool.execute(
+        { args: '--rows 1 --keep "preserve auth JWT skew"' },
+        f.toolCtx,
+    )
+    assert.match(compressRes, /row #1 → b1/)
+
+    // 2. Re-run topics (remaining rows: #1 billing, #2 db), then compress billing via range compress tool in between -> --rows 1 fails closed
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    const rangeCompressTool = createCompressRangeTool({
+        client: f.client,
+        state,
+        stateStore: f.stateStore,
+        logger: f.logger,
+        config: f.config,
+        prompts: new PromptStore(f.logger, "/tmp", false),
+        workingDirectory: "/tmp",
+    })
+    await rangeCompressTool.execute(
+        {
+            topic: "Billing webhook",
+            content: [
+                {
+                    startId: "m0003",
+                    endId: "m0004",
+                    summary: "Compressed billing turn via range compress tool.",
+                },
+            ],
+        },
+        f.toolCtx as any,
+    )
+
+    await assert.rejects(
+        () => f.tool.execute({ args: '--rows 1 --keep "preserve billing"' }, f.toolCtx),
+        /Topics listing is stale.*re-run dcp_compress/,
+    )
+})
+
+test("(c) range containing an existing (bN) block nests b1 inside b2 and /dcp decompress reactivates b1", async () => {
+    const f = buildDelegatedFixture()
+
+    // First compress row #2 (turn 2: billing) into b1
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    f.setSideHandler(async () => "Billing summary for b1: fixed duplicate Stripe webhook retries.")
+    const firstOut = await f.tool.execute(
+        { args: '--rows 2 --keep "keep billing fix"' },
+        f.toolCtx,
+    )
+    assert.match(firstOut, /row #2 → b1/)
+
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.prune.messages.blocksById.get(1)?.active, true)
+
+    // Now compress turns older than 2 (turns 1..3, spanning across b1) into b2
+    let outerPromptSeen = ""
+    f.setSideHandler(async ({ text }) => {
+        outerPromptSeen = text
+        return "Auth skew fixed in auth.ts. (b1) Database composite index added in db.ts."
+    })
+    const secondOut = await f.tool.execute(
+        { args: '--older-than 2 --keep "keep auth, billing (b1), and db"' },
+        f.toolCtx,
+    )
+    assert.match(secondOut, /turn -4\.\.turn -2 \(2 turns\) → b2/)
+    assert.match(outerPromptSeen, /\(b1\)/)
+
+    const b1 = state.prune.messages.blocksById.get(1)!
+    const b2 = state.prune.messages.blocksById.get(2)!
+    assert.equal(b1.active, false)
+    assert.equal(b1.deactivatedByBlockId, 2)
+    assert.deepEqual(b2.consumedBlockIds, [1])
+    assert.equal(b2.active, true)
+    assert.match(b2.summary, /fixed duplicate Stripe webhook retries/)
+
+    // Decompressing b2 deactivates b2, restores turns 1 & 3, and reactivates nested b1
+    const ignoredMessages: string[] = []
+    await handleDecompressCommand({
+        client: {
+            session: {
+                prompt: async (req: any) => {
+                    ignoredMessages.push(req?.body?.parts?.[0]?.text ?? "")
+                    return {}
+                },
+            },
+        },
+        state,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["b2"],
+    })
+
+    assert.equal(state.prune.messages.blocksById.get(2)?.active, false)
+    assert.equal(state.prune.messages.blocksById.get(1)?.active, true)
+    assert.equal(state.prune.messages.byMessageId.get("u_1")?.activeBlockIds.length ?? 0, 0)
+    assert.deepEqual(state.prune.messages.byMessageId.get("u_2")?.activeBlockIds, [1])
+    assert.equal(state.prune.messages.byMessageId.get("u_3")?.activeBlockIds.length ?? 0, 0)
+    assert.match(ignoredMessages[0] ?? "", /Also restored nested compression\(s\): 1\./)
+})
+
+test("(d) protectUserMessages and protectedTools preserve content verbatim in compressed block", async () => {
+    const f = buildDelegatedFixture()
+    f.config.compress.protectUserMessages = true
+    f.config.compress.protectedTools = ["read"]
+
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    f.setSideHandler(async () => "Concise side summary of auth investigation.")
+
+    await f.tool.execute({ args: '--rows 1 --keep "keep auth findings"' }, f.toolCtx)
+    const state = f.stateStore.get(f.id)!
+    const b1 = state.prune.messages.blocksById.get(1)!
+    assert.ok(b1?.active)
+    // Verbatim user prompt text and protected 'read' tool section are appended to the block summary
+    assert.match(b1.summary, /The following user messages were sent in this conversation verbatim:/)
+    assert.match(b1.summary, /Investigate auth login failure in m0001 token flow/)
+    assert.match(b1.summary, /The following protected tools were used in this conversation as well:/)
+    assert.match(b1.summary, /### Tool: read/)
+})
+
+test("(e) abort mid-side-call leaves state unmutated and clears pending guard", async () => {
+    const f = buildDelegatedFixture()
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    const abortController = new AbortController()
+    f.setSideHandler(async () => {
+        abortController.abort()
+        return "Summary that arrives after abort"
+    })
+
+    await assert.rejects(
+        () =>
+            f.tool.execute(
+                { args: '--rows 1 --keep "keep auth"' },
+                { ...f.toolCtx, abort: abortController.signal },
+            ),
+        /Aborted after side-model summarization|Delegated compression aborted/,
+    )
+
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.delegatedCompressEpisode?.pending, undefined)
+    assert.equal(state.prune.messages.blocksById.size, 0)
+    assert.equal(f.deletedSessions.length, f.createdSessions.length)
+})
+
+test("(f) unselected stale row does not block --rows on unchanged selected row", async () => {
+    const f = buildDelegatedFixture()
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    // Mutate row #2 (turn 2: u_2 / a_2 at index 3), leaving row #1 untouched
+    ;(f.messages[3]!.parts[2] as any).text = "Mutated unselected row #2 text"
+
+    const result = await f.tool.execute(
+        { args: '--rows 1 --keep "preserve auth row 1"' },
+        f.toolCtx,
+    )
+    assert.match(result, /row #1 → b1/)
+})
+
+test("(g) dcp_prune all and automatic strategies do not prune dcp_compress outputs", async () => {
+    const f = buildDelegatedFixture()
+    f.config.prune.enabled = true
+    f.config.prune.permission = "ask"
+    f.hostPermissions.global = { dcp_prune: "ask", dcp_compress: "ask" } as any
+
+    // Replace turn 1's tool with dcp_compress
+    const dcPart = f.messages[1]!.parts[1] as any
+    dcPart.tool = "dcp_compress"
+    const originalDcOutput = "DCP compressible topics output ".repeat(200)
+    dcPart.state.output = originalDcOutput
+
+    const pruneTool = createAgentPruneTool({
+        client: f.client,
+        config: f.config,
+        logger: f.logger,
+        stateStore: f.stateStore,
+        hostPermissions: f.hostPermissions,
+    })
+
+    // Prune 'all' prunes eligible tools (turns 2, 3, 4) but must skip dcp_compress (call_1)
+    await pruneTool.execute({ args: "all" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.prune.tools.has("call_1"), false)
+    assert.equal(state.prune.tools.has("call_2"), true)
+
+    // Even if call_1 were manually added to state.prune.tools, outbound prune() leaves dcp_compress untouched
+    state.prune.tools.set("call_1", 500)
+    state.prune.explicitTools.add("call_1")
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.equal((outbound[1]!.parts[1] as any).state.output, originalDcOutput)
+})

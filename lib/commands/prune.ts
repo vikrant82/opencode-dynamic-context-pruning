@@ -19,6 +19,7 @@ import type {
 import type { PluginConfig } from "../config"
 import {
     canonicalizeToolName,
+    isSelfProtectedDcpTool,
     isSubagentToolName,
     isToolNameProtected,
 } from "../protected-patterns"
@@ -146,7 +147,7 @@ export function resolvePruneCandidates(
     let globMatched = 0
     let youngestEligibleAge: number | null = null
     for (const [id, entry] of state.toolParameters) {
-        if (entry.tool === "dcp_prune") continue
+        if (isSelfProtectedDcpTool(entry.tool)) continue
         if (entry.tool === PEER_MESSAGE_TOOL_NAME && !parts.has(id)) continue
         const age = state.currentTurn - entry.turn
         if (age < options.olderThan) {
@@ -569,7 +570,7 @@ function isPrunablePart(part: PrunablePart): boolean {
     if (isPeerMessageEnvelopePart(part)) return true
     return (
         part.type === "tool" &&
-        part.tool !== "dcp_prune" &&
+        !isSelfProtectedDcpTool(part.tool) &&
         (part.state.status === "completed" || part.state.status === "error")
     )
 }

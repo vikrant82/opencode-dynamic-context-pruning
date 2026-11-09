@@ -52,6 +52,10 @@ import { takeUnnotifiedPrunedToolIds } from "./state/utils"
 import { cacheSystemPromptTokens } from "./ui/utils"
 import { sendUnifiedNotification } from "./ui/notification"
 import { appendPruneNudge, markPruneOutboundApplication } from "./agent-prune"
+import {
+    appendDelegatedCompressNudge,
+    markDelegatedCompressOutboundApplication,
+} from "./delegated-compress"
 import { countTokens } from "./token-utils"
 
 const INTERNAL_AGENT_SIGNATURES = [
@@ -211,9 +215,14 @@ export function createChatMessageTransformHandler(
         syncCompressionBlocks(state, logger, output.messages)
         syncToolCache(state, config, logger, output.messages)
         buildToolIdList(state, output.messages)
-        const applicationMarked = markPruneOutboundApplication(state, output.messages)
+        const pruneApplicationMarked = markPruneOutboundApplication(state, output.messages)
+        const compressApplicationMarked = markDelegatedCompressOutboundApplication(
+            state,
+            output.messages,
+        )
         const prunedToolIds = prune(state, logger, config, output.messages)
-        if (applicationMarked) await saveSessionState(state, logger)
+        if (pruneApplicationMarked || compressApplicationMarked)
+            await saveSessionState(state, logger)
         const newPrunedToolIds = takeUnnotifiedPrunedToolIds(state, prunedToolIds)
         if (newPrunedToolIds.length > 0 && state.sessionId) {
             saveSessionState(state, logger).catch((error) => {
@@ -254,20 +263,34 @@ export function createChatMessageTransformHandler(
         injectMessageIds(state, config, output.messages, compressionPriorities)
         applyPendingManualTrigger(state, output.messages, logger)
         stripStaleMetadata(output.messages)
-        if (config.prune?.enabled) {
+        if (config.prune?.enabled || config.delegatedCompress?.enabled) {
             try {
                 const session = await client.session.get({ path: { id: sessionId } })
-                if (session.data && !session.error)
-                    await appendPruneNudge(
-                        state,
-                        config,
-                        logger,
-                        hostPermissions,
-                        output.messages,
-                        session.data.permission ?? [],
-                    )
+                if (session.data && !session.error) {
+                    const sessionRules = session.data.permission ?? []
+                    if (config.prune?.enabled) {
+                        await appendPruneNudge(
+                            state,
+                            config,
+                            logger,
+                            hostPermissions,
+                            output.messages,
+                            sessionRules,
+                        )
+                    }
+                    if (config.delegatedCompress?.enabled) {
+                        await appendDelegatedCompressNudge(
+                            state,
+                            config,
+                            logger,
+                            hostPermissions,
+                            output.messages,
+                            sessionRules,
+                        )
+                    }
+                }
             } catch (error) {
-                logger.warn("Skipping prune nudge: session permissions unavailable", {
+                logger.warn("Skipping DCP nudge: session permissions unavailable", {
                     error: String(error),
                 })
             }
@@ -467,7 +490,11 @@ export function createEventHandler(store: SessionStateStore, logger: Logger) {
         const event = input.event
         if (event?.type !== "message.part.updated") return
         const part = event.properties?.part
-        if (part?.type !== "tool" || part.tool !== "compress") return
+        if (
+            part?.type !== "tool" ||
+            (part.tool !== "compress" && part.tool !== "dcp_compress")
+        )
+            return
 
         const eventSessionId =
             part.sessionID ?? event?.properties?.sessionID ?? event?.properties?.info?.sessionID

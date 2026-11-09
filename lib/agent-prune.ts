@@ -35,6 +35,7 @@ import {
     PRUNED_QUESTION_INPUT_REPLACEMENT,
 } from "./messages/prune"
 import { resolvePruneHostPermission, type HostPermissionSnapshot } from "./host-permissions"
+import { isSelfProtectedDcpTool } from "./protected-patterns"
 import type { PermissionRuleset } from "@opencode-ai/sdk/v2"
 import { commitToolPruneDelta } from "./prune-accounting"
 
@@ -168,7 +169,7 @@ function selection(
             continue
         }
         for (const part of message.parts)
-            if (part.type === "tool" && part.tool !== "dcp_prune")
+            if (part.type === "tool" && !isSelfProtectedDcpTool(part.tool))
                 parts.set(part.callID, { messageID: message.info.id, part })
     }
     const targetTools =

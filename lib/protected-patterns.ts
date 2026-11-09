@@ -99,6 +99,12 @@ export function isPatchToolName(toolName: string | undefined | null): boolean {
     return toolName === "apply_patch" || toolName === "patch"
 }
 
+export const SELF_PROTECTED_DCP_TOOLS = new Set(["dcp_prune", "dcp_compress"])
+
+export function isSelfProtectedDcpTool(toolName: string | undefined | null): boolean {
+    return typeof toolName === "string" && SELF_PROTECTED_DCP_TOOLS.has(toolName)
+}
+
 export function getFilePathsFromParameters(tool: string, parameters: unknown): string[] {
     if (typeof parameters !== "object" || parameters === null) {
         return []

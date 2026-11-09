@@ -163,3 +163,20 @@ export function resolvePruneHostPermission(
             wildcardMatch("dcp_prune", rule.permission) && wildcardMatch(pattern, rule.pattern),
     )?.action
 }
+
+/** Resolve the last matching host rule for a delegated compress batch; no permission is mutated. */
+export function resolveDelegatedCompressHostPermission(
+    snapshot: HostPermissionSnapshot,
+    agent?: string,
+    pattern = "*",
+    sessionRules: PermissionRule[] = [],
+): PermissionAction | undefined {
+    return findLastMatchingRule(
+        [
+            ...getPermissionRules([snapshot.global, agent ? snapshot.agents[agent] : undefined]),
+            ...sessionRules,
+        ],
+        (rule) =>
+            wildcardMatch("dcp_compress", rule.permission) && wildcardMatch(pattern, rule.pattern),
+    )?.action
+}

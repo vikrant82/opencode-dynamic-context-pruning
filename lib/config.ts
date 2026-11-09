@@ -64,8 +64,24 @@ export interface ExperimentalConfig {
     customPrompts: boolean
 }
 
+export interface DelegatedCompressConfig {
+    enabled: boolean
+    permission: Permission
+    concurrency: number
+    protectRecentTurns: number
+    maxRangeTokens: number
+    nudge: {
+        enabled: boolean
+        contextThreshold: number
+        staleTurns: number
+        minStaleTokens: number
+        growthTokens: number
+    }
+}
+
 export interface PluginConfig {
     prune: PruneConfig
+    delegatedCompress: DelegatedCompressConfig
     enabled: boolean
     autoUpdate: boolean
     debug: boolean
@@ -126,6 +142,18 @@ export const VALID_CONFIG_KEYS = new Set([
     "prune.nudge.growthTokens",
     "prune.nudge.olderThan",
     "prune.nudge.tools",
+    "delegatedCompress",
+    "delegatedCompress.enabled",
+    "delegatedCompress.permission",
+    "delegatedCompress.concurrency",
+    "delegatedCompress.protectRecentTurns",
+    "delegatedCompress.maxRangeTokens",
+    "delegatedCompress.nudge",
+    "delegatedCompress.nudge.enabled",
+    "delegatedCompress.nudge.contextThreshold",
+    "delegatedCompress.nudge.staleTurns",
+    "delegatedCompress.nudge.minStaleTokens",
+    "delegatedCompress.nudge.growthTokens",
     "$schema",
     "enabled",
     "autoUpdate",
@@ -264,6 +292,79 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
                     expected: "string[]",
                     actual: typeof p.nudge.tools,
                 })
+        }
+    }
+
+    if (config.delegatedCompress !== undefined) {
+        const dc = config.delegatedCompress
+        if (!dc || typeof dc !== "object" || Array.isArray(dc)) {
+            errors.push({
+                key: "delegatedCompress",
+                expected: "object",
+                actual: typeof dc,
+            })
+        } else {
+            for (const [key, value] of [
+                ["delegatedCompress.enabled", dc.enabled],
+                ["delegatedCompress.nudge.enabled", dc.nudge?.enabled],
+            ] as const) {
+                if (value !== undefined && typeof value !== "boolean")
+                    errors.push({ key, expected: "boolean", actual: typeof value })
+            }
+            if (dc.permission !== undefined && !["ask", "allow", "deny"].includes(dc.permission))
+                errors.push({
+                    key: "delegatedCompress.permission",
+                    expected: '"ask" | "allow" | "deny"',
+                    actual: String(dc.permission),
+                })
+            for (const key of ["concurrency", "protectRecentTurns", "maxRangeTokens"] as const) {
+                const value = dc[key]
+                const min = key === "protectRecentTurns" ? 0 : 1
+                if (
+                    value !== undefined &&
+                    (typeof value !== "number" ||
+                        !Number.isFinite(value) ||
+                        !Number.isSafeInteger(value) ||
+                        value < min)
+                )
+                    errors.push({
+                        key: `delegatedCompress.${key}`,
+                        expected: `integer (>= ${min})`,
+                        actual: String(value),
+                    })
+            }
+            if (
+                dc.nudge !== undefined &&
+                (!dc.nudge || typeof dc.nudge !== "object" || Array.isArray(dc.nudge))
+            )
+                errors.push({
+                    key: "delegatedCompress.nudge",
+                    expected: "object",
+                    actual: typeof dc.nudge,
+                })
+            for (const key of [
+                "contextThreshold",
+                "staleTurns",
+                "minStaleTokens",
+                "growthTokens",
+            ] as const) {
+                const value = dc.nudge?.[key]
+                if (
+                    value !== undefined &&
+                    (typeof value !== "number" ||
+                        !Number.isFinite(value) ||
+                        value < (key === "staleTurns" ? 1 : 0) ||
+                        (key === "staleTurns" && !Number.isSafeInteger(value)))
+                )
+                    errors.push({
+                        key: `delegatedCompress.nudge.${key}`,
+                        expected:
+                            key === "staleTurns"
+                                ? "positive integer (>= 1)"
+                                : "finite nonnegative number",
+                        actual: String(value),
+                    })
+            }
         }
     }
 
@@ -859,6 +960,20 @@ const defaultConfig: PluginConfig = {
             tools: ["*"],
         },
     },
+    delegatedCompress: {
+        enabled: false,
+        permission: "ask",
+        concurrency: 3,
+        protectRecentTurns: 2,
+        maxRangeTokens: 60000,
+        nudge: {
+            enabled: true,
+            contextThreshold: 100000,
+            staleTurns: 6,
+            minStaleTokens: 10000,
+            growthTokens: 30000,
+        },
+    },
     enabled: true,
     autoUpdate: true,
     debug: false,
@@ -1131,6 +1246,10 @@ function deepCloneConfig(config: PluginConfig): PluginConfig {
             ...config.prune,
             nudge: { ...config.prune.nudge, tools: [...config.prune.nudge.tools] },
         },
+        delegatedCompress: {
+            ...config.delegatedCompress,
+            nudge: { ...config.delegatedCompress.nudge },
+        },
         commands: {
             enabled: config.commands.enabled,
             protectedTools: [...config.commands.protectedTools],
@@ -1173,6 +1292,16 @@ function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConf
                   ...config.prune,
                   ...data.prune,
                   nudge: { ...config.prune.nudge, ...data.prune?.nudge },
+              },
+        delegatedCompress: validateConfigTypes({ delegatedCompress: data.delegatedCompress }).length
+            ? config.delegatedCompress
+            : {
+                  ...config.delegatedCompress,
+                  ...data.delegatedCompress,
+                  nudge: {
+                      ...config.delegatedCompress.nudge,
+                      ...data.delegatedCompress?.nudge,
+                  },
               },
         enabled: data.enabled ?? config.enabled,
         autoUpdate: data.autoUpdate ?? config.autoUpdate,

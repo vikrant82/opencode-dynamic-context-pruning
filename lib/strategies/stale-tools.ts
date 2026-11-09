@@ -4,6 +4,7 @@ import type { SessionState, WithParts } from "../state"
 import {
     getFilePathsFromParameters,
     isFilePathProtected,
+    isSelfProtectedDcpTool,
     isToolNameProtected,
 } from "../protected-patterns"
 import { commitDefaultToolPrunes } from "../state/utils"
@@ -53,7 +54,7 @@ export const staleTools = (
         if (!metadata) {
             continue
         }
-        if (metadata.tool === "dcp_prune") continue
+        if (isSelfProtectedDcpTool(metadata.tool)) continue
 
         // Skip protected tools
         if (isToolNameProtected(metadata.tool, protectedTools)) {

@@ -68,6 +68,8 @@ export const checkSession = async (
 export function createSessionState(): SessionState {
     return {
         pruneEpisode: undefined,
+        delegatedCompressEpisode: undefined,
+        delegatedCompressListing: undefined,
         sessionId: null,
         isSubAgent: false,
         manualMode: false,
@@ -131,6 +133,8 @@ export function createSessionState(): SessionState {
  */
 export function resetSessionState(state: SessionState): void {
     state.pruneEpisode = undefined
+    state.delegatedCompressEpisode = undefined
+    state.delegatedCompressListing = undefined
     state.sessionId = null
     state.isSubAgent = false
     state.manualMode = false
@@ -234,6 +238,15 @@ export async function ensureSessionInitialized(
     state.prune.messages = loadPruneMessagesState(persisted.prune.messages)
     if (persisted.pruneEpisode?.compaction === state.lastCompaction) {
         state.pruneEpisode = { ...persisted.pruneEpisode, pending: undefined }
+    }
+    if (persisted.delegatedCompressEpisode?.compaction === state.lastCompaction) {
+        state.delegatedCompressEpisode = {
+            ...persisted.delegatedCompressEpisode,
+            pending: undefined,
+        }
+    }
+    if (persisted.delegatedCompressListing?.compaction === state.lastCompaction) {
+        state.delegatedCompressListing = persisted.delegatedCompressListing
     }
     state.nudges.contextLimitAnchors = new Set<string>(persisted.nudges.contextLimitAnchors || [])
     state.nudges.turnNudgeAnchors = new Set<string>([
