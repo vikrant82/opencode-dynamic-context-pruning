@@ -14,7 +14,7 @@ import { prune, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { countTokens } from "../lib/token-utils"
 import { register } from "node:module"
-import { createChatMessageTransformHandler } from "../lib/hooks"
+import { createChatMessageTransformHandler, createToolExecuteAfterHandler } from "../lib/hooks"
 import { PromptStore } from "../lib/prompts/store"
 import { handleUnpruneCommand } from "../lib/commands/prune"
 
@@ -799,7 +799,7 @@ test("nudge is delivered inside tool result, persists in that same tool result a
         /Native approval is required before pruning/,
     )
     // On a later request with a new tool call (below growthTokens), reminder stays in call1 and does not move to call2
-    const next = structuredClone(f.messages)
+    const next = structuredClone(first)
     next[3].parts.push({
         type: "tool",
         id: "part2",
@@ -812,7 +812,7 @@ test("nudge is delivered inside tool result, persists in that same tool result a
             time: { start: 3, end: 4 },
         },
     } as any)
-    await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, next)
+    await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, next, [], "call2")
     assert.equal(next.length, 4)
     assert.match(
         (next[1].parts[2] as any).state.output,
@@ -821,7 +821,7 @@ test("nudge is delivered inside tool result, persists in that same tool result a
     assert.doesNotMatch((next[3].parts[1] as any).state.output, /DCP prune opportunity/)
     // When call1 is pruned, the reminder disappears with that tool output
     state.prune.tools.set("call1", 100)
-    const prunedOutbound = structuredClone(f.messages)
+    const prunedOutbound = structuredClone(first)
     prune(state, f.logger, f.config, prunedOutbound)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, prunedOutbound)
     assert.equal((prunedOutbound[1].parts[2] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
@@ -1475,13 +1475,20 @@ test("subagents cannot preview or execute pruning or receive nudges even when en
     assert.equal(state.pruneEpisode, undefined)
 })
 
-test("outbound hook appends opportunity inside tool result and persists across later requests without mutating source messages", async () => {
+test("tool.execute.after appends opportunity inside completed tool result, skips errored tool parts without consuming episode, and context transform preserves persisted output without delivering nudges", async () => {
     const f = fixture()
     ;(f.messages[0].info as any).model = { providerID: "test", modelID: "test" }
     ;(f.messages[2].info as any).model = { providerID: "test", modelID: "test" }
     f.config.compress.permission = "deny"
     const prompts = new PromptStore(f.logger, "/tmp", false)
-    const handler = createChatMessageTransformHandler(
+    const afterHandler = createToolExecuteAfterHandler(
+        f.client,
+        f.stateStore,
+        f.logger,
+        f.config,
+        f.hostPermissions,
+    )
+    const transformHandler = createChatMessageTransformHandler(
         f.client,
         f.stateStore,
         f.logger,
@@ -1490,16 +1497,41 @@ test("outbound hook appends opportunity inside tool result and persists across l
         f.hostPermissions,
         "/tmp",
     )
-    const first = { messages: structuredClone(f.messages) }
-    await handler({}, first)
-    assert.equal(first.messages.length, 4)
-    assert.match((first.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
-    assert.equal(f.messages.length, 4)
-    assert.doesNotMatch((f.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
-    const second = { messages: structuredClone(f.messages) }
-    await handler({}, second)
-    assert.equal(second.messages.length, 4)
-    assert.match((second.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
+
+    // 1. Context transform alone does not deliver a reminder
+    const preAfter = { messages: structuredClone(f.messages) }
+    await transformHandler({}, preAfter)
+    assert.doesNotMatch((preAfter.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
+
+    // 2. An errored tool part in session messages is ignored by tool.execute.after without consuming the episode
+    f.messages[3].parts.push({
+        type: "tool",
+        id: "part_err",
+        callID: "call_err",
+        tool: "bash",
+        state: {
+            status: "error",
+            input: { command: "false" },
+            error: "command failed",
+            time: { start: 3, end: 4 },
+        },
+    } as any)
+    const errOut = { output: "" }
+    await afterHandler({ tool: "bash", sessionID: f.id, callID: "call_err" }, errOut)
+    assert.equal(errOut.output, "")
+    assert.equal(f.stateStore.get(f.id).pruneEpisode?.baseline, undefined)
+
+    // 3. Completed tool call receives the reminder in output.output
+    const completedOut = { output: "output ".repeat(200) }
+    await afterHandler({ tool: "read", sessionID: f.id, callID: "call1" }, completedOut)
+    assert.match(completedOut.output, /DCP prune opportunity/)
+    ;(f.messages[1].parts[2] as any).state.output = completedOut.output
+
+    // 4. Subsequent context transforms preserve the persisted reminder in call1
+    const postAfter = { messages: structuredClone(f.messages) }
+    await transformHandler({}, postAfter)
+    assert.equal(postAfter.messages.length, 4)
+    assert.match((postAfter.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
     assert.equal(f.stateStore.get(f.id).prune.tools.size, 0)
 })
 
@@ -1569,7 +1601,7 @@ test("ignored nudge rearms at growth boundary but never repeats the same report"
     const repeated = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, repeated)
     assert.equal(repeated.length, 4)
-    assert.equal(state.pruneEpisode?.delivered?.length, 2)
+    assert.doesNotMatch((repeated[1].parts[2] as any).state.output, /DCP prune opportunity/)
 })
 
 test("savings ratio permits equality but rejects a value above estimated ratio", async () => {

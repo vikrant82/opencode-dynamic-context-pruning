@@ -264,38 +264,6 @@ export function createChatMessageTransformHandler(
         injectMessageIds(state, config, output.messages, compressionPriorities)
         applyPendingManualTrigger(state, output.messages, logger)
         stripStaleMetadata(output.messages)
-        if (config.prune?.enabled || config.delegatedCompress?.enabled) {
-            try {
-                const session = await client.session.get({ path: { id: sessionId } })
-                if (session.data && !session.error) {
-                    const sessionRules = session.data.permission ?? []
-                    if (config.prune?.enabled) {
-                        await appendPruneNudge(
-                            state,
-                            config,
-                            logger,
-                            hostPermissions,
-                            output.messages,
-                            sessionRules,
-                        )
-                    }
-                    if (config.delegatedCompress?.enabled) {
-                        await appendDelegatedCompressNudge(
-                            state,
-                            config,
-                            logger,
-                            hostPermissions,
-                            output.messages,
-                            sessionRules,
-                        )
-                    }
-                }
-            } catch (error) {
-                logger.warn("Skipping DCP nudge: session permissions unavailable", {
-                    error: String(error),
-                })
-            }
-        }
 
         // Session metrics snapshot (debug only)
         logger.debug("Session metrics", {
@@ -636,6 +604,9 @@ export function createToolExecuteAfterHandler(
                 for (let j = parts.length - 1; j >= 0; j--) {
                     const part = parts[j]
                     if (part?.type === "tool" && part.callID === input.callID) {
+                        if ((part.state as any)?.status === "error") {
+                            return
+                        }
                         part.state = {
                             status: "completed",
                             input: (part.state as any)?.input ?? (input.args as any) ?? {},

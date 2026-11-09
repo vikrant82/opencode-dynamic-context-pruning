@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { DeliveredToolReminder, SessionState, WithParts } from "../state"
+import type { SessionState, WithParts } from "../state"
 import { isMessageCompacted } from "../state/utils"
 import { isSelfProtectedDcpTool } from "../protected-patterns"
 import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
@@ -9,6 +9,14 @@ const SUMMARY_ID_HASH_LENGTH = 16
 const DCP_BLOCK_ID_TAG_REGEX = /(<dcp-message-id(?=[\s>])[^>]*>)b\d+(<\/dcp-message-id>)/g
 const DCP_PAIRED_TAG_REGEX = /<dcp[^>]*>[\s\S]*?<\/dcp[^>]*>/gi
 const DCP_UNPAIRED_TAG_REGEX = /<\/?dcp[^>]*>/gi
+const DCP_PRUNE_REMINDER_BODY =
+    String.raw`DCP prune opportunity \(dry-run\)\n# tool \| calls \| estimated net tokens\n[\s\S]*?\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress\.[^\n]*A pruning opportunity does not authorize manual compression\.`
+const DCP_DELEGATED_COMPRESS_REMINDER_BODY =
+    String.raw`DCP delegated-compress opportunity: \d+ stale topic\(s\) \([^\n]*\)[^\n]*to summarize out-of-band\.`
+const DCP_REMINDER_BLOCK_REGEX = new RegExp(
+    String.raw`(?:\n\n(?:${DCP_PRUNE_REMINDER_BODY}|${DCP_DELEGATED_COMPRESS_REMINDER_BODY})|(?:^|\n)(?:${DCP_PRUNE_REMINDER_BODY}|${DCP_DELEGATED_COMPRESS_REMINDER_BODY})\n*)`,
+    "g",
+)
 
 const generateStableId = (prefix: string, seed: string): string => {
     const hash = createHash("sha256").update(seed).digest("hex").slice(0, SUMMARY_ID_HASH_LENGTH)
@@ -163,7 +171,10 @@ export const findAnchorToolPart = (
     messages: WithParts[],
     preferredCallId?: string,
 ): ToolPart | null => {
-    if (preferredCallId) {
+    if (preferredCallId !== undefined) {
+        if (!preferredCallId) {
+            return null
+        }
         for (let i = messages.length - 1; i >= 0; i--) {
             const msg = messages[i]
             const parts = Array.isArray(msg?.parts) ? msg.parts : []
@@ -178,6 +189,7 @@ export const findAnchorToolPart = (
                 }
             }
         }
+        return null
     }
 
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -210,34 +222,14 @@ export const appendReminderToToolPart = (part: ToolPart, reminderText: string): 
     return true
 }
 
-export const replayDeliveredToolReminders = (
-    state: SessionState,
-    messages: WithParts[],
-    delivered: DeliveredToolReminder[] | undefined,
-): void => {
-    if (!delivered?.length || state.isSubAgent) {
-        return
+export const stripDcpToolReminders = (text: string): string => {
+    if (
+        !text.includes("DCP pruning opportunity:") &&
+        !text.includes("DCP delegated-compress opportunity:")
+    ) {
+        return text
     }
-    for (const item of delivered) {
-        if (!item?.callID || !item?.text || state.prune.tools.has(item.callID)) {
-            continue
-        }
-        for (const msg of messages) {
-            if (isMessageCompacted(state, msg)) {
-                continue
-            }
-            const parts = Array.isArray(msg.parts) ? msg.parts : []
-            for (const part of parts) {
-                if (
-                    part?.type === "tool" &&
-                    part.callID === item.callID &&
-                    isEligibleReminderToolPart(state, msg, part)
-                ) {
-                    appendReminderToToolPart(part, item.text)
-                }
-            }
-        }
-    }
+    return text.replace(DCP_REMINDER_BLOCK_REGEX, "")
 }
 
 export const hasContent = (message: WithParts): boolean => {

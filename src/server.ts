@@ -389,6 +389,7 @@ export async function setupDcpServer(
 
     if (typeof ctx.tool?.hook === "function") {
         const afterHookReg = await ctx.tool.hook("execute.after", async (event: any) => {
+            if (event?.status !== "completed" || !event?.result) return
             const rawTool = String(event?.tool ?? "")
             const sessionID = String(event?.sessionID ?? "")
             const callID = String(event?.id ?? event?.callID ?? "")

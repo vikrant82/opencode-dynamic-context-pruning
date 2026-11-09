@@ -18,7 +18,7 @@ import { filterMessages } from "./messages/shape"
 import {
     appendReminderToToolPart,
     findAnchorToolPart,
-    replayDeliveredToolReminders,
+    stripDcpToolReminders,
 } from "./messages/utils"
 import {
     getLastUserMessage,
@@ -135,7 +135,10 @@ export function computeMessageFingerprint(msg: WithParts, state: SessionState): 
                 tool: part.tool,
                 status: part.state?.status,
                 input: part.state?.input,
-                output: part.state?.output,
+                output:
+                    typeof part.state?.output === "string"
+                        ? stripDcpToolReminders(part.state.output)
+                        : part.state?.output,
                 error: part.state?.error,
             }
         }
@@ -675,7 +678,10 @@ export function renderRangeTranscriptSegments(
                         MAX_TOOL_OUTPUT_CHARS,
                     )
                 } else if (typeof part.state?.output === "string") {
-                    outputStr = truncateText(part.state.output, MAX_TOOL_OUTPUT_CHARS)
+                    outputStr = truncateText(
+                        stripDcpToolReminders(part.state.output),
+                        MAX_TOOL_OUTPUT_CHARS,
+                    )
                 }
                 lines.push(
                     `[tool ${part.tool} (${status})] input: ${inputStr}${outputStr ? `\nresult: ${outputStr}` : ""}`,
@@ -1480,9 +1486,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                     state.delegatedCompressEpisode = {
                         compaction: state.lastCompaction,
                         awaitingReportAfter: reportedPrompt(state, currentMessages)?.key ?? "",
-                        ...(state.delegatedCompressEpisode?.delivered?.length
-                            ? { delivered: state.delegatedCompressEpisode.delivered }
-                            : {}),
                     }
                     applyPendingCompressionDurations(state)
                     await saveSessionState(state, ctx.logger)
@@ -1599,8 +1602,6 @@ export async function appendDelegatedCompressNudge(
         return
     }
 
-    replayDeliveredToolReminders(state, messages, state.delegatedCompressEpisode?.delivered)
-
     const prompt = reportedPrompt(state, messages)
     if (!prompt || !user) return
 
@@ -1631,11 +1632,7 @@ export async function appendDelegatedCompressNudge(
         return
     }
 
-    const pruneDeliveredCallId =
-        state.pruneEpisode?.notifiedReportKey === prompt.key
-            ? state.pruneEpisode.delivered?.at(-1)?.callID
-            : undefined
-    const anchor = findAnchorToolPart(state, messages, pruneDeliveredCallId ?? preferredCallId)
+    const anchor = findAnchorToolPart(state, messages, preferredCallId)
     if (!anchor) {
         return
     }
@@ -1647,7 +1644,6 @@ export async function appendDelegatedCompressNudge(
     const compressLine = `DCP delegated-compress opportunity: ${candidates.length} stale topic(s) (~${totalTokens} tokens, inactive >= ${n.staleTurns} turns). Run dcp_compress({ args: "topics" }) to inspect rows, then dcp_compress({ args: "--rows ${rowsSpec} --keep \\"<what to preserve>\\"" }) to summarize out-of-band.`
 
     appendReminderToToolPart(anchor, compressLine)
-    episode.delivered = [...(episode.delivered ?? []), { callID: anchor.callID, text: compressLine }]
 
     await saveSessionState(state, logger)
 }

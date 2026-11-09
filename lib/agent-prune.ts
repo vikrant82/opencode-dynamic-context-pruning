@@ -15,7 +15,6 @@ import { filterMessages } from "./messages/shape"
 import {
     appendReminderToToolPart,
     findAnchorToolPart,
-    replayDeliveredToolReminders,
 } from "./messages/utils"
 import {
     getLastUserMessage,
@@ -425,9 +424,6 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                 state.pruneEpisode = {
                     compaction: state.lastCompaction,
                     awaitingReportAfter: reportedPrompt(state, current)?.key ?? "",
-                    ...(state.pruneEpisode?.delivered?.length
-                        ? { delivered: state.pruneEpisode.delivered }
-                        : {}),
                 }
                 await saveSessionState(state, ctx.logger)
                 return `Pruned ${s.tools.length} tool outputs and ${s.reasoning.length} reasoning parts; effective next request.\n${description}`
@@ -473,7 +469,6 @@ export async function appendPruneNudge(
         (config.prune.permission !== "allow" && effectiveAction === "allow")
     )
         return
-    replayDeliveredToolReminders(state, messages, state.pruneEpisode?.delivered)
     const prompt = reportedPrompt(state, messages)
     if (!prompt || !user) return
     state.pruneEpisode ??= { compaction: state.lastCompaction }
@@ -520,7 +515,6 @@ export async function appendPruneNudge(
             : "Native approval is required before pruning; this opportunity does not grant approval. Unexposed host runtime allow rules can bypass native prompts. Do not assume approval."
     const text = `${describe(s, prompt)}\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress. Use args "${directArgs}" for all matching tool groups plus eligible reasoning.${alias} ${permissionGuidance} Use --dry-run only when a fresh estimate is needed; --indexes, --top-N or --tools can narrow the selection. Preserve content still needed for the active work. A pruning opportunity does not authorize manual compression.`
     appendReminderToToolPart(anchor, text)
-    episode.delivered = [...(episode.delivered ?? []), { callID: anchor.callID, text }]
     await saveSessionState(state, logger)
 }
 

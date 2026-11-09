@@ -237,13 +237,16 @@ export async function ensureSessionInitialized(
     state.prune.preview = persisted.prune.preview ?? null
     state.prune.messages = loadPruneMessagesState(persisted.prune.messages)
     if (persisted.pruneEpisode?.compaction === state.lastCompaction) {
-        state.pruneEpisode = { ...persisted.pruneEpisode, pending: undefined }
+        const { pending: _pending, delivered: _delivered, ...rest } =
+            persisted.pruneEpisode as SessionState["pruneEpisode"] & { delivered?: unknown }
+        state.pruneEpisode = rest
     }
     if (persisted.delegatedCompressEpisode?.compaction === state.lastCompaction) {
-        state.delegatedCompressEpisode = {
-            ...persisted.delegatedCompressEpisode,
-            pending: undefined,
-        }
+        const { pending: _pending, delivered: _delivered, ...rest } =
+            persisted.delegatedCompressEpisode as SessionState["delegatedCompressEpisode"] & {
+                delivered?: unknown
+            }
+        state.delegatedCompressEpisode = rest
     }
     if (persisted.delegatedCompressListing?.compaction === state.lastCompaction) {
         state.delegatedCompressListing = persisted.delegatedCompressListing

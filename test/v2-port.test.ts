@@ -5179,8 +5179,9 @@ describe("07-opencode-dcp v2 port seams", () => {
         )
     })
 
-    it("hydrates assistant token usage from ctx.session.context in context hook so reportedPrompt-driven prune reminder fires above contextThreshold", async () => {
+    it("hydrates assistant token usage from ctx.session.context in context hook and delivers reportedPrompt-driven prune reminder via execute.after above contextThreshold", async () => {
         let contextHook: ((input: any) => Promise<void>) | undefined
+        let toolAfterHook: ((event: any) => Promise<void>) | undefined
         const largeReadOutput = "stale file content line for pruning estimate\n".repeat(400)
 
         const sessionMessages: any[] = [
@@ -5270,6 +5271,14 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         const res = await setupDcpServer(
             makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async (name: string, fn: any) => {
+                        if (name === "execute.after") toolAfterHook = fn
+                        return { dispose: async () => {} }
+                    },
+                    transform: async () => ({ dispose: async () => {} }),
+                },
                 session: {
                     hook: async (name: string, fn: any) => {
                         if (name === "context") contextHook = fn
@@ -5382,14 +5391,31 @@ describe("07-opencode-dcp v2 port seams", () => {
         }
 
         await contextHook!(contextInput)
-
-        const allSerialized = JSON.stringify(contextInput.messages)
-        assert.match(
-            allSerialized,
+        assert.doesNotMatch(
+            JSON.stringify(contextInput.messages),
             /DCP prune opportunity \(dry-run\)/,
-            "expected prune opportunity reminder to fire when ctx.session.context has assistant tokens > 200000",
+            "context hook must not deliver reminders directly",
         )
-        assert.match(allSerialized, /Last reported prompt: 245177 tokens/)
+
+        const afterEvent = {
+            sessionID: "ses_hydrate_tokens",
+            id: "call_hyd_read_1",
+            tool: "read",
+            status: "completed",
+            input: { filePath: "/repo/large.ts" },
+            result: {
+                output: largeReadOutput,
+                content: [{ type: "text", text: largeReadOutput }],
+            },
+        }
+        await toolAfterHook!(afterEvent)
+
+        assert.match(
+            afterEvent.result.output,
+            /DCP prune opportunity \(dry-run\)/,
+            "expected prune opportunity reminder to fire in execute.after when ctx.session.context has assistant tokens > 200000",
+        )
+        assert.match(afterEvent.result.output, /Last reported prompt: 245177 tokens/)
 
         await res.cleanup()
     })
@@ -5600,11 +5626,101 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.ok(toolAfterHook, "expected tool execute.after hook to be registered")
         assert.ok(contextHook, "expected session context hook to be registered")
 
+        // 0a. Context hook alone must NOT deliver reminders (execute.after is the single delivery path)
+        const preAfterCtx = {
+            sessionID: "ses_tool_result_nudge",
+            agent: "build",
+            model: {
+                providerID: "github-copilot",
+                id: "claude-opus-5.5",
+                limit: { context: 250000 },
+            },
+            system: [{ type: "text", text: "Base system prompt" }],
+            tools: {},
+            messages: [
+                {
+                    id: "msg_tr_u1",
+                    role: "user",
+                    content: [{ type: "text", text: "Investigate auth login failure in src/auth.ts" }],
+                },
+                {
+                    id: "msg_tr_a1",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_tr_1",
+                            name: "read",
+                            input: { filePath: "src/auth.ts" },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_a1_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_tr_1",
+                            name: "read",
+                            result: { type: "text", value: largeReadOutput },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_u4",
+                    role: "user",
+                    content: [{ type: "text", text: "Verify UI styles in src/ui.tsx" }],
+                },
+                {
+                    id: "msg_tr_a4",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_tr_4",
+                            name: "grep",
+                            input: { filePath: "src/ui.tsx", pattern: "button" },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_a4_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_tr_4",
+                            name: "grep",
+                            result: { type: "text", value: grepOutput },
+                        },
+                    ],
+                },
+            ],
+        }
+        await contextHook!(preAfterCtx)
+        assert.doesNotMatch(
+            JSON.stringify(preAfterCtx.messages),
+            /DCP prune opportunity|DCP delegated-compress opportunity/,
+            "context hook must not inject reminders on its own",
+        )
+
+        // 0b. M1: An errored/aborted execute.after event (status !== 'completed' or missing result) must NOT consume the episode
+        await toolAfterHook!({
+            sessionID: "ses_tool_result_nudge",
+            id: "call_tr_4",
+            tool: "grep",
+            status: "error",
+            input: { filePath: "src/ui.tsx", pattern: "button" },
+            error: { message: "grep failed" },
+        })
+
         // 1. Trigger execute.after on completing tool call_tr_4 -> both reminders are appended into event.result
         const afterEvent = {
             sessionID: "ses_tool_result_nudge",
             id: "call_tr_4",
             tool: "grep",
+            status: "completed",
             input: { filePath: "src/ui.tsx", pattern: "button" },
             result: {
                 output: grepOutput,
@@ -5616,7 +5732,12 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.match(afterEvent.result.output, /DCP delegated-compress opportunity: 1 stale topic\(s\)/)
         assert.equal(afterEvent.result.content[0]!.text, afterEvent.result.output)
 
-        // 2. Subsequent context hook requests keep the reminder in call_tr_4's tool-result (no synthetic user message pushed, and does not move to call_tr_5)
+        // Persist the modified tool result in sessionMessages (as OpenCode v2 projector does in session_message)
+        sessionMessages[7].content[0].state.output = afterEvent.result.output
+
+        // 2. Subsequent context hook requests keep the persisted reminder in call_tr_4's tool-result (even if nudges are disabled later) and do not move to call_tr_5
+        res.config!.prune.nudge.enabled = false
+        res.config!.delegatedCompress.nudge.enabled = false
         const buildContextInput = (withExtraTool = false) => ({
             sessionID: "ses_tool_result_nudge",
             agent: "build",
@@ -5750,7 +5871,7 @@ describe("07-opencode-dcp v2 port seams", () => {
                             type: "tool-result",
                             id: "call_tr_4",
                             name: "grep",
-                            result: { type: "text", value: grepOutput },
+                            result: { type: "text", value: afterEvent.result.output },
                         },
                         ...(withExtraTool
                             ? [
@@ -5777,6 +5898,66 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.match(tr4.result.value, /DCP prune opportunity \(dry-run\)/)
         assert.match(tr4.result.value, /DCP delegated-compress opportunity: 1 stale topic\(s\)/)
         assert.doesNotMatch(tr5.result.value, /DCP prune opportunity/)
+
+        // 2b. M3: Simulate server restart (fresh setupDcpServer loading persisted session file) -> execute.after must NOT re-fire on the same episode
+        res.config!.prune.nudge.enabled = true
+        res.config!.delegatedCompress.nudge.enabled = true
+        let restartedAfterHook: ((event: any) => Promise<void>) | undefined
+        const restartedServer = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async (name: string, fn: any) => {
+                        if (name === "execute.after") restartedAfterHook = fn
+                        return { dispose: async () => {} }
+                    },
+                    transform: async () => ({ dispose: async () => {} }),
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p" }),
+                    synthetic: async () => ({ messageID: "msg_s" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    turnProtection: { enabled: false, turns: 0 },
+                    prune: res.config!.prune as any,
+                    delegatedCompress: res.config!.delegatedCompress as any,
+                },
+                hostPermissionsOverride: {
+                    global: { dcp_prune: "ask", dcp_compress: "ask" },
+                    agents: {},
+                },
+            },
+        )
+        const postRestartEvent = {
+            sessionID: "ses_tool_result_nudge",
+            id: "call_tr_5",
+            tool: "grep",
+            status: "completed",
+            input: { filePath: "src/ui.tsx", pattern: "padding" },
+            result: {
+                output: "padding match",
+                content: [{ type: "text", text: "padding match" }],
+            },
+        }
+        await restartedAfterHook!(postRestartEvent)
+        assert.equal(
+            postRestartEvent.result.output,
+            "padding match",
+            "restarted server must preserve episode baseline/notifiedReportKey and not re-fire",
+        )
+        await restartedServer.cleanup()
 
         // 3. When call_tr_4 is pruned, the reminder disappears with that tool output
         const state = res.store!.get("ses_tool_result_nudge")!

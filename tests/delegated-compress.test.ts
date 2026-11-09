@@ -768,8 +768,8 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
         /DCP delegated-compress opportunity: 2 stale topic\(s\).*--rows 1,2 --keep/,
     )
 
-    // Calling again on a later request preserves the delivered reminder in that same tool result (call_4) without duplicating or pushing a synthetic message
-    const outbound2 = structuredClone(f.messages)
+    // Calling again on the same reported prompt or before growthTokens does not duplicate the reminder in call_4 or push a synthetic message
+    const outbound2 = structuredClone(outbound1)
     await appendDelegatedCompressNudge(
         state,
         f.config,
@@ -782,7 +782,12 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
         (outbound2[7]!.parts[1] as any).state.output,
         /DCP delegated-compress opportunity: 2 stale topic\(s\).*--rows 1,2 --keep/,
     )
-    assert.equal(state.delegatedCompressEpisode?.delivered?.length, 1)
+    assert.equal(
+        ((outbound2[7]!.parts[1] as any).state.output as string).match(
+            /DCP delegated-compress opportunity:/g,
+        )?.length,
+        1,
+    )
 
     // When both prune nudge and delegated-compress nudge fire on the same turn, both attach to the same tool result
     resetOnCompaction(state)
@@ -1273,4 +1278,51 @@ test("calibrated model (scale != 1): topics row token sum == dry-run == applied 
         decompressListText.includes(`Compression #1 - ${expectedBlockTopic}`),
         `expected decompress list to show merged block topic:\n${decompressListText}`,
     )
+})
+
+test("m1: persisted DCP prune and delegated-compress reminders in tool output are stripped from dcp_compress transcripts and fingerprints", async () => {
+    const f = buildDelegatedFixture()
+    f.config.prune.enabled = true
+    f.config.prune.nudge.enabled = true
+    f.config.prune.nudge.contextThreshold = 100
+    f.config.prune.nudge.minSavingsRatio = 0.0001
+    f.config.delegatedCompress.nudge.enabled = true
+    f.config.delegatedCompress.nudge.contextThreshold = 100
+    f.config.delegatedCompress.nudge.staleTurns = 3
+    f.config.delegatedCompress.nudge.minStaleTokens = 50
+    f.hostPermissions.global = { dcp_prune: "ask", dcp_compress: "ask" }
+
+    // 1. Run topics BEFORE reminders are appended to row #1's tool output (call_1 in a_1)
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+
+    // 2. Append both prune and delegated-compress reminders directly to call_1 (simulating persisted execute.after output in row #1)
+    const state = f.stateStore.get(f.id)!
+    await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, f.messages, [], "call_1")
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        f.messages,
+        [],
+        "call_1",
+    )
+    const call1Output = (f.messages[1]!.parts[1] as any).state.output as string
+    assert.match(call1Output, /DCP pruning opportunity:/)
+    assert.match(call1Output, /DCP delegated-compress opportunity:/)
+
+    // 3. Summarize row #1: fingerprint must NOT fail as stale due to reminder text, and side prompt transcript must NOT contain reminder text
+    let capturedPrompt = ""
+    f.setSideHandler(async (req) => {
+        capturedPrompt = req.text
+        return "Clean summary of auth login failure without DCP reminder text."
+    })
+    const applyOut = await f.tool.execute(
+        { args: '--rows 1 --keep "preserve auth login findings"' },
+        f.toolCtx,
+    )
+    assert.match(applyOut, /row #1 → b1/)
+    assert.doesNotMatch(capturedPrompt, /DCP prune opportunity \(dry-run\)/)
+    assert.doesNotMatch(capturedPrompt, /DCP pruning opportunity:/)
+    assert.doesNotMatch(capturedPrompt, /DCP delegated-compress opportunity:/)
 })
