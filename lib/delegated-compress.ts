@@ -15,7 +15,11 @@ import {
 } from "./state"
 import { isMessageCompacted } from "./state/utils"
 import { filterMessages } from "./messages/shape"
-import { appendToLastTextPart, createSyntheticUserMessage } from "./messages/utils"
+import {
+    appendReminderToToolPart,
+    findAnchorToolPart,
+    replayDeliveredToolReminders,
+} from "./messages/utils"
 import {
     getLastUserMessage,
     isIgnoredUserMessage,
@@ -1476,6 +1480,9 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                     state.delegatedCompressEpisode = {
                         compaction: state.lastCompaction,
                         awaitingReportAfter: reportedPrompt(state, currentMessages)?.key ?? "",
+                        ...(state.delegatedCompressEpisode?.delivered?.length
+                            ? { delivered: state.delegatedCompressEpisode.delivered }
+                            : {}),
                     }
                     applyPendingCompressionDurations(state)
                     await saveSessionState(state, ctx.logger)
@@ -1558,8 +1565,8 @@ export function resolveStaleTopicCandidates(
 }
 
 /**
- * Append a delegated-compress stale-topics opportunity once per growth episode.
- * If `appendPruneNudge` already appended a synthetic user nudge on this turn, merge into it.
+ * Deliver a delegated-compress stale-topics opportunity inside a main-session tool result once per growth episode.
+ * When `appendPruneNudge` also fires on the same turn, both reminders attach to the same tool result.
  */
 export async function appendDelegatedCompressNudge(
     state: SessionState,
@@ -1568,6 +1575,7 @@ export async function appendDelegatedCompressNudge(
     host: HostPermissionSnapshot,
     messages: WithParts[],
     sessionRules: PermissionRuleset = [],
+    preferredCallId?: string,
 ): Promise<void> {
     const dc = config.delegatedCompress
     const n = dc?.nudge
@@ -1590,6 +1598,8 @@ export async function appendDelegatedCompressNudge(
     ) {
         return
     }
+
+    replayDeliveredToolReminders(state, messages, state.delegatedCompressEpisode?.delivered)
 
     const prompt = reportedPrompt(state, messages)
     if (!prompt || !user) return
@@ -1621,25 +1631,23 @@ export async function appendDelegatedCompressNudge(
         return
     }
 
+    const pruneDeliveredCallId =
+        state.pruneEpisode?.notifiedReportKey === prompt.key
+            ? state.pruneEpisode.delivered?.at(-1)?.callID
+            : undefined
+    const anchor = findAnchorToolPart(state, messages, pruneDeliveredCallId ?? preferredCallId)
+    if (!anchor) {
+        return
+    }
+
     episode.baseline = prompt.tokens
     episode.notifiedReportKey = prompt.key
 
     const rowsSpec = candidates.map((c) => c.row).join(",")
     const compressLine = `DCP delegated-compress opportunity: ${candidates.length} stale topic(s) (~${totalTokens} tokens, inactive >= ${n.staleTurns} turns). Run dcp_compress({ args: "topics" }) to inspect rows, then dcp_compress({ args: "--rows ${rowsSpec} --keep \\"<what to preserve>\\"" }) to summarize out-of-band.`
 
-    const expectedPruneNudgeId = createSyntheticUserMessage(
-        user,
-        "",
-        `prune-opportunity:${prompt.key}`,
-    ).info.id
-    const lastMessage = messages.at(-1)
-    if (lastMessage && lastMessage.info.id === expectedPruneNudgeId) {
-        appendToLastTextPart(lastMessage, `\n${compressLine}`)
-    } else {
-        messages.push(
-            createSyntheticUserMessage(user, compressLine, `compress-opportunity:${prompt.key}`),
-        )
-    }
+    appendReminderToToolPart(anchor, compressLine)
+    episode.delivered = [...(episode.delivered ?? []), { callID: anchor.callID, text: compressLine }]
 
     await saveSessionState(state, logger)
 }

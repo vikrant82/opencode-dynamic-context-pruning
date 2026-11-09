@@ -17,6 +17,7 @@ import {
     createEventHandler,
     createSystemPromptHandler,
     createTextCompleteHandler,
+    createToolExecuteAfterHandler,
 } from "./lib/hooks"
 import { configureClientAuth, isSecureMode } from "./lib/auth"
 import { startAutoUpdate } from "./lib/update"
@@ -101,6 +102,13 @@ const server: Plugin = (async (ctx) => {
                 })
             }
         },
+        "tool.execute.after": createToolExecuteAfterHandler(
+            ctx.client,
+            store,
+            logger,
+            config,
+            hostPermissions,
+        ),
         event: createEventHandler(store, logger),
         tool: {
             ...(config.prune.enabled &&

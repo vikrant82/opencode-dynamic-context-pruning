@@ -5393,6 +5393,403 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         await res.cleanup()
     })
+
+    it("delivers combined prune and stale-topics reminders inside tool results via execute.after and context hooks, persists in that tool result across later requests, and disappears when pruned", async () => {
+        let contextHook: ((input: any) => Promise<void>) | undefined
+        let toolAfterHook: ((event: any) => Promise<void>) | undefined
+        const largeReadOutput = "stale auth token line for pruning estimate\n".repeat(400)
+        const grepOutput = "grep match in src/ui.tsx\n".repeat(40)
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_tr_u1",
+                type: "user",
+                time: { created: 100 },
+                text: "Investigate auth login failure in src/auth.ts",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_tr_a1",
+                type: "assistant",
+                time: { created: 110, completed: 120 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                tokens: { input: 50000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_tr_1",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/auth.ts" },
+                            output: largeReadOutput,
+                            time: { created: 111, completed: 115 },
+                        },
+                    },
+                    { type: "text", text: "Inspected src/auth.ts." },
+                ],
+            },
+            {
+                id: "msg_tr_u2",
+                type: "user",
+                time: { created: 200 },
+                text: "Fix billing webhook retry in src/billing.ts",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_tr_a2",
+                type: "assistant",
+                time: { created: 210, completed: 220 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                tokens: { input: 100000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_tr_2",
+                        name: "bash",
+                        state: {
+                            status: "completed",
+                            input: { command: "echo billing", filePath: "src/billing.ts" },
+                            output: largeReadOutput,
+                            time: { created: 211, completed: 215 },
+                        },
+                    },
+                    { type: "text", text: "Updated src/billing.ts." },
+                ],
+            },
+            {
+                id: "msg_tr_u3",
+                type: "user",
+                time: { created: 300 },
+                text: "Update UI layout in src/ui.tsx",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_tr_a3",
+                type: "assistant",
+                time: { created: 310, completed: 320 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                tokens: { input: 150000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_tr_3",
+                        name: "edit",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/ui.tsx" },
+                            output: "Edited src/ui.tsx.",
+                            time: { created: 311, completed: 315 },
+                        },
+                    },
+                    { type: "text", text: "Edited src/ui.tsx." },
+                ],
+            },
+            {
+                id: "msg_tr_u4",
+                type: "user",
+                time: { created: 400 },
+                text: "Verify UI styles in src/ui.tsx",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_tr_a4",
+                type: "assistant",
+                time: { created: 410, completed: 420 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                tokens: {
+                    input: 10,
+                    output: 100,
+                    reasoning: 0,
+                    cache: { read: 220000, write: 500 },
+                },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_tr_4",
+                        name: "grep",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "src/ui.tsx", pattern: "button" },
+                            output: grepOutput,
+                            time: { created: 411, completed: 415 },
+                        },
+                    },
+                    { type: "text", text: "Verified UI styles." },
+                ],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async (name: string, fn: any) => {
+                        if (name === "execute.after") toolAfterHook = fn
+                        return { dispose: async () => {} }
+                    },
+                    transform: async () => ({ dispose: async () => {} }),
+                },
+                session: {
+                    hook: async (name: string, fn: any) => {
+                        if (name === "context") contextHook = fn
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p" }),
+                    synthetic: async () => ({ messageID: "msg_s" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    turnProtection: { enabled: false, turns: 0 },
+                    prune: {
+                        enabled: true,
+                        permission: "ask",
+                        showPrune: true,
+                        protectedTools: [],
+                        nudge: {
+                            enabled: true,
+                            contextThreshold: 200000,
+                            minSavingsRatio: 0.001,
+                            growthTokens: 50000,
+                            olderThan: 1,
+                            tools: ["*"],
+                        },
+                    } as any,
+                    delegatedCompress: {
+                        enabled: true,
+                        permission: "ask",
+                        protectRecentTurns: 1,
+                        nudge: {
+                            enabled: true,
+                            contextThreshold: 200000,
+                            growthTokens: 50000,
+                            staleTurns: 2,
+                            minStaleTokens: 100,
+                        },
+                    } as any,
+                },
+                hostPermissionsOverride: {
+                    global: { dcp_prune: "ask", dcp_compress: "ask" },
+                    agents: {},
+                },
+            },
+        )
+
+        assert.ok(toolAfterHook, "expected tool execute.after hook to be registered")
+        assert.ok(contextHook, "expected session context hook to be registered")
+
+        // 1. Trigger execute.after on completing tool call_tr_4 -> both reminders are appended into event.result
+        const afterEvent = {
+            sessionID: "ses_tool_result_nudge",
+            id: "call_tr_4",
+            tool: "grep",
+            input: { filePath: "src/ui.tsx", pattern: "button" },
+            result: {
+                output: grepOutput,
+                content: [{ type: "text", text: grepOutput }],
+            },
+        }
+        await toolAfterHook!(afterEvent)
+        assert.match(afterEvent.result.output, /DCP prune opportunity \(dry-run\)/)
+        assert.match(afterEvent.result.output, /DCP delegated-compress opportunity: 1 stale topic\(s\)/)
+        assert.equal(afterEvent.result.content[0]!.text, afterEvent.result.output)
+
+        // 2. Subsequent context hook requests keep the reminder in call_tr_4's tool-result (no synthetic user message pushed, and does not move to call_tr_5)
+        const buildContextInput = (withExtraTool = false) => ({
+            sessionID: "ses_tool_result_nudge",
+            agent: "build",
+            model: {
+                providerID: "github-copilot",
+                id: "claude-opus-5.5",
+                limit: { context: 250000 },
+            },
+            system: [{ type: "text", text: "Base system prompt" }],
+            tools: {},
+            messages: [
+                {
+                    id: "msg_tr_u1",
+                    role: "user",
+                    content: [{ type: "text", text: "Investigate auth login failure in src/auth.ts" }],
+                },
+                {
+                    id: "msg_tr_a1",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_tr_1",
+                            name: "read",
+                            input: { filePath: "src/auth.ts" },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_a1_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_tr_1",
+                            name: "read",
+                            result: { type: "text", value: largeReadOutput },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_u2",
+                    role: "user",
+                    content: [{ type: "text", text: "Fix billing webhook retry in src/billing.ts" }],
+                },
+                {
+                    id: "msg_tr_a2",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_tr_2",
+                            name: "bash",
+                            input: { command: "echo billing", filePath: "src/billing.ts" },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_a2_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_tr_2",
+                            name: "bash",
+                            result: { type: "text", value: largeReadOutput },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_u3",
+                    role: "user",
+                    content: [{ type: "text", text: "Update UI layout in src/ui.tsx" }],
+                },
+                {
+                    id: "msg_tr_a3",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_tr_3",
+                            name: "edit",
+                            input: { filePath: "src/ui.tsx" },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_a3_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_tr_3",
+                            name: "edit",
+                            result: { type: "text", value: "Edited src/ui.tsx." },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_tr_u4",
+                    role: "user",
+                    content: [{ type: "text", text: "Verify UI styles in src/ui.tsx" }],
+                },
+                {
+                    id: "msg_tr_a4",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_tr_4",
+                            name: "grep",
+                            input: { filePath: "src/ui.tsx", pattern: "button" },
+                        },
+                        ...(withExtraTool
+                            ? [
+                                  {
+                                      type: "tool-call",
+                                      id: "call_tr_5",
+                                      name: "grep",
+                                      input: { filePath: "src/ui.tsx", pattern: "padding" },
+                                  },
+                              ]
+                            : []),
+                    ],
+                },
+                {
+                    id: "msg_tr_a4_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_tr_4",
+                            name: "grep",
+                            result: { type: "text", value: grepOutput },
+                        },
+                        ...(withExtraTool
+                            ? [
+                                  {
+                                      type: "tool-result",
+                                      id: "call_tr_5",
+                                      name: "grep",
+                                      result: { type: "text", value: "padding match" },
+                                  },
+                              ]
+                            : []),
+                    ],
+                },
+            ],
+        })
+
+        const ctxReq1 = buildContextInput(true)
+        const initialLen = ctxReq1.messages.length
+        await contextHook!(ctxReq1)
+        assert.equal(ctxReq1.messages.length, initialLen, "must not push a synthetic user message")
+        const toolMsg1 = ctxReq1.messages.find((m) => m.id === "msg_tr_a4_tools")!
+        const tr4 = toolMsg1.content.find((c: any) => c.id === "call_tr_4") as any
+        const tr5 = toolMsg1.content.find((c: any) => c.id === "call_tr_5") as any
+        assert.match(tr4.result.value, /DCP prune opportunity \(dry-run\)/)
+        assert.match(tr4.result.value, /DCP delegated-compress opportunity: 1 stale topic\(s\)/)
+        assert.doesNotMatch(tr5.result.value, /DCP prune opportunity/)
+
+        // 3. When call_tr_4 is pruned, the reminder disappears with that tool output
+        const state = res.store!.get("ses_tool_result_nudge")!
+        state.prune.tools.set("call_tr_4", 100)
+        const ctxReqPruned = buildContextInput(true)
+        await contextHook!(ctxReqPruned)
+        const toolMsgPruned = ctxReqPruned.messages.find((m) => m.id === "msg_tr_a4_tools")!
+        const tr4Pruned = toolMsgPruned.content.find((c: any) => c.id === "call_tr_4") as any
+        assert.doesNotMatch(tr4Pruned.result.value, /DCP prune opportunity/)
+        assert.doesNotMatch(tr4Pruned.result.value, /DCP delegated-compress opportunity/)
+
+        await res.cleanup()
+    })
 })
 
 

@@ -762,14 +762,13 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
         f.hostPermissions,
         outbound1,
     )
-    const nudgeMsg1 = outbound1.at(-1)!
-    assert.notEqual(nudgeMsg1.info.id, "a_5")
+    assert.equal(outbound1.at(-1)!.info.id, "a_5")
     assert.match(
-        (nudgeMsg1.parts[0] as any).text,
+        (outbound1[7]!.parts[1] as any).state.output,
         /DCP delegated-compress opportunity: 2 stale topic\(s\).*--rows 1,2 --keep/,
     )
 
-    // Calling again on the same reported prompt or before growthTokens does not re-nudge
+    // Calling again on a later request preserves the delivered reminder in that same tool result (call_4) without duplicating or pushing a synthetic message
     const outbound2 = structuredClone(f.messages)
     await appendDelegatedCompressNudge(
         state,
@@ -779,8 +778,13 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
         outbound2,
     )
     assert.equal(outbound2.at(-1)!.info.id, "a_5")
+    assert.match(
+        (outbound2[7]!.parts[1] as any).state.output,
+        /DCP delegated-compress opportunity: 2 stale topic\(s\).*--rows 1,2 --keep/,
+    )
+    assert.equal(state.delegatedCompressEpisode?.delivered?.length, 1)
 
-    // When both prune nudge and delegated-compress nudge fire on the same turn, they share 1 synthetic message
+    // When both prune nudge and delegated-compress nudge fire on the same turn, both attach to the same tool result
     resetOnCompaction(state)
     f.config.prune.enabled = true
     f.config.prune.nudge.enabled = true
@@ -798,8 +802,8 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
         f.hostPermissions,
         outboundCombined,
     )
-    assert.equal(outboundCombined.length, beforeCount + 1)
-    const combinedText = (outboundCombined.at(-1)!.parts[0] as any).text
+    assert.equal(outboundCombined.length, beforeCount)
+    const combinedText = (outboundCombined[7]!.parts[1] as any).state.output
     assert.match(combinedText, /DCP pruning opportunity:/)
     assert.match(combinedText, /DCP delegated-compress opportunity: 2 stale topic\(s\)/)
 
@@ -817,6 +821,10 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
     )
     // Both turn 1 (src/auth.ts) and turn 2 (bash) now overlap recent turn 4, so no stale topic nudge fires
     assert.equal(outboundOverlap.at(-1)!.info.id, "a_5")
+    assert.doesNotMatch(
+        (outboundOverlap[7]!.parts[1] as any).state.output,
+        /DCP delegated-compress opportunity:/,
+    )
 })
 
 test("(a) multi-step flow: topics -> outbound chat transform with strategies enabled + new step-start -> --rows 1 succeeds", async () => {
@@ -1183,8 +1191,12 @@ test("calibrated model (scale != 1): topics row token sum == dry-run == applied 
         outboundBlocked,
     )
     assert.equal(outboundBlocked.at(-1)!.info.id, "a_6")
+    assert.doesNotMatch(
+        (outboundBlocked[9]!.parts[1] as any).state.output,
+        /DCP delegated-compress opportunity:/,
+    )
 
-    // Setting minStaleTokens to exact unscaled listingSum triggers nudge with ~<listingSum> tokens
+    // Setting minStaleTokens to exact unscaled listingSum triggers nudge with ~<listingSum> tokens inside tool result
     f.config.delegatedCompress.nudge.minStaleTokens = listingSum
     const outboundNudged = structuredClone(f.messages)
     await appendDelegatedCompressNudge(
@@ -1194,8 +1206,9 @@ test("calibrated model (scale != 1): topics row token sum == dry-run == applied 
         f.hostPermissions,
         outboundNudged,
     )
+    assert.equal(outboundNudged.at(-1)!.info.id, "a_6")
     assert.match(
-        (outboundNudged.at(-1)!.parts[0] as any).text,
+        (outboundNudged[9]!.parts[1] as any).state.output,
         new RegExp(`DCP delegated-compress opportunity: 4 stale topic\\(s\\) \\(~${listingSum} tokens`),
     )
 

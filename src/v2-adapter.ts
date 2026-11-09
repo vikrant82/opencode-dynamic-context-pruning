@@ -2625,3 +2625,47 @@ export function createV2CompatClient(
         },
     }
 }
+
+export function extractToolResultText(result: unknown): string {
+    if (typeof result === "string") return result
+    if (result && typeof result === "object") {
+        const res = result as Record<string, unknown>
+        if (typeof res.output === "string") return res.output
+        if (Array.isArray(res.content)) {
+            const parts: string[] = []
+            for (const item of res.content) {
+                if (item && typeof item === "object" && (item as Record<string, unknown>).type === "text") {
+                    const t = (item as Record<string, unknown>).text
+                    if (typeof t === "string") parts.push(t)
+                }
+            }
+            if (parts.length > 0) return parts.join("\n")
+        }
+        if (typeof res.text === "string") return res.text
+    }
+    return ""
+}
+
+export function applyModifiedToolResultText(result: unknown, newText: string): void {
+    if (!result || typeof result !== "object") return
+    const res = result as Record<string, unknown>
+    if (typeof res.output === "string" || "output" in res) {
+        res.output = newText
+    }
+    if (Array.isArray(res.content)) {
+        const textItems = res.content.filter(
+            (c): c is Record<string, unknown> =>
+                c !== null && typeof c === "object" && (c as Record<string, unknown>).type === "text",
+        )
+        if (textItems.length > 0) {
+            textItems[textItems.length - 1].text = newText
+            for (let i = 0; i < textItems.length - 1; i++) {
+                textItems[i].text = ""
+            }
+        } else {
+            res.content.push({ type: "text", text: newText })
+        }
+    } else if (!("output" in res)) {
+        res.output = newText
+    }
+}

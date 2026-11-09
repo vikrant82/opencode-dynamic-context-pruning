@@ -23,13 +23,16 @@ import {
     createCommandExecuteHandler,
     createEventHandler,
     createSystemPromptHandler,
+    createToolExecuteAfterHandler,
 } from "../lib/hooks"
 import {
     adaptV2EventForServer,
+    applyModifiedToolResultText,
     applyWithPartsToV2Messages,
     convertV2MessagesToWithParts,
     createV2AdapterRuntime,
     createV2CompatClient,
+    extractToolResultText,
     filterContextToolsAndSkillsInPlugin,
     handleGenerateHook,
     handleSideGenerateHttpRequest,
@@ -373,8 +376,45 @@ export async function setupDcpServer(
         prompts,
     )
 
+    const toolExecuteAfterHandler = createToolExecuteAfterHandler(
+        compatClient,
+        store,
+        logger,
+        config,
+        hostPermissions,
+    )
+
     const eventHandler = createEventHandler(store, logger)
     const disposers: Array<() => Promise<void> | void> = []
+
+    if (typeof ctx.tool?.hook === "function") {
+        const afterHookReg = await ctx.tool.hook("execute.after", async (event: any) => {
+            const rawTool = String(event?.tool ?? "")
+            const sessionID = String(event?.sessionID ?? "")
+            const callID = String(event?.id ?? event?.callID ?? "")
+            if (!sessionID || !callID || !rawTool) return
+            const originalText = extractToolResultText(event.result)
+            const outputObj = {
+                output: originalText,
+                metadata: event.metadata,
+            }
+            await toolExecuteAfterHandler(
+                {
+                    tool: rawTool,
+                    sessionID,
+                    callID,
+                    args: event.input,
+                },
+                outputObj,
+            )
+            if (outputObj.output !== originalText) {
+                applyModifiedToolResultText(event.result, outputObj.output)
+            }
+        })
+        if (typeof afterHookReg?.dispose === "function") {
+            disposers.push(() => afterHookReg.dispose())
+        }
+    }
 
     // 0. Register official OpenCode 2.1.4 server -> TUI RPC toast channel (`rpc.opencode-dcp.toast`)
     if (typeof ctx.rpc?.register === "function") {

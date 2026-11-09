@@ -234,10 +234,12 @@ test("permission rejection prunes nothing and rearms only after reported growth"
     let outbound = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, outbound)
     assert.equal(outbound.length, 4)
+    assert.doesNotMatch((outbound[1].parts[2] as any).state.output, /DCP prune opportunity/)
     ;(f.messages[1].info as any).tokens.input = 160
     outbound = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, outbound)
-    assert.equal(outbound.length, 5)
+    assert.equal(outbound.length, 4)
+    assert.match((outbound[1].parts[2] as any).state.output, /DCP prune opportunity/)
 })
 
 test("nonpermission failures do not record a decline baseline", async () => {
@@ -540,7 +542,8 @@ test("nudge preview remains tied to its advertised explicit wildcard request, no
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
-    const text = (outbound.at(-1)!.parts[0] as any).text
+    assert.equal(outbound.length, 4)
+    const text = (outbound[1].parts[3] as any).state.output
     assert.match(text, /task \| 1 \|/)
     assert.match(text, /Use args "--older-than 1 --tools \* --reasoning"/)
     assert.match(
@@ -780,7 +783,7 @@ test("reported prompt totals exclude generation and honor compaction cutoff", ()
     assert.equal(reportedPrompt(state, f.messages), undefined)
 })
 
-test("nudge is a one-request tail addition with growth suppression and isolated sessions", async () => {
+test("nudge is delivered inside tool result, persists in that same tool result across later requests without moving, and disappears when pruned or compressed", async () => {
     const f = fixture()
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
@@ -789,17 +792,47 @@ test("nudge is a one-request tail addition with growth suppression and isolated 
         appendPruneNudge(state, f.config, f.logger, f.hostPermissions, first),
         appendPruneNudge(state, f.config, f.logger, f.hostPermissions, structuredClone(f.messages)),
     ])
-    assert.equal(first.length, 5)
+    assert.equal(first.length, 4)
     assert.equal(f.messages.length, 4)
-    assert.match((first.at(-1)!.parts[0] as any).text, /Native approval is required before pruning/)
+    assert.match(
+        (first[1].parts[2] as any).state.output,
+        /Native approval is required before pruning/,
+    )
+    // On a later request with a new tool call (below growthTokens), reminder stays in call1 and does not move to call2
     const next = structuredClone(f.messages)
+    next[3].parts.push({
+        type: "tool",
+        id: "part2",
+        callID: "call2",
+        tool: "grep",
+        state: {
+            status: "completed",
+            input: { pattern: "foo" },
+            output: "grep output",
+            time: { start: 3, end: 4 },
+        },
+    } as any)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, next)
     assert.equal(next.length, 4)
+    assert.match(
+        (next[1].parts[2] as any).state.output,
+        /Native approval is required before pruning/,
+    )
+    assert.doesNotMatch((next[3].parts[1] as any).state.output, /DCP prune opportunity/)
+    // When call1 is pruned, the reminder disappears with that tool output
+    state.prune.tools.set("call1", 100)
+    const prunedOutbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, prunedOutbound)
+    await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, prunedOutbound)
+    assert.equal((prunedOutbound[1].parts[2] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.doesNotMatch((prunedOutbound[1].parts[2] as any).state.output, /DCP prune opportunity/)
+
     const other = createSessionState()
     other.currentTurn = 2
     const isolated = structuredClone(f.messages)
     await appendPruneNudge(other, f.config, f.logger, f.hostPermissions, isolated)
-    assert.equal(isolated.length, 5)
+    assert.equal(isolated.length, 4)
+    assert.match((isolated[1].parts[2] as any).state.output, /DCP prune opportunity/)
 })
 
 test("strict threshold excludes equality and permits first notification above", async () => {
@@ -810,10 +843,12 @@ test("strict threshold excludes equality and permits first notification above", 
     const equal = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, equal)
     assert.equal(equal.length, 4)
+    assert.doesNotMatch((equal[1].parts[2] as any).state.output, /DCP prune opportunity/)
     ;(f.messages[1].info as any).tokens.input = 111
     const above = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, above)
-    assert.equal(above.length, 5)
+    assert.equal(above.length, 4)
+    assert.match((above[1].parts[2] as any).state.output, /DCP prune opportunity/)
 })
 
 test("approval baseline waits for a subsequent report rather than old prompt", async () => {
@@ -1059,8 +1094,8 @@ test("config prune.permission allow respects explicit ask and deny overrides and
         nudgeAllowF.hostPermissions,
         outboundAllow,
     )
-    assert.equal(outboundAllow.length, 5)
-    const allowNudgeText = (outboundAllow.at(-1)!.parts[0] as any).text
+    assert.equal(outboundAllow.length, 4)
+    const allowNudgeText = (outboundAllow[1].parts[2] as any).state.output
     assert.match(allowNudgeText, /load the dcp-pruning skill and use dcp_prune, not compress/)
     assert.match(
         allowNudgeText,
@@ -1083,8 +1118,8 @@ test("config prune.permission allow respects explicit ask and deny overrides and
         outboundAskOverride,
         [{ permission: "dcp_prune", pattern: "*", action: "ask" }],
     )
-    assert.equal(outboundAskOverride.length, 5)
-    const askNudgeText = (outboundAskOverride.at(-1)!.parts[0] as any).text
+    assert.equal(outboundAskOverride.length, 4)
+    const askNudgeText = (outboundAskOverride[1].parts[2] as any).state.output
     assert.match(askNudgeText, /load the dcp-pruning skill and use dcp_prune, not compress/)
     assert.match(
         askNudgeText,
@@ -1106,6 +1141,7 @@ test("config prune.permission allow respects explicit ask and deny overrides and
         outboundDeny,
     )
     assert.equal(outboundDeny.length, 4)
+    assert.doesNotMatch((outboundDeny[1].parts[2] as any).state.output, /DCP prune opportunity/)
 })
 
 test("config validates opt-in fields and accepts allow while rejecting invalid permissions and ratios", () => {
@@ -1248,7 +1284,7 @@ test("custom nudge selectors propose direct scoped pruning and optional preview"
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
-    const text = (outbound.at(-1)!.parts[0] as any).text
+    const text = (outbound[1].parts[2] as any).state.output
     assert.match(text, /Use args "--older-than 1 --tools read --reasoning"/)
     assert.match(text, /Use --dry-run only when a fresh estimate is needed/)
     assert.doesNotMatch(text, /args "all"|--tools \*/)
@@ -1261,7 +1297,7 @@ test("custom nudge age is retained without recommending broader all alias", asyn
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
-    const text = (outbound.at(-1)!.parts[0] as any).text
+    const text = (outbound[1].parts[2] as any).state.output
     assert.match(text, /Use args "--older-than 2 --tools \* --reasoning"/)
     assert.doesNotMatch(text, /args "all"/)
 })
@@ -1317,7 +1353,7 @@ test("default nudge distinguishes top-five alias from all wildcard groups", asyn
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(f.stateStore.get(f.id), f.config, f.logger, f.hostPermissions, outbound)
-    const text = (outbound.at(-1)!.parts[0] as any).text
+    const text = (outbound[1].parts[2] as any).state.output
     assert.match(text, /Use args "--older-than 1 --tools \* --reasoning"/)
     assert.match(
         text,
@@ -1439,7 +1475,7 @@ test("subagents cannot preview or execute pruning or receive nudges even when en
     assert.equal(state.pruneEpisode, undefined)
 })
 
-test("outbound hook appends opportunity only at tail and does not persist messages", async () => {
+test("outbound hook appends opportunity inside tool result and persists across later requests without mutating source messages", async () => {
     const f = fixture()
     ;(f.messages[0].info as any).model = { providerID: "test", modelID: "test" }
     ;(f.messages[2].info as any).model = { providerID: "test", modelID: "test" }
@@ -1456,12 +1492,14 @@ test("outbound hook appends opportunity only at tail and does not persist messag
     )
     const first = { messages: structuredClone(f.messages) }
     await handler({}, first)
-    assert.equal(first.messages.length, 5)
-    assert.match((first.messages.at(-1)!.parts[0] as any).text, /DCP prune opportunity/)
+    assert.equal(first.messages.length, 4)
+    assert.match((first.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
     assert.equal(f.messages.length, 4)
+    assert.doesNotMatch((f.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
     const second = { messages: structuredClone(f.messages) }
     await handler({}, second)
     assert.equal(second.messages.length, 4)
+    assert.match((second.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
     assert.equal(f.stateStore.get(f.id).prune.tools.size, 0)
 })
 
@@ -1521,14 +1559,17 @@ test("ignored nudge rearms at growth boundary but never repeats the same report"
     const below = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, below)
     assert.equal(below.length, 4)
+    assert.doesNotMatch((below[1].parts[2] as any).state.output, /Last reported prompt: 189 tokens/)
     ;(f.messages[1].info as any).tokens.input = 160
     const equal = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, equal)
-    assert.equal(equal.length, 5)
+    assert.equal(equal.length, 4)
+    assert.match((equal[1].parts[2] as any).state.output, /Last reported prompt: 190 tokens/)
     f.config.prune.nudge.growthTokens = 0
     const repeated = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, repeated)
     assert.equal(repeated.length, 4)
+    assert.equal(state.pruneEpisode?.delivered?.length, 2)
 })
 
 test("savings ratio permits equality but rejects a value above estimated ratio", async () => {
@@ -1541,10 +1582,12 @@ test("savings ratio permits equality but rejects a value above estimated ratio",
     const below = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, below)
     assert.equal(below.length, 4)
+    assert.doesNotMatch((below[1].parts[2] as any).state.output, /DCP prune opportunity/)
     f.config.prune.nudge.minSavingsRatio = 0.2
     const equal = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, equal)
-    assert.equal(equal.length, 5)
+    assert.equal(equal.length, 4)
+    assert.match((equal[1].parts[2] as any).state.output, /DCP prune opportunity/)
 })
 
 test("tool batches remain compatible with existing unprune refunds", async () => {

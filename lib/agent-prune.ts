@@ -12,7 +12,11 @@ import {
 } from "./state"
 import { isMessageCompacted } from "./state/utils"
 import { filterMessages } from "./messages/shape"
-import { createSyntheticUserMessage } from "./messages/utils"
+import {
+    appendReminderToToolPart,
+    findAnchorToolPart,
+    replayDeliveredToolReminders,
+} from "./messages/utils"
 import {
     getLastUserMessage,
     isPeerMessageEnvelopePart,
@@ -421,6 +425,9 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                 state.pruneEpisode = {
                     compaction: state.lastCompaction,
                     awaitingReportAfter: reportedPrompt(state, current)?.key ?? "",
+                    ...(state.pruneEpisode?.delivered?.length
+                        ? { delivered: state.pruneEpisode.delivered }
+                        : {}),
                 }
                 await saveSessionState(state, ctx.logger)
                 return `Pruned ${s.tools.length} tool outputs and ${s.reasoning.length} reasoning parts; effective next request.\n${description}`
@@ -431,8 +438,9 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
     })
 }
 
-/** Append an ephemeral outbound-tail opportunity once per growth episode.
- * Reserves suppression synchronously before persistence; pending approvals never overlap nudges.
+/** Deliver a prune opportunity reminder inside a main-session tool result once per growth episode.
+ * Once anchored to a tool call ID, the reminder persists in that tool output on subsequent requests
+ * and disappears only if that tool output is pruned or its message is compressed.
  */
 export async function appendPruneNudge(
     state: SessionState,
@@ -441,6 +449,7 @@ export async function appendPruneNudge(
     host: HostPermissionSnapshot,
     messages: WithParts[],
     sessionRules: PermissionRuleset = [],
+    preferredCallId?: string,
 ): Promise<void> {
     const n = config.prune?.nudge
     if (
@@ -464,6 +473,7 @@ export async function appendPruneNudge(
         (config.prune.permission !== "allow" && effectiveAction === "allow")
     )
         return
+    replayDeliveredToolReminders(state, messages, state.pruneEpisode?.delivered)
     const prompt = reportedPrompt(state, messages)
     if (!prompt || !user) return
     state.pruneEpisode ??= { compaction: state.lastCompaction }
@@ -495,6 +505,8 @@ export async function appendPruneNudge(
         skipSubagentsOutputs: false,
     })
     if (!s.tools.length || s.savings / prompt.tokens < n.minSavingsRatio) return
+    const anchor = findAnchorToolPart(state, messages, preferredCallId)
+    if (!anchor) return
     episode.baseline = prompt.tokens
     episode.notifiedReportKey = prompt.key
     const directArgs = `--older-than ${n.olderThan}${n.tools.length ? ` --tools ${n.tools.join(",")}` : ` --top-${s.groups.length}`} --reasoning`
@@ -507,7 +519,8 @@ export async function appendPruneNudge(
             ? "Autonomous pruning is enabled. Decide whether this substantial batch is no longer needed, then execute without asking the human for a separate go-ahead."
             : "Native approval is required before pruning; this opportunity does not grant approval. Unexposed host runtime allow rules can bypass native prompts. Do not assume approval."
     const text = `${describe(s, prompt)}\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress. Use args "${directArgs}" for all matching tool groups plus eligible reasoning.${alias} ${permissionGuidance} Use --dry-run only when a fresh estimate is needed; --indexes, --top-N or --tools can narrow the selection. Preserve content still needed for the active work. A pruning opportunity does not authorize manual compression.`
-    messages.push(createSyntheticUserMessage(user, text, `prune-opportunity:${prompt.key}`))
+    appendReminderToToolPart(anchor, text)
+    episode.delivered = [...(episode.delivered ?? []), { callID: anchor.callID, text }]
     await saveSessionState(state, logger)
 }
 

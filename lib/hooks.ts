@@ -56,6 +56,7 @@ import {
     appendDelegatedCompressNudge,
     markDelegatedCompressOutboundApplication,
 } from "./delegated-compress"
+import { isSelfProtectedDcpTool } from "./protected-patterns"
 import { countTokens } from "./token-utils"
 
 const INTERNAL_AGENT_SIGNATURES = [
@@ -572,6 +573,150 @@ export function createEventHandler(store: SessionStateStore, logger: Logger) {
             state.compressionTiming.startsByCallId.delete(
                 buildCompressionTimingKey(part.messageID, part.callID),
             )
+        }
+    }
+}
+
+export function createToolExecuteAfterHandler(
+    client: any,
+    store: SessionStateStore,
+    logger: Logger,
+    config: PluginConfig,
+    hostPermissions: HostPermissionSnapshot,
+) {
+    return async (
+        input: { tool: string; sessionID: string; callID: string; args?: unknown },
+        output: { output: string; metadata?: any },
+    ) => {
+        if (!config.enabled) {
+            return
+        }
+        if (
+            !input ||
+            typeof input.sessionID !== "string" ||
+            !input.sessionID ||
+            typeof input.callID !== "string" ||
+            !input.callID ||
+            typeof output?.output !== "string"
+        ) {
+            return
+        }
+        if (isSelfProtectedDcpTool(input.tool) || input.tool === "compress") {
+            return
+        }
+        if (!config.prune?.nudge?.enabled && !config.delegatedCompress?.nudge?.enabled) {
+            return
+        }
+
+        try {
+            const [messagesResponse, sessionResponse] = await Promise.all([
+                client.session.messages({ path: { id: input.sessionID } }),
+                client.session.get({ path: { id: input.sessionID } }),
+            ])
+            const messages = filterMessages(messagesResponse?.data || messagesResponse || [])
+            if (messages.length === 0) {
+                return
+            }
+
+            const state = await checkSession(
+                client,
+                store,
+                logger,
+                messages,
+                config.manualMode.enabled,
+            )
+            if (!state || state.isSubAgent) {
+                return
+            }
+
+            let targetToolPart: any = null
+            for (let i = messages.length - 1; i >= 0; i--) {
+                const msg = messages[i]
+                const parts = Array.isArray(msg?.parts) ? msg.parts : []
+                for (let j = parts.length - 1; j >= 0; j--) {
+                    const part = parts[j]
+                    if (part?.type === "tool" && part.callID === input.callID) {
+                        part.state = {
+                            status: "completed",
+                            input: (part.state as any)?.input ?? (input.args as any) ?? {},
+                            output: output.output,
+                            title: (part.state as any)?.title ?? input.tool,
+                            metadata: (part.state as any)?.metadata ?? {},
+                            time: (part.state as any)?.time ?? {
+                                start: Date.now(),
+                                end: Date.now(),
+                            },
+                        }
+                        targetToolPart = part
+                        break
+                    }
+                }
+                if (targetToolPart) break
+            }
+
+            if (!targetToolPart) {
+                const lastAssistant = messages.findLast((m) => m.info.role === "assistant")
+                if (lastAssistant) {
+                    targetToolPart = {
+                        id: `${lastAssistant.info.id}_tool_${input.callID}`,
+                        sessionID: input.sessionID,
+                        messageID: lastAssistant.info.id,
+                        type: "tool",
+                        callID: input.callID,
+                        tool: input.tool,
+                        state: {
+                            status: "completed",
+                            input: (input.args as any) ?? {},
+                            output: output.output,
+                            time: { start: Date.now(), end: Date.now() },
+                        },
+                    }
+                    lastAssistant.parts.push(targetToolPart)
+                }
+            }
+
+            if (!targetToolPart) {
+                return
+            }
+
+            syncCompressionBlocks(state, logger, messages)
+            syncToolCache(state, config, logger, messages)
+            buildToolIdList(state, messages)
+
+            const sessionRules = sessionResponse?.data?.permission ?? []
+            if (config.prune?.enabled) {
+                await appendPruneNudge(
+                    state,
+                    config,
+                    logger,
+                    hostPermissions,
+                    messages,
+                    sessionRules,
+                    input.callID,
+                )
+            }
+            if (config.delegatedCompress?.enabled) {
+                await appendDelegatedCompressNudge(
+                    state,
+                    config,
+                    logger,
+                    hostPermissions,
+                    messages,
+                    sessionRules,
+                    input.callID,
+                )
+            }
+
+            if (
+                targetToolPart.state?.status === "completed" &&
+                typeof targetToolPart.state.output === "string"
+            ) {
+                output.output = targetToolPart.state.output
+            }
+        } catch (error) {
+            logger.warn("Skipping DCP tool.execute.after reminder", {
+                error: String(error),
+            })
         }
     }
 }

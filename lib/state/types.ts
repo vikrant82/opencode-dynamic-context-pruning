@@ -186,6 +186,11 @@ export interface DelegatedCompressListing {
     rows: DelegatedCompressListingRow[]
 }
 
+export interface DeliveredToolReminder {
+    callID: string
+    text: string
+}
+
 export interface SessionState {
     pruneEpisode?: {
         baseline?: number
@@ -193,6 +198,7 @@ export interface SessionState {
         awaitingReportAfter?: string
         appliedHistoryIds?: string[]
         pending?: string
+        delivered?: DeliveredToolReminder[]
         compaction: number
     }
     delegatedCompressEpisode?: {
@@ -201,6 +207,7 @@ export interface SessionState {
         awaitingReportAfter?: string
         appliedHistoryIds?: string[]
         pending?: string
+        delivered?: DeliveredToolReminder[]
         compaction: number
     }
     delegatedCompressListing?: DelegatedCompressListing
