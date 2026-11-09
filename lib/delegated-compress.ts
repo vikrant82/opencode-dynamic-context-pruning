@@ -26,7 +26,7 @@ import {
     isPeerMessageEnvelopePart,
     splitPeerMessageEnvelope,
 } from "./messages/query"
-import { buildToolIdList, syncCompressionBlocks } from "./messages"
+import { syncCompressionBlocks } from "./messages"
 import { assignMessageRefs } from "./message-ids"
 import { parseIndexSpec } from "./commands/prune"
 import {
@@ -66,7 +66,6 @@ import {
     wrapCompressedSummary,
 } from "./compress/state"
 import { applyPendingCompressionDurations } from "./compress/timing"
-import { deduplicate, purgeErrors, staleTools } from "./strategies"
 import { sendCompressNotification } from "./ui/notification"
 import type { NotificationEntry } from "./compress/pipeline"
 import { buildSummaryBudgetExtension } from "./prompts/extensions/tool"
@@ -1043,10 +1042,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
             assignMessageRefs(state, messages)
             syncCompressionBlocks(state, ctx.logger, messages)
             syncToolCache(state, ctx.config, ctx.logger, messages)
-            buildToolIdList(state, messages)
-            deduplicate(state, ctx.logger, ctx.config, messages)
-            purgeErrors(state, ctx.logger, ctx.config, messages)
-            staleTools(state, ctx.logger, ctx.config, messages)
 
             if (parsed.mode === "topics") {
                 const { topics: localTopics, allTurns } = buildLocalTopics(state, messages, {
@@ -1298,10 +1293,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                 assignMessageRefs(state, currentMessages)
                 syncCompressionBlocks(state, ctx.logger, currentMessages)
                 syncToolCache(state, ctx.config, ctx.logger, currentMessages)
-                buildToolIdList(state, currentMessages)
-                deduplicate(state, ctx.logger, ctx.config, currentMessages)
-                purgeErrors(state, ctx.logger, ctx.config, currentMessages)
-                staleTools(state, ctx.logger, ctx.config, currentMessages)
                 const currentSearchContext = buildSearchContext(state, currentMessages)
 
                 const preparedSuccesses: Array<{

@@ -6,7 +6,6 @@ export { injectExtendedSubAgentResults } from "./inject/subagent-results"
 export { stripStaleMetadata } from "./reasoning-strip"
 export { buildPriorityMap } from "./priority"
 export {
-    buildToolIdList,
     stripDcpToolReminders,
     stripHallucinations,
     stripHallucinationsFromString,

@@ -180,7 +180,6 @@ test("top-N prune without a saved preview selects fresh ranked rows", async () =
 const handledCases: Array<{ arguments_: string; marker: string }> = [
     { arguments_: "context", marker: "__DCP_CONTEXT_HANDLED__" },
     { arguments_: "stats", marker: "__DCP_STATS_HANDLED__" },
-    { arguments_: "sweep", marker: "__DCP_SWEEP_HANDLED__" },
     { arguments_: "prune --older-than 5 --dry-run", marker: "__DCP_PRUNE_HANDLED__" },
     { arguments_: "unprune", marker: "__DCP_UNPRUNE_HANDLED__" },
     { arguments_: "manual", marker: "__DCP_MANUAL_HANDLED__" },

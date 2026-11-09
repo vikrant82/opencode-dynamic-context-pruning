@@ -4,7 +4,6 @@ import type { PluginConfig } from "./config"
 import { assignMessageRefs } from "./message-ids"
 import {
     buildPriorityMap,
-    buildToolIdList,
     injectCompressNudges,
     injectExtendedSubAgentResults,
     injectMessageIds,
@@ -36,7 +35,6 @@ import {
     handlePruneCommand,
     handleRecompressCommand,
     handleStatsCommand,
-    handleSweepCommand,
     handleUnpruneCommand,
 } from "./commands"
 import { type HostPermissionSnapshot } from "./host-permissions"
@@ -215,7 +213,6 @@ export function createChatMessageTransformHandler(
         assignMessageRefs(state, output.messages)
         syncCompressionBlocks(state, logger, output.messages)
         syncToolCache(state, config, logger, output.messages)
-        buildToolIdList(state, output.messages)
         const pruneApplicationMarked = markPruneOutboundApplication(state, output.messages)
         const compressApplicationMarked = markDelegatedCompressOutboundApplication(
             state,
@@ -348,15 +345,6 @@ export function createCommandExecuteHandler(
             if (subcommand === "stats") {
                 await handleStatsCommand(commandCtx)
                 throw new Error("__DCP_STATS_HANDLED__")
-            }
-
-            if (subcommand === "sweep") {
-                await handleSweepCommand({
-                    ...commandCtx,
-                    args: subArgs,
-                    workingDirectory,
-                })
-                throw new Error("__DCP_SWEEP_HANDLED__")
             }
 
             if (subcommand === "prune") {
@@ -652,7 +640,6 @@ export function createToolExecuteAfterHandler(
 
             syncCompressionBlocks(state, logger, messages)
             syncToolCache(state, config, logger, messages)
-            buildToolIdList(state, messages)
 
             const sessionRules = sessionResponse?.data?.permission ?? []
             if (config.prune?.enabled) {

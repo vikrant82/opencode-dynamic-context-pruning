@@ -7,53 +7,7 @@ import type {
 } from "./types"
 import { isIgnoredUserMessage, messageHasCompress } from "../messages/query"
 import { isMessageWithInfo } from "../messages/shape"
-import { countTokens, getTokenCalibrationScale } from "../token-utils"
-import { estimateToolPruneDelta } from "../messages/tool-pruning"
-import { commitToolPruneDelta } from "../prune-accounting"
-
-/**
- * Account default-only IDs already selected by a strategy or sweep. Synchronous
- * per-session mutation: estimate and commit without yielding. Preserve historical
- * zero-effect marks (including unavailable parts), but never charge cached sizes
- * or authorize whole arguments. Estimation errors propagate before that ID commits.
- */
-export function commitDefaultToolPrunes(
-    state: SessionState,
-    messages: WithParts[],
-    ids: string[],
-): number {
-    const scale = getTokenCalibrationScale(messages, state)
-    const parts = new Map(
-        messages
-            .filter((message) => !isMessageCompacted(state, message))
-            .flatMap((message) =>
-                message.parts
-                    .filter((part) => part.type === "tool")
-                    .map((part) => [part.callID, part] as const),
-            ),
-    )
-    let tokens = 0
-    for (const id of ids) {
-        if (state.prune.tools.has(id)) continue
-        const part = parts.get(id)
-        const current = {
-            defaultPruned: false,
-            argumentsPruned: state.prune.toolArguments.has(id),
-            explicitDefault: state.prune.explicitTools.has(id),
-            explicitArguments: state.prune.explicitToolArguments.has(id),
-        }
-        const target = { ...current, defaultPruned: true }
-        const delta = part ? estimateToolPruneDelta(part, current, target, scale) : undefined
-        if (delta?.defaultChanged) {
-            commitToolPruneDelta(state, id, delta, target)
-            tokens += delta.defaultTokens
-        } else {
-            state.prune.tools.set(id, 0)
-            state.prune.netToolIds.add(id)
-        }
-    }
-    return tokens
-}
+import { countTokens } from "../token-utils"
 
 export const isMessageCompacted = (state: SessionState, msg: WithParts): boolean => {
     if (!isMessageWithInfo(msg)) {

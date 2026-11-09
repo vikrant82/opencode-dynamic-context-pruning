@@ -4188,35 +4188,6 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.match(dryRunBashText, /\bshell \| 1 \|/)
         assert.match(dryRunBashText, /\bpatch \| 1 \|/)
 
-        // 6. Sweep respects `protectedTools: ["task"]` for `subagent` and `protectedFilePatterns` for `patch`:
-        await dcpCmd.execute({
-            sessionID: "ses_alias_2",
-            prompt: { text: "sweep 10" },
-            delivery: "steer",
-        })
-        const sweepState = res.store!.get("ses_alias_2")
-        assert.equal(
-            sweepState.prune.tools.has("call_sub_1"),
-            false,
-            "sweep must skip subagent when protectedTools includes task",
-        )
-        assert.equal(
-            sweepState.prune.tools.has("call_patch_1"),
-            false,
-            "sweep must skip patch when patchText touches a file matching protectedFilePatterns",
-        )
-        assert.equal(
-            sweepState.prune.tools.has("call_sh_1"),
-            true,
-            "sweep must prune unprotected shell call",
-        )
-        const sweepNotice = syntheticCalls.at(-1)?.text as string
-        assert.match(
-            sweepNotice,
-            /→ shell: Run test suite/,
-            "sweep notification must extract shell description/command and display tool name shell",
-        )
-
         await res.cleanup()
     })
 

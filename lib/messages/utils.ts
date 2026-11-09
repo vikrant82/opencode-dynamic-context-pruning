@@ -244,25 +244,6 @@ export const hasContent = (message: WithParts): boolean => {
     )
 }
 
-export function buildToolIdList(state: SessionState, messages: WithParts[]): string[] {
-    const toolIds: string[] = []
-    for (const msg of messages) {
-        if (isMessageCompacted(state, msg)) {
-            continue
-        }
-        const parts = Array.isArray(msg.parts) ? msg.parts : []
-        if (parts.length > 0) {
-            for (const part of parts) {
-                if (part.type === "tool" && part.callID && part.tool) {
-                    toolIds.push(part.callID)
-                }
-            }
-        }
-    }
-    state.toolIdList = toolIds
-    return toolIds
-}
-
 export const replaceBlockIdsWithBlocked = (text: string): string => {
     return text.replace(DCP_BLOCK_ID_TAG_REGEX, "$1BLOCKED$2")
 }

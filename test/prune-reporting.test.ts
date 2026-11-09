@@ -13,7 +13,6 @@ import {
 } from "./prune-helpers"
 import { countTokens } from "../lib/token-utils"
 import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
-import { handleSweepCommand } from "../lib/commands/sweep"
 import { buildStatsReport, formatStatsMessage } from "../lib/commands/stats"
 import {
     analyzeContextTokens,
@@ -21,9 +20,6 @@ import {
     formatContextMessage,
     groupToolSchemas,
 } from "../lib/commands/context"
-import { deduplicate } from "../lib/strategies/deduplication"
-import { purgeErrors } from "../lib/strategies/purge-errors"
-import { staleTools } from "../lib/strategies/stale-tools"
 import { createAgentPruneTool } from "../lib/agent-prune"
 import { SessionStateStore, type WithParts } from "../lib/state"
 import { saveSessionState, loadAllSessionStats } from "../lib/state/persistence"
@@ -46,7 +42,6 @@ function fixture(input: unknown = { giant: "retained ".repeat(1000) }, output = 
     ;(source.parts[0] as any).state.input = input
     source.parts.unshift({ type: "step-start" } as any)
     addTool(state, "old", "read", { turn: 1, tokenCount: 99999, parameters: input })
-    state.toolIdList = ["old"]
     const messages: WithParts[] = [
         {
             info: {
@@ -86,12 +81,10 @@ function fixture(input: unknown = { giant: "retained ".repeat(1000) }, output = 
     return { ctx, sent, source, expected }
 }
 
-test("manual, agent and sweep agree on net output-only estimates without retained-input inflation", async () => {
+test("manual and agent agree on net output-only estimates without retained-input inflation", async () => {
     const manual = fixture()
-    const swept = fixture()
     const agent = fixture()
     await handlePruneCommand(manual.ctx)
-    await handleSweepCommand({ ...swept.ctx, args: [] })
     agent.ctx.config.prune.enabled = true
     const store = new SessionStateStore()
     const tool = createAgentPruneTool({
@@ -120,11 +113,8 @@ test("manual, agent and sweep agree on net output-only estimates without retaine
     )
     assert.ok(manual.expected < 0)
     assert.equal(manual.ctx.state.stats.totalPruneTokens, manual.expected)
-    assert.equal(swept.ctx.state.stats.totalPruneTokens, manual.expected)
     assert.equal(store.get(agent.ctx.sessionId).stats.totalPruneTokens, manual.expected)
-    assert.equal(swept.ctx.state.prune.toolArguments.size, 0)
     assert.doesNotMatch(manual.sent.join("\n"), /additional arguments|argument contribution/)
-    assert.match(swept.sent.join("\n"), /Estimated net tool-payload reduction/)
 })
 
 test("arguments-only reports charge the actual remaining delta and omit skipped task counts", async () => {
@@ -189,116 +179,9 @@ test("arguments-only reports charge the actual remaining delta and omit skipped 
     assert.deepEqual(f.ctx.messages, source)
 })
 
-test("deduplication keeps its latest-ID selection while accounting only changed output", () => {
+test("compression, decompress and recompress preserve signed tool contributions", async () => {
     const f = fixture()
-    f.ctx.config.strategies.deduplication.enabled = true
-    addTool(f.ctx.state, "latest", "read", {
-        turn: 2,
-        parameters: { giant: "retained ".repeat(1000) },
-    })
-    f.ctx.state.toolIdList.push("latest")
-    deduplicate(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
-    assert.deepEqual([...f.ctx.state.prune.tools], [["old", f.expected]])
-    assert.equal(f.ctx.state.stats.totalPruneTokens, f.expected)
-    assert.equal(f.ctx.state.prune.toolArguments.size, 0)
-    deduplicate(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
-    assert.equal(f.ctx.state.stats.totalPruneTokens, f.expected)
-})
-
-test("stale strategy preserves threshold/status/protection and zero-effect marks", () => {
-    const f = fixture()
-    f.ctx.config.strategies.staleTools = { enabled: true, turns: 3, protectedTools: ["skill"] }
-    const extra = [
-        ["boundary", "bash", "completed", 17],
-        ["fresh", "bash", "completed", 18],
-        ["protected", "skill", "completed", 1],
-        ["running", "bash", "running", 1],
-        ["failed", "bash", "error", 1],
-        ["self", "dcp_prune", "completed", 1],
-        ["edit", "edit", "completed", 1],
-    ] as const
-    for (const [id, tool, status, turn] of extra) {
-        addTool(f.ctx.state, id, tool, { turn, status })
-        f.ctx.state.toolIdList.push(id)
-        f.ctx.messages.push(toolMessage(id, tool, "small", status))
-    }
-    staleTools(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
-    assert.deepEqual([...f.ctx.state.prune.tools.keys()], ["old", "boundary", "edit"])
-    assert.equal(f.ctx.state.prune.tools.get("edit"), 0)
-    assert.equal(f.ctx.state.prune.netToolIds.has("edit"), true)
-    assert.equal(f.ctx.state.prune.toolArguments.size, 0)
-    const outbound = structuredClone(f.ctx.messages)
-    prune(f.ctx.state, f.ctx.logger, f.ctx.config, outbound)
-    assert.equal((outbound.at(-1)!.parts[0] as any).state.output, "small")
-})
-
-test("purge errors estimates only string scrubs and retains error/nested inputs", () => {
-    const input = { text: "failure-input ".repeat(50), count: 42, nested: [false, "keep"] }
-    const f = fixture(input)
-    const part = f.source.parts[1] as any
-    part.state = { status: "error", input, error: "retained error ".repeat(100) }
-    f.ctx.state.toolParameters.get("old")!.status = "error"
-    f.ctx.config.strategies.purgeErrors = { enabled: true, turns: 3, protectedTools: [] }
-    const replacement = { ...input, text: "[input removed due to failed tool call]" }
-    const expected =
-        countTokens(JSON.stringify(input) + " " + part.state.error) -
-        countTokens(JSON.stringify(replacement) + " " + part.state.error)
-    purgeErrors(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
-    assert.equal(f.ctx.state.stats.totalPruneTokens, expected)
-    const outbound = structuredClone(f.ctx.messages)
-    prune(f.ctx.state, f.ctx.logger, f.ctx.config, outbound)
-    assert.deepEqual((outbound[1].parts[1] as any).state.input, replacement)
-    assert.equal((outbound[1].parts[1] as any).state.error, part.state.error)
-    assert.deepEqual(part.state.input, input)
-})
-
-test("sweep preserves running no-op marks without charging cache or removing arguments", async () => {
-    const f = fixture()
-    ;(f.source.parts[1] as any).state.status = "running"
-    f.ctx.state.toolParameters.get("old")!.status = "running"
-    await handleSweepCommand({ ...f.ctx, args: [] })
-    assert.deepEqual([...f.ctx.state.prune.tools], [["old", 0]])
-    assert.equal(f.ctx.state.stats.totalPruneTokens, 0)
-    assert.equal(f.ctx.state.prune.toolArguments.size, 0)
-})
-
-test("pending strategy deltas are not counted again by sweep or notification headers", async () => {
-    const f = fixture()
-    f.ctx.config.strategies.staleTools.enabled = true
-    staleTools(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
-    const notificationIds = takeUnnotifiedPrunedToolIds(
-        f.ctx.state,
-        prune(f.ctx.state, f.ctx.logger, f.ctx.config, structuredClone(f.ctx.messages)),
-    )
-    f.ctx.config.pruneNotification = "minimal"
-    await sendUnifiedNotification(
-        f.ctx.client,
-        f.ctx.logger,
-        f.ctx.config,
-        f.ctx.state,
-        f.ctx.sessionId,
-        notificationIds,
-        f.ctx.state.toolParameters,
-        undefined,
-        {},
-        "/tmp",
-    )
-    assert.match(f.sent.at(-1)!, new RegExp(`~${f.expected} tokens estimated reduction total`))
-    assert.equal(getSessionStatsSnapshot(f.ctx.state).netTokensSaved, f.expected)
-    assert.deepEqual(takeUnnotifiedPrunedToolIds(f.ctx.state, ["old"]), [])
-    addTool(f.ctx.state, "new", "bash", { turn: 1 })
-    f.ctx.messages.push(toolMessage("new", "bash", "small"))
-    const next = countTokens("{} small") - countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
-    await handleSweepCommand({ ...f.ctx, args: [] })
-    assert.equal(f.ctx.state.stats.totalPruneTokens, f.expected + next)
-    assert.equal(f.ctx.state.stats.pruneTokenCounter, 0)
-    assert.equal(f.ctx.state.prune.pendingToolTokens, 0)
-})
-
-test("compression, decompress and recompress preserve pending signed tool contributions", async () => {
-    const f = fixture()
-    f.ctx.config.strategies.staleTools.enabled = true
-    staleTools(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
+    await handlePruneCommand(f.ctx)
     const selection = {
         messageIds: ["current"],
         toolIds: [],
@@ -451,22 +334,6 @@ test("slash prune settles a pending non-tool residual once before flushing", asy
     await handlePruneCommand(f.ctx)
     assert.equal(f.ctx.state.stats.totalPruneTokens, 146)
     assert.equal(f.ctx.state.stats.toolDefaultPruneTokens, -14)
-    assert.equal(f.ctx.state.stats.pruneTokenCounter, 0)
-    assert.equal(f.ctx.state.prune.pendingToolTokens, 0)
-})
-
-test("slash settlement excludes already credited pending tool deltas", async () => {
-    const f = fixture()
-    f.ctx.config.strategies.staleTools.enabled = true
-    staleTools(f.ctx.state, f.ctx.logger, f.ctx.config, f.ctx.messages)
-    assert.equal(f.ctx.state.prune.pendingToolTokens, -14)
-    f.ctx.state.stats.totalPruneTokens = 100
-    f.ctx.state.stats.pruneTokenCounter += 60
-    addTool(f.ctx.state, "new", "bash", { turn: 1 })
-    f.ctx.messages.push(toolMessage("new", "bash", "small"))
-    await handlePruneCommand(f.ctx)
-    assert.equal(f.ctx.state.stats.totalPruneTokens, 146)
-    assert.equal(f.ctx.state.stats.toolDefaultPruneTokens, -28)
     assert.equal(f.ctx.state.stats.pruneTokenCounter, 0)
     assert.equal(f.ctx.state.prune.pendingToolTokens, 0)
 })

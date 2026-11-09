@@ -835,11 +835,8 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
     )
 })
 
-test("(a) multi-step flow: topics -> outbound chat transform with strategies enabled + new step-start -> --rows 1 succeeds", async () => {
+test("(a) multi-step flow: topics -> outbound chat transform + new step-start -> --rows 1 succeeds", async () => {
     const f = buildDelegatedFixture()
-    f.config.strategies.deduplication.enabled = true
-    f.config.strategies.purgeErrors.enabled = true
-    f.config.strategies.staleTools = { enabled: true, turns: 2, protectedTools: [] }
 
     // Step 1: Agent runs dcp_compress({ args: "topics" })
     const topicsOutput = await f.tool.execute({ args: "topics" }, f.toolCtx)
@@ -1045,7 +1042,7 @@ test("(f) unselected stale row does not block --rows on unchanged selected row",
     assert.match(result, /row #1 → b1/)
 })
 
-test("(g) dcp_prune all and automatic strategies do not prune dcp_compress outputs", async () => {
+test("(g) dcp_prune all and outbound prune do not prune dcp_compress outputs", async () => {
     const f = buildDelegatedFixture()
     f.config.prune.enabled = true
     f.config.prune.permission = "ask"

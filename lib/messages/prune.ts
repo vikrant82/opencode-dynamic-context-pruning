@@ -13,7 +13,6 @@ import {
     type PeerMessageEnvelopePart,
 } from "./query"
 import type { UserMessage } from "@opencode-ai/sdk/v2"
-import { deduplicate, purgeErrors, staleTools } from "../strategies"
 import { isSelfProtectedDcpTool } from "../protected-patterns"
 import { applyToolPruneEffects, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
 export {
@@ -35,13 +34,7 @@ export const prune = (
     config: PluginConfig,
     messages: WithParts[],
 ): string[] => {
-    // Run strategies to populate state.prune.tools before pruning
-    deduplicate(state, logger, config, messages)
-    purgeErrors(state, logger, config, messages)
-    staleTools(state, logger, config, messages)
-
     filterCompressedRanges(state, logger, config, messages)
-    // pruneFullTool(state, logger, messages)
     const prunedToolIds = pruneToolPayloads(state, messages)
     pruneReasoning(state, messages)
 
@@ -58,53 +51,6 @@ export function pruneReasoning(state: SessionState, messages: WithParts[]): void
         msg.parts = msg.parts.filter(
             (part) => part.type !== "reasoning" || !state.prune.reasoning.has((part as any).id),
         )
-    }
-}
-
-const pruneFullTool = (state: SessionState, logger: Logger, messages: WithParts[]): void => {
-    const messagesToRemove: string[] = []
-
-    for (const msg of messages) {
-        if (isMessageCompacted(state, msg)) {
-            continue
-        }
-
-        const parts = Array.isArray(msg.parts) ? msg.parts : []
-        const partsToRemove: string[] = []
-
-        for (const part of parts) {
-            if (part.type !== "tool") {
-                continue
-            }
-            if (isSelfProtectedDcpTool(part.tool)) continue
-
-            if (!state.prune.tools.has(part.callID)) {
-                continue
-            }
-            if (part.tool !== "edit" && part.tool !== "write") {
-                continue
-            }
-
-            partsToRemove.push(part.callID)
-        }
-
-        if (partsToRemove.length === 0) {
-            continue
-        }
-
-        msg.parts = parts.filter(
-            (part) => part.type !== "tool" || !partsToRemove.includes(part.callID),
-        )
-
-        if (msg.parts.length === 0) {
-            messagesToRemove.push(msg.info.id)
-        }
-    }
-
-    if (messagesToRemove.length > 0) {
-        const result = messages.filter((msg) => !messagesToRemove.includes(msg.info.id))
-        messages.length = 0
-        messages.push(...result)
     }
 }
 

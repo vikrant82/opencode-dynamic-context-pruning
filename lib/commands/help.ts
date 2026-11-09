@@ -37,10 +37,6 @@ const TOOL_COMMANDS: Record<string, [string, string]> = {
     ],
     decompress: ["/dcp decompress <bN>", "Restore a compressed block (e.g. /dcp decompress b1)"],
     recompress: ["/dcp recompress <bN>", "Re-apply a user-decompressed block"],
-    sweep: [
-        "/dcp sweep [count|--all]",
-        "Prune all tool outputs since the last user message (or last N tools)",
-    ],
     prune: [
         "/dcp prune --older-than <n> [--top-N] [--tools …] [--reasoning] [--tool-arguments] [skip flags] [--dry-run]",
         "Prune old tools; manual mode and all ignore ordinary protections (top-5 + reasoning for all) while all preserves task inputs and outputs even with --tool-arguments. In auto mode, use --top-5 to respect other protections. Arguments stay intact unless explicitly opted in; legacy question/error input scrubs are a separate default effect. Skip flags: --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs. Repeat desired argument/skip flags on apply; they do not restore earlier prunes. Answered [Peer message · ...] envelopes are indexed as peer_message (header preserved)",
@@ -56,7 +52,6 @@ function getVisibleCommands(state: SessionState, config: PluginConfig): [string,
         commands.push(TOOL_COMMANDS.topics)
         commands.push(TOOL_COMMANDS.decompress)
         commands.push(TOOL_COMMANDS.recompress)
-        commands.push(TOOL_COMMANDS.sweep)
         commands.push(TOOL_COMMANDS.prune)
         commands.push(TOOL_COMMANDS.unprune)
     }
