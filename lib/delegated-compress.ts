@@ -413,6 +413,7 @@ interface CandidateUnit {
 
 interface MergedRangePlan {
     label: string
+    labelIncludesTopic: boolean
     topic: string
     startMessageId: string
     endMessageId: string
@@ -457,11 +458,28 @@ function areUnitsContiguousInHistory(
     return true
 }
 
+function shortenTitle(title: string, maxChars: number): string {
+    const clean = (stripInjectedRefs(title) || "Conversation segment")
+        .replace(/\s+/g, " ")
+        .trim()
+    if (clean.length <= maxChars) return clean
+    const stem = clean
+        .slice(0, Math.max(1, maxChars - 3))
+        .replace(/\.+\s*$/, "")
+        .trimEnd()
+    return `${stem || clean.slice(0, Math.max(1, maxChars - 3))}...`
+}
+
 function formatMergedLabel(mode: "rows" | "older-than", units: CandidateUnit[]): string {
     if (mode === "rows") {
         const first = units[0]!.orderKey
         const last = units[units.length - 1]!.orderKey
-        return first === last ? `row #${first}` : `rows #${first}-${last}`
+        if (units.length === 1) {
+            return `row #${first}`
+        }
+        const perTitleMax = Math.max(12, Math.min(36, Math.floor(120 / units.length)))
+        const shortTitles = units.map((u) => shortenTitle(u.title, perTitleMax))
+        return `rows #${first}-${last} (${units.length} topics: ${shortTitles.join("; ")})`
     }
     if (units.length === 1) {
         return units[0]!.labelPart
@@ -470,15 +488,23 @@ function formatMergedLabel(mode: "rows" | "older-than", units: CandidateUnit[]):
 }
 
 function deriveMergedTopic(units: CandidateUnit[]): string {
-    const distinctTitles: string[] = []
+    if (units.length === 0) return "Delegated compression"
+    if (units.length === 1) {
+        return shortenTitle(units[0]!.title, 64)
+    }
+    const rawTitles: string[] = []
     for (const u of units) {
-        const clean = stripInjectedRefs(u.title)
-        if (clean && !distinctTitles.includes(clean)) {
-            distinctTitles.push(clean)
+        const clean = (stripInjectedRefs(u.title) || "Conversation segment")
+            .replace(/\s+/g, " ")
+            .trim()
+        if (clean && (rawTitles.length === 0 || rawTitles[rawTitles.length - 1] !== clean)) {
+            rawTitles.push(clean)
         }
     }
-    const joined = distinctTitles.slice(0, 2).join(" / ") || "Delegated compression"
-    return joined.length > 64 ? `${joined.slice(0, 61).trimEnd()}...` : joined
+    if (rawTitles.length === 0) return "Delegated compression"
+    if (rawTitles.length === 1) return shortenTitle(rawTitles[0]!, 64)
+    const perTitleMax = Math.max(12, Math.min(36, Math.floor(120 / rawTitles.length)))
+    return rawTitles.map((t) => shortenTitle(t, perTitleMax)).join("; ")
 }
 
 function buildMergedRangePlans(
@@ -537,6 +563,7 @@ function buildMergedRangePlans(
 
         return {
             label: formatMergedLabel(mode, group),
+            labelIncludesTopic: mode === "rows" && group.length > 1,
             topic: deriveMergedTopic(group),
             startMessageId: first.startMessageId,
             endMessageId: last.endMessageId,
@@ -922,10 +949,10 @@ function describeDryRun(plans: MergedRangePlan[], keep: string): string {
     return [
         "DCP delegated compress preview (dry-run)",
         `Keep hint: "${keep}"`,
-        ...plans.map(
-            (p, idx) =>
-                `${idx + 1}. ${p.label} ("${p.topic}") — ${p.messageCount} msgs, ~${p.beforeTokens} tokens`,
-        ),
+        ...plans.map((p, idx) => {
+            const rangeLabel = p.labelIncludesTopic ? p.label : `${p.label} ("${p.topic}")`
+            return `${idx + 1}. ${rangeLabel} — ${p.messageCount} msgs, ~${p.beforeTokens} tokens`
+        }),
         `Total selected: ${plans.length} range(s), ${totalMessages} msgs, ~${totalTokens} tokens (no side calls or changes applied).`,
     ].join("\n")
 }
@@ -1008,6 +1035,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
             if (parsed.mode === "topics") {
                 const { topics: localTopics, allTurns } = buildLocalTopics(state, messages, {
                     excludeRecentTurns: protectRecentTurns,
+                    unscaledTokens: true,
                 })
                 let topics = localTopics
                 let fallbackReason: string | undefined
@@ -1108,6 +1136,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
             } else {
                 const { allTurns } = buildLocalTopics(state, messages, {
                     excludeRecentTurns: protectRecentTurns,
+                    unscaledTokens: true,
                 })
                 const matchingTurns = allTurns.filter((t) => t.turnsAgo >= parsed.olderThan)
                 if (matchingTurns.length === 0) {
@@ -1496,6 +1525,7 @@ export function resolveStaleTopicCandidates(
     assignMessageRefs(state, messages)
     const { topics, allUncompressedTurns } = buildLocalTopics(state, messages, {
         excludeRecentTurns: protectRecentTurns,
+        unscaledTokens: true,
     })
 
     const recentFiles = new Set<string>()

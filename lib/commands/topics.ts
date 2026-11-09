@@ -313,7 +313,7 @@ export function groupIslandTurnsIntoTopics(turns: TurnEntry[]): CompressibleTopi
 export function buildLocalTopics(
     state: SessionState,
     messages: WithParts[],
-    options?: { excludeRecentTurns?: number },
+    options?: { excludeRecentTurns?: number; unscaledTokens?: boolean },
 ): {
     activeBlocks: Array<{
         block: CompressionBlock
@@ -325,7 +325,7 @@ export function buildLocalTopics(
     allUncompressedTurns: TurnEntry[]
     totalTurns: number
 } {
-    const scale = getTokenCalibrationScale(messages, state)
+    const scale = options?.unscaledTokens ? 1 : getTokenCalibrationScale(messages, state)
     const compressedMessageIds = new Set<string>()
     const activeBlocks: Array<{
         block: CompressionBlock

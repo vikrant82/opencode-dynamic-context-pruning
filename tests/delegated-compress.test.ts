@@ -6,6 +6,7 @@ import {
     createDelegatedCompressTool,
     parseDelegatedCompressArgs,
     appendDelegatedCompressNudge,
+    resolveStaleTopicCandidates,
 } from "../lib/delegated-compress"
 import { appendPruneNudge, createAgentPruneTool } from "../lib/agent-prune"
 import { createCompressRangeTool } from "../lib/compress/range"
@@ -20,6 +21,9 @@ import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { createChatMessageTransformHandler } from "../lib/hooks"
 import { PromptStore } from "../lib/prompts/store"
 import { handleDecompressCommand } from "../lib/commands/decompress"
+import { buildLocalTopics, handleCompressTopicsCommand } from "../lib/commands/topics"
+import { getTokenCalibrationScale, scaleTokenCount } from "../lib/token-utils"
+import { formatTokenCount } from "../lib/ui/utils"
 
 register(
     `data:text/javascript,${encodeURIComponent(`
@@ -462,7 +466,7 @@ test("adjacent rows merge into one range and --dry-run previews without side cal
     assert.match(dryRunResult, /DCP delegated compress preview \(dry-run\)/)
     assert.match(
         dryRunResult,
-        /1\. rows #1-2 \("Investigate auth login failure in token flow \/ Fix Stripe bil\.\.\."\) — 4 msgs/,
+        /1\. rows #1-2 \(2 topics: Investigate auth login failure in\.\.\.; Fix Stripe billing webhook retry\.\.\.\) — 4 msgs/,
     )
     assert.match(dryRunResult, /Total selected: 1 range\(s\), 4 msgs/)
 })
@@ -630,7 +634,10 @@ test("partial failure and freeze mismatch skip affected ranges while applying va
         { args: '--rows 1,2 --keep "preserve both"' },
         f.toolCtx,
     )
-    assert.match(freezeResult, /rows #1-2 → skipped \(stale: messages changed during summarization\)/)
+    assert.match(
+        freezeResult,
+        /rows #1-2 \(2 topics: Investigate auth login failure in\.\.\.; Fix Stripe billing webhook retry\.\.\.\) → skipped \(stale: messages changed during summarization\)/,
+    )
     assert.match(freezeResult, /0 compressed, 1 failed\/skipped/)
 })
 
@@ -1012,4 +1019,202 @@ test("(g) dcp_prune all and automatic strategies do not prune dcp_compress outpu
     const outbound = structuredClone(f.messages)
     prune(state, f.logger, f.config, outbound)
     assert.equal((outbound[1]!.parts[1] as any).state.output, originalDcOutput)
+})
+
+test("calibrated model (scale != 1): topics row token sum == dry-run == applied compressedTokens == decompress, merged 4-row label & block.topic name all rows, nudge uses unscaled basis, and /dcp-compress topics keeps scaled numbers", async () => {
+    const f = buildDelegatedFixture()
+    // Add a 6th turn so turns 1..4 are 4 compressible topic rows (turns 5..6 protected with protectRecentTurns = 2)
+    f.messages = [
+        ...makeTurnMessages(f.id, 1, {
+            userText: "Quick feedback from dcp migration on session state",
+            assistantText: "Reviewed migration path in src/auth.ts.",
+            toolName: "read",
+            filePath: "src/auth.ts",
+        }),
+        ...makeTurnMessages(f.id, 2, {
+            userText: "Fix Stripe billing webhook retry idempotency",
+            assistantText: "Updated webhook handler in src/billing.ts.",
+            toolName: "bash",
+            filePath: "src/billing.ts",
+        }),
+        ...makeTurnMessages(f.id, 3, {
+            userText: "Add composite index to database migrations table",
+            assistantText: "Added index in src/db.ts.",
+            toolName: "grep",
+            filePath: "src/db.ts",
+        }),
+        ...makeTurnMessages(f.id, 4, {
+            userText: "Audit Redis cache eviction policy and TTL bounds",
+            assistantText: "Verified Redis eviction settings in src/cache.ts.",
+            toolName: "glob",
+            filePath: "src/cache.ts",
+        }),
+        ...makeTurnMessages(f.id, 5, {
+            userText: "Update button padding in UI",
+            assistantText: "Adjusted button padding in src/ui.tsx.",
+            toolName: "edit",
+            filePath: "src/ui.tsx",
+        }),
+        ...makeTurnMessages(f.id, 6, {
+            userText: "Run final checks on UI",
+            assistantText: "Running checks now.",
+            inputTokens: 120000,
+        }),
+    ]
+
+    // 1. Run dcp_compress({ args: "topics" }) and verify calibration scale != 1 (claude-sonnet-4-5 -> 1.5)
+    const topicsOutput = await f.tool.execute({ args: "topics" }, { ...f.toolCtx, messageID: "a_6" })
+    const state = f.stateStore.get(f.id)!
+    const calibrationScale = getTokenCalibrationScale(f.messages, state)
+    assert.equal(calibrationScale, 1.5)
+
+    const listing = state.delegatedCompressListing!
+    assert.equal(listing.rows.length, 4)
+
+    // Extract token numbers printed in `topics` output for rows #1-4
+    const printedRowTokens = [1, 2, 3, 4].map((rowNum) => {
+        const re = new RegExp(`#${rowNum} .+ — 2 msgs, ~(\\d+) tokens`)
+        const m = topicsOutput.match(re)
+        assert.ok(m, `expected row #${rowNum} token count in topics output`)
+        return Number.parseInt(m[1]!, 10)
+    })
+    assert.deepEqual(
+        printedRowTokens,
+        listing.rows.map((r) => r.remainingTokens),
+    )
+    const listingSum = printedRowTokens.reduce((a, b) => a + b, 0)
+
+    // Verify `/dcp-compress topics` command still uses the scaled (1.5x) numbers
+    const { topics: defaultScaledTopics } = buildLocalTopics(state, f.messages)
+    for (let i = 0; i < 4; i++) {
+        assert.equal(
+            defaultScaledTopics[i]!.remainingTokens,
+            listing.rows[i]!.messageIds.reduce((sum, msgId) => {
+                const msg = f.messages.find((m) => m.info.id === msgId)!
+                const unscaledMsg = buildLocalTopics(state, [msg], { unscaledTokens: true }).allUncompressedTurns[0]?.remainingTokens ?? 0
+                return sum + scaleTokenCount(unscaledMsg, calibrationScale)
+            }, 0),
+        )
+        assert.ok(defaultScaledTopics[i]!.remainingTokens > listing.rows[i]!.remainingTokens)
+    }
+    const topicsCommandSent: string[] = []
+    await handleCompressTopicsCommand({
+        client: {
+            session: {
+                prompt: async (req: any) => {
+                    topicsCommandSent.push(req?.body?.parts?.[0]?.text ?? "")
+                    return {}
+                },
+            },
+        },
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: [],
+    })
+    const commandReport = topicsCommandSent.join("\n")
+    assert.ok(
+        commandReport.includes(
+            `#1  m0001..m0002  (~${formatTokenCount(defaultScaledTopics[0]!.remainingTokens)} remaining`,
+        ),
+    )
+
+    // 2. Verify resolveStaleTopicCandidates and appendDelegatedCompressNudge use the unscaled basis
+    f.config.delegatedCompress.nudge.enabled = true
+    f.config.delegatedCompress.nudge.contextThreshold = 100000
+    f.config.delegatedCompress.nudge.staleTurns = 2
+    const stale = resolveStaleTopicCandidates(state, f.config, f.messages)
+    assert.equal(stale.candidates.length, 4)
+    assert.equal(stale.totalTokens, listingSum)
+
+    // Setting minStaleTokens above unscaled listingSum (but below 1.5x scaled sum) must NOT trigger nudge
+    f.config.delegatedCompress.nudge.minStaleTokens = listingSum + 10
+    const outboundBlocked = structuredClone(f.messages)
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        outboundBlocked,
+    )
+    assert.equal(outboundBlocked.at(-1)!.info.id, "a_6")
+
+    // Setting minStaleTokens to exact unscaled listingSum triggers nudge with ~<listingSum> tokens
+    f.config.delegatedCompress.nudge.minStaleTokens = listingSum
+    const outboundNudged = structuredClone(f.messages)
+    await appendDelegatedCompressNudge(
+        state,
+        f.config,
+        f.logger,
+        f.hostPermissions,
+        outboundNudged,
+    )
+    assert.match(
+        (outboundNudged.at(-1)!.parts[0] as any).text,
+        new RegExp(`DCP delegated-compress opportunity: 4 stale topic\\(s\\) \\(~${listingSum} tokens`),
+    )
+
+    // 3. Run --rows 1-4 --dry-run: verify token sum matches listingSum and merged label names all 4 row titles
+    const expectedMergedLabel =
+        "rows #1-4 (4 topics: Quick feedback from dcp mig...; Fix Stripe billing webhook...; Add composite index to data...; Audit Redis cache eviction...)"
+    const dryRunOut = await f.tool.execute(
+        { args: '--rows 1-4 --keep "preserve migration, billing, db, and redis" --dry-run' },
+        { ...f.toolCtx, messageID: "a_6" },
+    )
+    assert.ok(
+        dryRunOut.includes(`1. ${expectedMergedLabel} — 8 msgs, ~${listingSum} tokens`),
+        `unexpected dryRunOut:\n${dryRunOut}`,
+    )
+    assert.ok(
+        dryRunOut.includes(`Total selected: 1 range(s), 8 msgs, ~${listingSum} tokens`),
+    )
+
+    // 4. Run --rows 1-4 apply: verify applied report line has the merged label and exact unscaled compressedTokens
+    f.setSideHandler(async () => "Merged summary of auth migration, billing, db index, and redis cache.")
+    const applyOut = await f.tool.execute(
+        { args: '--rows 1-4 --keep "preserve migration, billing, db, and redis"' },
+        { ...f.toolCtx, messageID: "a_6" },
+    )
+    const block1 = state.prune.messages.blocksById.get(1)!
+    assert.ok(block1?.active)
+    assert.equal(block1.compressedTokens, listingSum)
+    assert.ok(
+        applyOut.includes(
+            `${expectedMergedLabel} → b1, ~${listingSum} → ~${block1.summaryTokens} tokens`,
+        ),
+        `unexpected applyOut:\n${applyOut}`,
+    )
+
+    // Verify block.topic represents all 4 merged topics (and /dcp decompress displays it + same token basis)
+    const expectedBlockTopic =
+        "Quick feedback from dcp mig...; Fix Stripe billing webhook...; Add composite index to data...; Audit Redis cache eviction..."
+    assert.equal(block1.topic, expectedBlockTopic)
+
+    const decompressListSent: string[] = []
+    await handleDecompressCommand({
+        client: {
+            session: {
+                prompt: async (req: any) => {
+                    decompressListSent.push(req?.body?.parts?.[0]?.text ?? "")
+                    return {}
+                },
+            },
+        },
+        state,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: [],
+    })
+    const decompressListText = decompressListSent.join("\n")
+    assert.ok(
+        decompressListText.includes(`1 (${formatTokenCount(listingSum)})`),
+        `expected decompress list to show ${formatTokenCount(listingSum)}:\n${decompressListText}`,
+    )
+    assert.ok(
+        decompressListText.includes(`Compression #1 - ${expectedBlockTopic}`),
+        `expected decompress list to show merged block topic:\n${decompressListText}`,
+    )
 })
