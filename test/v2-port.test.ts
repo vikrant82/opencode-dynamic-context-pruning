@@ -5178,6 +5178,221 @@ describe("07-opencode-dcp v2 port seams", () => {
             "must rewrite compatible /responses request model from gpt-5.5 to gpt-6-luna",
         )
     })
+
+    it("hydrates assistant token usage from ctx.session.context in context hook so reportedPrompt-driven prune reminder fires above contextThreshold", async () => {
+        let contextHook: ((input: any) => Promise<void>) | undefined
+        const largeReadOutput = "stale file content line for pruning estimate\n".repeat(400)
+
+        const sessionMessages: any[] = [
+            {
+                id: "msg_hyd_u1",
+                type: "user",
+                time: { created: 100 },
+                text: "Read the large file first.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_hyd_a1",
+                type: "assistant",
+                time: { created: 110, completed: 120 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                tokens: {
+                    input: 4,
+                    output: 120,
+                    reasoning: 50,
+                    cache: {
+                        read: 244714,
+                        write: 459,
+                    },
+                },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_hyd_read_1",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "/repo/large.ts" },
+                            output: largeReadOutput,
+                            time: { created: 111, completed: 115 },
+                        },
+                    },
+                    {
+                        type: "text",
+                        text: "Read large.ts.",
+                    },
+                ],
+            },
+            {
+                id: "msg_hyd_u2",
+                type: "user",
+                time: { created: 200 },
+                text: "Continue to the next step.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+            {
+                id: "msg_hyd_a2",
+                type: "assistant",
+                time: { created: 210, completed: 220 },
+                agent: "build",
+                model: { providerID: "github-copilot", id: "claude-opus-5.5" },
+                tokens: {
+                    input: 4,
+                    output: 120,
+                    reasoning: 50,
+                    cache: {
+                        read: 244714,
+                        write: 459,
+                    },
+                },
+                content: [
+                    {
+                        type: "text",
+                        text: "Checked step 2.",
+                    },
+                ],
+            },
+            {
+                id: "msg_hyd_u3",
+                type: "user",
+                time: { created: 300 },
+                text: "Proceed with step 3.",
+                files: [],
+                agents: [],
+                skills: [],
+            },
+        ]
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, fn: any) => {
+                        if (name === "context") contextHook = fn
+                        return { dispose: async () => {} }
+                    },
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async () => sessionMessages,
+                    todo: async () => [],
+                    prompt: async () => ({ messageID: "msg_p" }),
+                    synthetic: async () => ({ messageID: "msg_s" }),
+                    generate: async () => ({ text: "" }),
+                    abort: async () => {},
+                },
+            }),
+            {
+                configOverride: {
+                    turnProtection: {
+                        enabled: false,
+                        turns: 0,
+                    },
+                    prune: {
+                        enabled: true,
+                        permission: "ask",
+                        showPrune: true,
+                        protectedTools: [],
+                        nudge: {
+                            enabled: true,
+                            contextThreshold: 200000,
+                            minSavingsRatio: 0.001,
+                            growthTokens: 50000,
+                            olderThan: 1,
+                            tools: ["*"],
+                        },
+                    } as any,
+                },
+                hostPermissionsOverride: {
+                    global: { dcp_prune: "ask" },
+                    agents: {},
+                },
+            },
+        )
+
+        assert.ok(contextHook, "expected context hook to be registered")
+
+        // Lowered @opencode/ai Message[] passed to context hook carry NO tokens field
+        const contextInput = {
+            sessionID: "ses_hydrate_tokens",
+            agent: "build",
+            model: {
+                providerID: "github-copilot",
+                id: "claude-opus-5.5",
+                limit: { context: 250000 },
+            },
+            system: [{ type: "text", text: "Base system prompt" }],
+            tools: {},
+            messages: [
+                {
+                    id: "msg_hyd_u1",
+                    role: "user",
+                    content: [{ type: "text", text: "Read the large file first." }],
+                },
+                {
+                    id: "msg_hyd_a1",
+                    role: "assistant",
+                    content: [
+                        {
+                            type: "tool-call",
+                            id: "call_hyd_read_1",
+                            name: "read",
+                            input: { filePath: "/repo/large.ts" },
+                        },
+                        {
+                            type: "text",
+                            text: "Read large.ts.",
+                        },
+                    ],
+                },
+                {
+                    id: "msg_hyd_a1_tools",
+                    role: "tool",
+                    content: [
+                        {
+                            type: "tool-result",
+                            id: "call_hyd_read_1",
+                            name: "read",
+                            result: { type: "text", value: largeReadOutput },
+                        },
+                    ],
+                },
+                {
+                    id: "msg_hyd_u2",
+                    role: "user",
+                    content: [{ type: "text", text: "Continue to the next step." }],
+                },
+                {
+                    id: "msg_hyd_a2",
+                    role: "assistant",
+                    content: [{ type: "text", text: "Checked step 2." }],
+                },
+                {
+                    id: "msg_hyd_u3",
+                    role: "user",
+                    content: [{ type: "text", text: "Proceed with step 3." }],
+                },
+            ],
+        }
+
+        await contextHook!(contextInput)
+
+        const allSerialized = JSON.stringify(contextInput.messages)
+        assert.match(
+            allSerialized,
+            /DCP prune opportunity \(dry-run\)/,
+            "expected prune opportunity reminder to fire when ctx.session.context has assistant tokens > 200000",
+        )
+        assert.match(allSerialized, /Last reported prompt: 245177 tokens/)
+
+        await res.cleanup()
+    })
 })
 
 

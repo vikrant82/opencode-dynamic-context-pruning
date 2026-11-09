@@ -439,6 +439,16 @@ export async function setupDcpServer(
                             modelID?: string
                             agent?: string
                             variant?: string
+                            tokens?: {
+                                total?: number
+                                input: number
+                                output: number
+                                reasoning: number
+                                cache: {
+                                    read: number
+                                    write: number
+                                }
+                            }
                         }
                     >()
                     const sessionToolStateByCallId = new Map<
@@ -459,6 +469,7 @@ export async function setupDcpServer(
                                           modelID: sm.info.modelID,
                                           agent: sm.info.agent,
                                           variant: sm.info.variant,
+                                          tokens: sm.info.tokens,
                                       }
                                     : {}),
                             })
@@ -502,6 +513,20 @@ export async function setupDcpServer(
                                 }
                                 if (msgTime.variant !== undefined) {
                                     wm.info.variant = msgTime.variant
+                                }
+                                if (msgTime.tokens !== undefined) {
+                                    wm.info.tokens = {
+                                        ...msgTime.tokens,
+                                        cache: { ...msgTime.tokens.cache },
+                                    }
+                                    for (const wp of wm.parts) {
+                                        if (wp.type === "step-finish") {
+                                            wp.tokens = {
+                                                ...msgTime.tokens,
+                                                cache: { ...msgTime.tokens.cache },
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
