@@ -17,7 +17,7 @@ import { countTokens } from "../lib/token-utils"
 import { register } from "node:module"
 import { createChatMessageTransformHandler, createToolExecuteAfterHandler } from "../lib/hooks"
 import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
-import { buildStatsReport } from "../lib/commands/stats"
+import { handleStatsCommand } from "../lib/commands/stats"
 import { fakeClient } from "./prune-helpers"
 
 // Match the existing config integration tests: load the library's published ESM source.
@@ -1956,8 +1956,195 @@ test("older duplicate loads of protected skills are pruned while the latest load
     assert.deepEqual((outbound[1].parts[5] as any).state.input, { name: "speckit-retro" })
 })
 
+test("compressed older protected skill load does not steal protection from the latest active load", async () => {
+    const f = fixture()
+    ;(f.config.prune as any).protectedSkills = ["speckit-*"]
+    f.messages = [
+        {
+            info: {
+                id: "user1",
+                sessionID: f.id,
+                role: "user",
+                agent: "build",
+                time: { created: 1 },
+            },
+            parts: [{ type: "text", text: "first turn" }],
+        } as any,
+        {
+            info: {
+                id: "assistant_compressed",
+                sessionID: f.id,
+                role: "assistant",
+                time: { created: 2 },
+            },
+            parts: [
+                { type: "step-start" },
+                {
+                    type: "tool",
+                    id: "part_compressed_dcp",
+                    callID: "call_compressed_dcp",
+                    tool: "skill",
+                    state: {
+                        status: "completed",
+                        input: { id: "dcp-pruning" },
+                        output: "compressed dcp-pruning load ".repeat(80),
+                        time: { start: 1, end: 2 },
+                    },
+                },
+                {
+                    type: "tool",
+                    id: "part_compressed_spec",
+                    callID: "call_compressed_spec",
+                    tool: "skill",
+                    state: {
+                        status: "completed",
+                        input: { name: "speckit-retro" },
+                        output: "compressed speckit-retro load ".repeat(80),
+                        time: { start: 1, end: 2 },
+                    },
+                },
+            ],
+        } as any,
+        {
+            info: {
+                id: "user2",
+                sessionID: f.id,
+                role: "user",
+                agent: "build",
+                time: { created: 3 },
+            },
+            parts: [{ type: "text", text: "second turn" }],
+        } as any,
+        {
+            info: {
+                id: "assistant_active",
+                sessionID: f.id,
+                role: "assistant",
+                time: { created: 4 },
+                tokens: {
+                    input: 110,
+                    output: 10,
+                    reasoning: 0,
+                    cache: { read: 20, write: 10 },
+                },
+            },
+            parts: [
+                { type: "step-start" },
+                {
+                    type: "tool",
+                    id: "part_active_read",
+                    callID: "call_active_read",
+                    tool: "read",
+                    state: {
+                        status: "completed",
+                        input: { filePath: "/tmp/file.txt" },
+                        output: "file output ".repeat(120),
+                        time: { start: 3, end: 4 },
+                    },
+                },
+                {
+                    type: "tool",
+                    id: "part_active_dcp",
+                    callID: "call_active_dcp",
+                    tool: "skill",
+                    state: {
+                        status: "completed",
+                        input: { id: "dcp-pruning" },
+                        output: "active dcp-pruning load ".repeat(80),
+                        time: { start: 3, end: 4 },
+                    },
+                },
+                {
+                    type: "tool",
+                    id: "part_active_spec",
+                    callID: "call_active_spec",
+                    tool: "skill",
+                    state: {
+                        status: "completed",
+                        input: { name: "speckit-retro" },
+                        output: "active speckit-retro load ".repeat(80),
+                        time: { start: 3, end: 4 },
+                    },
+                },
+            ],
+        } as any,
+        {
+            info: {
+                id: "user3",
+                sessionID: f.id,
+                role: "user",
+                agent: "build",
+                time: { created: 5 },
+            },
+            parts: [{ type: "text", text: "third turn" }],
+        } as any,
+        {
+            info: {
+                id: "assistant_current",
+                sessionID: f.id,
+                role: "assistant",
+                time: { created: 6 },
+            },
+            parts: [{ type: "step-start" }],
+        } as any,
+    ]
+
+    // Initialize session state and mark assistant_compressed as inside an active compression block
+    await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    state.prune.messages.byMessageId.set("assistant_compressed", {
+        tokenCount: 500,
+        allBlockIds: [1],
+        activeBlockIds: [1],
+    })
+
+    const sent: string[] = []
+    await handlePruneCommand({
+        client: fakeClient(sent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["all", "--tool-arguments"],
+        workingDirectory: "/tmp",
+    })
+    assert.deepEqual([...state.prune.tools.keys()], ["call_active_read"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_active_read"])
+
+    await handleUnpruneCommand({
+        client: fakeClient(sent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["--all"],
+    })
+
+    await f.tool.execute({ args: "all --tool-arguments" }, f.toolCtx)
+    assert.deepEqual([...state.prune.tools.keys()], ["call_active_read"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_active_read"])
+
+    // Even if marks were present for active protected loads, outbound prune() after filterCompressedRanges keeps them
+    state.prune.tools.set("call_active_dcp", 200)
+    state.prune.toolArguments.set("call_active_dcp", 50)
+    state.prune.tools.set("call_active_spec", 200)
+    state.prune.toolArguments.set("call_active_spec", 50)
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    const activeMsg = outbound.find((m) => m.info.id === "assistant_active")!
+    assert.equal((activeMsg.parts[1] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.deepEqual((activeMsg.parts[1] as any).state.input, {})
+    assert.equal((activeMsg.parts[2] as any).state.output, "active dcp-pruning load ".repeat(80))
+    assert.deepEqual((activeMsg.parts[2] as any).state.input, { id: "dcp-pruning" })
+    assert.equal((activeMsg.parts[3] as any).state.output, "active speckit-retro load ".repeat(80))
+    assert.deepEqual((activeMsg.parts[3] as any).state.input, { name: "speckit-retro" })
+})
+
 test("prune estimates, dry-run tables, opportunity reminders, and /dcp stats exclude protected skill loads", async () => {
     const f = fixture()
+    ;(f.config.prune as any).protectedSkills = ["speckit-*"]
     const readPart = f.messages[1].parts[2] as any
     const expectedReadSavings =
         countTokens(`${readPart.state.input.giant} ${readPart.state.output}`) -
@@ -1970,7 +2157,7 @@ test("prune estimates, dry-run tables, opportunity reminders, and /dcp stats exc
         tool: "skill",
         state: {
             status: "completed",
-            input: { id: "dcp-pruning" },
+            input: { id: "speckit-retro" },
             output: "huge protected skill body ".repeat(400),
             time: { start: 1, end: 2 },
         },
@@ -2012,7 +2199,21 @@ test("prune estimates, dry-run tables, opportunity reminders, and /dcp stats exc
     assert.doesNotMatch(anchorOut, /\d+\s+skill\s+\|/)
 
     await f.tool.execute({ args: "--tools *" }, f.toolCtx)
-    const stats = await buildStatsReport(state, f.logger)
-    assert.equal(stats.sessionTools, 1)
-    assert.equal(stats.sessionTokens, expectedReadSavings)
+    // Even if a pre-existing mark exists for the configured protected skill, /dcp stats excludes it via config + messages
+    state.prune.tools.set("call_prot_skill", 500)
+    state.prune.toolArguments.set("call_prot_skill", 50)
+    await handleStatsCommand({
+        client: fakeClient(sent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+    })
+    const statsOut = sent.at(-1) ?? ""
+    assert.match(statsOut, /Tools:\s+1\b/)
+    assert.match(
+        statsOut,
+        new RegExp(`Mixed reduction\\|summaries: ~${expectedReadSavings} tokens \\| ~0 tokens`),
+    )
 })

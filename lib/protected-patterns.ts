@@ -168,49 +168,52 @@ export function collectProtectedSkillCallIds(
     const patterns = config?.prune?.protectedSkills ?? []
     const latestBySkill = new Map<string, string>()
     const latestCompletedBySkill = new Set<string>()
-    const seenCallIds = new Set<string>()
 
-    for (const msg of messages) {
-        if (
-            msg?.info?.time?.created !== undefined &&
-            msg.info.time.created < state.lastCompaction
-        ) {
-            continue
-        }
-        const pruneEntry = msg?.info?.id
-            ? state.prune?.messages?.byMessageId?.get(msg.info.id)
-            : undefined
-        if (pruneEntry && pruneEntry.activeBlockIds.length > 0) {
-            continue
-        }
-        const parts = Array.isArray(msg?.parts) ? msg.parts : []
-        for (const part of parts) {
-            if (!part || part.type !== "tool" || typeof part.callID !== "string" || !part.callID) {
+    if (messages.length > 0) {
+        for (const msg of messages) {
+            if (
+                msg?.info?.time?.created !== undefined &&
+                msg.info.time.created < state.lastCompaction
+            ) {
                 continue
             }
-            seenCallIds.add(part.callID)
-            if (part.tool !== "skill") continue
-            const cached = state.toolParameters?.get(part.callID)
-            const status = part.state?.status ?? cached?.status
-            if (status !== "completed" && status !== "error") continue
-            const skillName = resolveProtectedSkillName(
-                part.state?.input,
-                cached?.parameters,
-                patterns,
-            )
-            if (!skillName) continue
-            if (status === "completed" || !latestCompletedBySkill.has(skillName)) {
-                latestBySkill.set(skillName, part.callID)
-                if (status === "completed") {
-                    latestCompletedBySkill.add(skillName)
+            const pruneEntry = msg?.info?.id
+                ? state.prune?.messages?.byMessageId?.get(msg.info.id)
+                : undefined
+            if (pruneEntry && pruneEntry.activeBlockIds.length > 0) {
+                continue
+            }
+            const parts = Array.isArray(msg?.parts) ? msg.parts : []
+            for (const part of parts) {
+                if (
+                    !part ||
+                    part.type !== "tool" ||
+                    typeof part.callID !== "string" ||
+                    !part.callID
+                ) {
+                    continue
+                }
+                if (part.tool !== "skill") continue
+                const cached = state.toolParameters?.get(part.callID)
+                const status = part.state?.status ?? cached?.status
+                if (status !== "completed" && status !== "error") continue
+                const skillName = resolveProtectedSkillName(
+                    part.state?.input,
+                    cached?.parameters,
+                    patterns,
+                )
+                if (!skillName) continue
+                if (status === "completed" || !latestCompletedBySkill.has(skillName)) {
+                    latestBySkill.set(skillName, part.callID)
+                    if (status === "completed") {
+                        latestCompletedBySkill.add(skillName)
+                    }
                 }
             }
         }
-    }
-
-    if (state.toolParameters) {
+    } else if (state.toolParameters) {
         for (const [id, entry] of state.toolParameters) {
-            if (seenCallIds.has(id) || entry.tool !== "skill") continue
+            if (entry.tool !== "skill") continue
             if (entry.status !== "completed" && entry.status !== "error") continue
             const skillName = resolveProtectedSkillName(entry.parameters, undefined, patterns)
             if (!skillName) continue
