@@ -912,5 +912,127 @@ test("getTokenCalibrationScale invalidates cached scale after a model switch", (
     )
 })
 
+test("getTokenCalibrationScale resets startIndex on A -> B -> A model switch when model A had no initial assistant turn", () => {
+    const state = createSessionState()
+    // User starts on Model A (claude-opus-5.5) without an assistant reply before switching to Model B (gpt-5)
+    const u1 = makeUserMessage("u1", "Initial prompt on Opus before switching", "claude-opus-5.5", 100)
+    const u2 = makeUserMessage("u2", "Run on GPT-5 turn 1", "gpt-5", 200)
+    const toolB1 = makeCompletedToolPart(
+        "call_aba_b1",
+        "read",
+        { filePath: "lib/b1.ts" },
+        "export const gptTurnOnePayload = 'model_b_calibration_data';\n".repeat(55),
+    )
+    const a2 = makeAssistantMessage(
+        "a2",
+        [toolB1],
+        { input: 100, output: 40, cache: { read: 1800, write: 0 } },
+        "gpt-5",
+        300,
+    )
+    const u3 = makeUserMessage("u3", "Run on GPT-5 turn 2", "gpt-5", 400)
+    const rawB = countAllMessageTokens(a2) + countAllMessageTokens(u3)
+    const actualB = Math.round(rawB * 0.95)
+    const a3 = makeAssistantMessage(
+        "a3",
+        [{ id: "p_a3", type: "text", text: "GPT-5 turn 2 complete." }],
+        { input: 100, output: 30, cache: { read: 1800 + actualB, write: 0 } },
+        "gpt-5",
+        500,
+    )
+
+    const messages: WithParts[] = [u1, u2, a2, u3, a3]
+    const scaleOnB = getTokenCalibrationScale(messages, state)
+    assert.ok(Math.abs(scaleOnB - 0.95) < 0.02, `expected ~0.95 on gpt-5, got ${scaleOnB}`)
+
+    // Switch back to Model A (claude-opus-5.5): first Opus turn must not mix GPT-5 telemetry
+    const u4 = makeUserMessage("u4", "Back to Claude Opus turn 1", "claude-opus-5.5", 600)
+    const toolA1 = makeCompletedToolPart(
+        "call_aba_a1",
+        "read",
+        { filePath: "lib/a1.ts" },
+        "export const opusTurnOnePayload = 'model_a_calibration_data';\n".repeat(55),
+    )
+    const a4 = makeAssistantMessage(
+        "a4",
+        [toolA1],
+        { input: 100, output: 40, cache: { read: 2200, write: 0 } },
+        "claude-opus-5.5",
+        700,
+    )
+    messages.push(u4, a4)
+
+    const coldBackOnA = getTokenCalibrationScale(messages, state)
+    assert.equal(coldBackOnA, 1.5)
+
+    // Second consecutive turn on Model A calibrates cleanly to ~1.45x
+    const u5 = makeUserMessage("u5", "Claude Opus turn 2", "claude-opus-5.5", 800)
+    const rawA = countAllMessageTokens(a4) + countAllMessageTokens(u5)
+    const actualA = Math.round(rawA * 1.45)
+    const a5 = makeAssistantMessage(
+        "a5",
+        [{ id: "p_a5", type: "text", text: "Opus calibrated." }],
+        { input: 100, output: 30, cache: { read: 2200 + actualA, write: 0 } },
+        "claude-opus-5.5",
+        900,
+    )
+    messages.push(u5, a5)
+
+    const calibratedBackOnA = getTokenCalibrationScale(messages, state)
+    assert.ok(
+        Math.abs(calibratedBackOnA - 1.45) < 0.02,
+        `expected ~1.45 on claude-opus-5.5, got ${calibratedBackOnA}`,
+    )
+})
+
+test("getTokenCalibrationScale invalidates cached scale on in-place non-placeholder content edits with or without state", () => {
+    const state = createSessionState()
+    const u1 = makeUserMessage("u1", "Start calibration", "claude-opus-5.5", 100)
+    const tool1 = makeCompletedToolPart(
+        "call_inplace_1",
+        "read",
+        { filePath: "lib/inplace.ts" },
+        "export const inplaceLine = 'initial_unmutated_tool_output_line';\n".repeat(60),
+    )
+    const a1 = makeAssistantMessage(
+        "a1",
+        [tool1],
+        { input: 100, output: 40, cache: { read: 2000, write: 0 } },
+        "claude-opus-5.5",
+        200,
+    )
+    const u2 = makeUserMessage("u2", "Next turn", "claude-opus-5.5", 300)
+    const initialRaw = countAllMessageTokens(a1) + countAllMessageTokens(u2)
+    const fixedActualDelta = Math.round(initialRaw * 1.15)
+    const a2 = makeAssistantMessage(
+        "a2",
+        [{ id: "p_a2", type: "text", text: "Done." }],
+        { input: 100, output: 30, cache: { read: 2000 + fixedActualDelta, write: 0 } },
+        "claude-opus-5.5",
+        400,
+    )
+
+    const messages: WithParts[] = [u1, a1, u2, a2]
+    const initialStateful = getTokenCalibrationScale(messages, state)
+    const initialStateless = getTokenCalibrationScale(messages)
+    assert.ok(Math.abs(initialStateful - 1.15) < 0.02, `expected ~1.15, got ${initialStateful}`)
+    assert.equal(initialStateless, initialStateful)
+
+    // Mutate tool1 output in-place (without any prune placeholder) so raw tokens shrink while actualDelta stays fixed
+    tool1.state.output = "export const inplaceLine = 'shorter_tool_output_line';\n".repeat(45)
+    const mutatedRaw = countAllMessageTokens(a1) + countAllMessageTokens(u2)
+    const expectedMutatedScale = Math.min(2.0, Math.max(0.5, fixedActualDelta / mutatedRaw))
+
+    const updatedStateful = getTokenCalibrationScale(messages, state)
+    const updatedStateless = getTokenCalibrationScale(messages)
+    assert.ok(
+        Math.abs(updatedStateful - expectedMutatedScale) < 0.01,
+        `expected stateful scale ~${expectedMutatedScale}, got ${updatedStateful}`,
+    )
+    assert.equal(updatedStateless, updatedStateful)
+    assert.notEqual(updatedStateful, initialStateful)
+})
+
+
 
 

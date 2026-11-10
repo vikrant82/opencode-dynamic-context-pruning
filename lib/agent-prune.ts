@@ -31,10 +31,17 @@ import {
     resolveToolPruneWork,
     currentToolPruneEffects,
     resolveToolPruneTarget,
+    cachedToolPruneDelta,
     MAX_PRUNE_BATCHES,
     type ParsedPruneArgs,
 } from "./commands/prune"
-import { countTokens, getTokenCalibrationScale, scaleTokenCount } from "./token-utils"
+import {
+    countTokens,
+    countToolTokens,
+    getTokenCalibrationScale,
+    isPartMutatedOrCompacted,
+    scaleTokenCount,
+} from "./token-utils"
 import {
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
     PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
@@ -172,7 +179,11 @@ function collectSelectionParts(
     return parts
 }
 
-function refreshSyncedToolEntries(state: SessionState, messages: WithParts[]): void {
+function refreshSyncedToolEntries(
+    state: SessionState,
+    messages: WithParts[],
+    scale: number = getTokenCalibrationScale(messages, state),
+): void {
     let turnCounter = 0
     for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
         const message = messages[messageIndex]
@@ -185,11 +196,16 @@ function refreshSyncedToolEntries(state: SessionState, messages: WithParts[]): v
             if (part.type !== "tool" || !part.callID) continue
             const existing = state.toolParameters.get(part.callID)
             if (existing) {
+                const nextStatus = part.state.status as any
+                const statusChanged = existing.status !== nextStatus
                 existing.tool = part.tool
                 existing.parameters = part.state?.input ?? {}
-                existing.status = part.state.status as any
+                existing.status = nextStatus
                 existing.error = part.state.status === "error" ? part.state.error : undefined
                 existing.turn = turnCounter
+                if (statusChanged && !isPartMutatedOrCompacted(part)) {
+                    existing.tokenCount = countToolTokens(part, scale)
+                }
             }
         }
     }
@@ -207,7 +223,7 @@ function selection(
     if (!options?.skipSyncToolCache) {
         syncToolCache(state, config, logger, messages, scale)
     }
-    refreshSyncedToolEntries(state, messages)
+    refreshSyncedToolEntries(state, messages, scale)
     const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
     const candidates = resolvePruneCandidates(state, config, messages, {
         ...parsed,
@@ -282,6 +298,7 @@ function selection(
                         `tool:${c.id}`,
                         fingerprint({
                             source: parts.get(c.id),
+                            current: workById.get(c.id)!.current,
                             delta: workById.get(c.id)!.delta,
                             target: workById.get(c.id)!.target,
                         }),
@@ -305,7 +322,7 @@ function verifyFrozenSelection(
 ): void {
     const currentScale = getTokenCalibrationScale(current, state)
     syncToolCache(state, config, logger, current, currentScale)
-    refreshSyncedToolEntries(state, current)
+    refreshSyncedToolEntries(state, current, currentScale)
 
     if (s.tools.length > 0) {
         if (currentScale !== initialScale) {
@@ -338,12 +355,23 @@ function verifyFrozenSelection(
                 !!parsed.toolGlobs,
                 parsed,
             )
+            const delta = cachedToolPruneDelta(
+                source.part,
+                currentEffects,
+                target,
+                undefined,
+                currentScale,
+            )
             const currentHash = fingerprint({
                 source,
-                delta: item.delta,
+                current: currentEffects,
+                delta,
                 target,
             })
-            if (currentHash !== s.frozen.get(`tool:${item.id}`)) {
+            if (
+                (!delta.defaultChanged && !delta.argumentsChanged) ||
+                currentHash !== s.frozen.get(`tool:${item.id}`)
+            ) {
                 throw new Error("Prune targets changed or unavailable; nothing pruned")
             }
         }

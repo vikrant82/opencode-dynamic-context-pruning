@@ -294,13 +294,25 @@ function messageHasPrunedOrMutatedPart(msg: WithParts | undefined, state?: Sessi
 interface CalibrationCacheEntry {
     scale: number
     lastCompaction: number
+    startIndex: number
     modelId: string | undefined
     cacheKey: string
     empiricalScale?: number
 }
 
 const lastCalibratedScaleByState = new WeakMap<SessionState, CalibrationCacheEntry>()
-let lastStatelessCalibration: { cacheKey: string; scale: number } | null = null
+
+function hashStringSample(hash: number, str: string): number {
+    const len = str.length
+    hash = ((hash << 5) - hash + len) | 0
+    if (len === 0) return hash
+    const step = len <= 256 ? 1 : len >> 6
+    for (let i = 0; i < len; i += step) {
+        hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0
+    }
+    hash = ((hash << 5) - hash + str.charCodeAt(len - 1)) | 0
+    return hash
+}
 
 function extractMessageModelId(msg: WithParts | undefined): string | undefined {
     const info = msg?.info as any
@@ -351,16 +363,13 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
     }
 
     const latestModelId = extractLatestModelId(messages, startIndex)
-    let firstModelId: string | undefined
     let hasAnyTelemetryTurn = false
-    let seenAssistantWithLatestModel = false
-    let hasAssistantWithLatestModelBeforeMismatch = false
 
     for (let i = startIndex; i < messages.length; i++) {
         const msg = messages[i]
         const modelId = extractMessageModelId(msg)
-        if (!firstModelId && modelId) {
-            firstModelId = modelId
+        if (latestModelId && modelId && modelId !== latestModelId) {
+            startIndex = i + 1
         }
         if (msg?.info?.role === "assistant") {
             const info = msg.info as AssistantMessage
@@ -373,32 +382,14 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
                     hasAnyTelemetryTurn = true
                 }
             }
-            if (latestModelId && modelId === latestModelId) {
-                seenAssistantWithLatestModel = true
-            }
-        }
-        if (latestModelId && modelId && modelId !== latestModelId && seenAssistantWithLatestModel) {
-            hasAssistantWithLatestModelBeforeMismatch = true
-        }
-    }
-
-    if (
-        latestModelId &&
-        ((firstModelId && firstModelId !== latestModelId) ||
-            hasAssistantWithLatestModelBeforeMismatch)
-    ) {
-        for (let i = messages.length - 1; i >= startIndex; i--) {
-            const modelId = extractMessageModelId(messages[i])
-            if (modelId && modelId !== latestModelId) {
-                startIndex = i + 1
-                break
-            }
         }
     }
 
     const assistantTurns: Array<{ index: number; promptTokens: number }> = []
     let firstPrunedOrMutatedIndex = -1
     const mutatedIndices: number[] = []
+    let contentLength = 0
+    let contentHash = 2166136261 | 0
     for (let i = startIndex; i < messages.length; i++) {
         const msg = messages[i]
         if (messageHasPrunedOrMutatedPart(msg, state)) {
@@ -406,6 +397,27 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
                 firstPrunedOrMutatedIndex = i
             }
             mutatedIndices.push(i)
+        }
+        if (msg && !(msg.info?.role === "user" && isIgnoredUserMessage(msg))) {
+            const parts = Array.isArray(msg.parts) ? msg.parts : []
+            for (let p = 0; p < parts.length; p++) {
+                const part = parts[p]
+                if ((part as any)?.ignored === true) continue
+                if (
+                    (part?.type === "text" || part?.type === "reasoning") &&
+                    typeof (part as any).text === "string"
+                ) {
+                    const text = (part as any).text
+                    contentLength += text.length
+                    contentHash = hashStringSample(contentHash, text)
+                } else if (part?.type === "tool") {
+                    const toolTexts = extractToolContent(part)
+                    for (let c = 0; c < toolTexts.length; c++) {
+                        contentLength += toolTexts[c].length
+                        contentHash = hashStringSample(contentHash, toolTexts[c])
+                    }
+                }
+            }
         }
         if (msg?.info?.role !== "assistant") continue
         const info = msg.info as AssistantMessage
@@ -425,6 +437,7 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
         latestModelId ?? "",
         messages.length,
         hasAnyTelemetryTurn ? 1 : 0,
+        `${contentLength}:${contentHash >>> 0}`,
         mutatedIndices.join(","),
         state?.prune.tools.size ?? 0,
         state?.prune.toolArguments.size ?? 0,
@@ -443,9 +456,6 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
     const cached = state ? lastCalibratedScaleByState.get(state) : undefined
     if (cached && cached.cacheKey === cacheKey) {
         return cached.scale
-    }
-    if (!state && lastStatelessCalibration && lastStatelessCalibration.cacheKey === cacheKey) {
-        return lastStatelessCalibration.scale
     }
 
     let strictCleanActualDelta = 0
@@ -558,12 +568,11 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
             lastCalibratedScaleByState.set(state, {
                 scale,
                 lastCompaction,
+                startIndex,
                 modelId: latestModelId,
                 cacheKey,
                 empiricalScale: scale,
             })
-        } else {
-            lastStatelessCalibration = { cacheKey, scale }
         }
         return scale
     }
@@ -574,12 +583,11 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
             lastCalibratedScaleByState.set(state, {
                 scale,
                 lastCompaction,
+                startIndex,
                 modelId: latestModelId,
                 cacheKey,
                 empiricalScale: scale,
             })
-        } else {
-            lastStatelessCalibration = { cacheKey, scale }
         }
         return scale
     }
@@ -587,12 +595,14 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
     if (
         cached &&
         cached.lastCompaction === lastCompaction &&
+        cached.startIndex === startIndex &&
         cached.modelId === latestModelId &&
         cached.empiricalScale !== undefined
     ) {
         lastCalibratedScaleByState.set(state!, {
             scale: cached.empiricalScale,
             lastCompaction,
+            startIndex,
             modelId: latestModelId,
             cacheKey,
             empiricalScale: cached.empiricalScale,
@@ -609,11 +619,10 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
         lastCalibratedScaleByState.set(state, {
             scale: fallback,
             lastCompaction,
+            startIndex,
             modelId: latestModelId,
             cacheKey,
         })
-    } else {
-        lastStatelessCalibration = { cacheKey, scale: fallback }
     }
 
     return fallback

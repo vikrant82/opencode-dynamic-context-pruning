@@ -2253,3 +2253,118 @@ test("reasoning target mutation or removal during approval fails closed without 
     assert.deepEqual(removedF.stateStore.get(removedF.id).prune.batches, [])
 })
 
+test("slash prune or unprune changing target prune state during approval fails closed without partial marks", async () => {
+    const unpruneF = fixture()
+    await unpruneF.tool.execute({ args: "--tools read" }, unpruneF.toolCtx)
+    const state1 = unpruneF.stateStore.get(unpruneF.id)
+    assert.equal(state1.prune.tools.has("call1"), true)
+    assert.equal(state1.prune.toolArguments.has("call1"), false)
+
+    await assert.rejects(
+        unpruneF.tool.execute(
+            { args: "--tools read --tool-arguments" },
+            {
+                ...unpruneF.toolCtx,
+                ask: async () => {
+                    await handleUnpruneCommand({
+                        client: fakeClient([]),
+                        state: state1,
+                        config: unpruneF.config,
+                        logger: unpruneF.logger,
+                        sessionId: unpruneF.id,
+                        messages: unpruneF.messages,
+                        args: [],
+                    })
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    assert.equal(state1.prune.tools.size, 0)
+    assert.equal(state1.prune.toolArguments.size, 0)
+    assert.equal(state1.prune.batches.length, 0)
+
+    const pruneF = fixture()
+    await assert.rejects(
+        pruneF.tool.execute(
+            { args: "--tools read --tool-arguments" },
+            {
+                ...pruneF.toolCtx,
+                ask: async () => {
+                    await handlePruneCommand({
+                        client: fakeClient([]),
+                        state: pruneF.stateStore.get(pruneF.id),
+                        config: pruneF.config,
+                        logger: pruneF.logger,
+                        sessionId: pruneF.id,
+                        messages: pruneF.messages,
+                        args: ["--older-than", "1", "--tools", "read"],
+                        workingDirectory: "/tmp",
+                    })
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    const state2 = pruneF.stateStore.get(pruneF.id)
+    assert.deepEqual([...state2.prune.tools.keys()], ["call1"])
+    assert.equal(state2.prune.toolArguments.size, 0)
+    assert.equal(state2.prune.batches.length, 1)
+})
+
+test("tool transitioning from running to completed recomputes cached tokenCount for group ranking", async () => {
+    const f = fixture()
+    const readPart = f.messages[1].parts[2] as any
+    readPart.state = {
+        status: "running",
+        input: { filePath: "tiny.ts" },
+        time: { start: 1 },
+    }
+    ;(f.messages[1].parts as any).push({
+        type: "tool",
+        id: "part_grep",
+        callID: "call_grep",
+        tool: "grep",
+        state: {
+            status: "completed",
+            input: { pattern: "needle" },
+            output: "matched line content\n".repeat(40),
+            time: { start: 1, end: 2 },
+        },
+    })
+
+    // First sync while readPart is still running (caches input-only tokenCount)
+    await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    const runningTokens = state.toolParameters.get("call1")?.tokenCount ?? 0
+
+    // Now readPart finishes with a large output that outweighs call_grep
+    readPart.state = {
+        status: "completed",
+        input: { filePath: "tiny.ts" },
+        output: "completed read body with substantial content\n".repeat(250),
+        time: { start: 1, end: 3 },
+    }
+
+    await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    const completedTokens = state.toolParameters.get("call1")?.tokenCount ?? 0
+    assert.ok(
+        completedTokens > (state.toolParameters.get("call_grep")?.tokenCount ?? 0),
+        `expected completed read tokenCount (${completedTokens}) > grep tokenCount (${state.toolParameters.get("call_grep")?.tokenCount}), was ${runningTokens}`,
+    )
+
+    const sent: string[] = []
+    await handlePruneCommand({
+        client: fakeClient(sent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["--older-than", "1", "--top-1"],
+        workingDirectory: "/tmp",
+    })
+    assert.deepEqual([...state.prune.tools.keys()], ["call1"])
+})
+
+

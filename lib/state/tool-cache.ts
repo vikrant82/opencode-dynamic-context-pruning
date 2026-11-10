@@ -121,7 +121,9 @@ export function syncToolCache(
 
                 const existingTool = state.toolParameters.get(part.callID)
                 if (existingTool) {
-                    if (scaleChanged && !isPartMutatedOrCompacted(part)) {
+                    const statusChanged =
+                        existingTool.status !== (part.state.status as ToolStatus | undefined)
+                    if ((scaleChanged || statusChanged) && !isPartMutatedOrCompacted(part)) {
                         existingTool.tokenCount = countToolTokens(part, scale)
                     }
                     continue

@@ -758,7 +758,7 @@ function estimatePeerMessagePruneDelta(
     }
 }
 
-function cachedToolPruneDelta(
+export function cachedToolPruneDelta(
     part: PrunablePart,
     current: ToolPruneEffects,
     target: ToolPruneEffects,
@@ -853,7 +853,7 @@ function resolveToolPruneWorkWithMemo(
         if (effectFlagsKey(current, current) === effectFlagsKey(current, target)) return []
         const delta = cachedToolPruneDelta(part, current, target, memo, scale)
         return delta.defaultChanged || delta.argumentsChanged
-            ? [{ ...candidate, part, target, delta }]
+            ? [{ ...candidate, part, current, target, delta }]
             : []
     })
 }
