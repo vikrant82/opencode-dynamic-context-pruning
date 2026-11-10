@@ -2217,3 +2217,39 @@ test("prune estimates, dry-run tables, opportunity reminders, and /dcp stats exc
         new RegExp(`Mixed reduction\\|summaries: ~${expectedReadSavings} tokens \\| ~0 tokens`),
     )
 })
+
+test("reasoning target mutation or removal during approval fails closed without partial marks", async () => {
+    const mutatedF = fixture()
+    await assert.rejects(
+        mutatedF.tool.execute(
+            { args: "--reasoning" },
+            {
+                ...mutatedF.toolCtx,
+                ask: async () => {
+                    ;(mutatedF.messages[1].parts[1] as any).text = "mutated thinking during ask"
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    assert.equal(mutatedF.stateStore.get(mutatedF.id).prune.reasoning.size, 0)
+    assert.equal(mutatedF.stateStore.get(mutatedF.id).prune.tools.size, 0)
+
+    const removedF = fixture()
+    await assert.rejects(
+        removedF.tool.execute(
+            { args: "all" },
+            {
+                ...removedF.toolCtx,
+                ask: async () => {
+                    removedF.messages[1].parts.splice(1, 1)
+                },
+            },
+        ),
+        /changed or unavailable/,
+    )
+    assert.equal(removedF.stateStore.get(removedF.id).prune.reasoning.size, 0)
+    assert.equal(removedF.stateStore.get(removedF.id).prune.tools.size, 0)
+    assert.deepEqual(removedF.stateStore.get(removedF.id).prune.batches, [])
+})
+

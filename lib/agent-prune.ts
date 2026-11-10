@@ -26,8 +26,11 @@ import {
     parsePruneArgs,
     resolvePruneCandidates,
     resolveReasoningCandidates,
+    resolveEligibleReasoningIds,
     buildOrderedGroups,
     resolveToolPruneWork,
+    currentToolPruneEffects,
+    resolveToolPruneTarget,
     MAX_PRUNE_BATCHES,
     type ParsedPruneArgs,
 } from "./commands/prune"
@@ -136,26 +139,12 @@ function selectionWeight(part: any, scale: number = 1): number {
     return weight
 }
 
-function selection(
+function collectSelectionParts(
     state: SessionState,
-    config: PluginConfig,
-    logger: Logger,
     messages: WithParts[],
-    parsed: ParsedPruneArgs,
-) {
-    const scale = getTokenCalibrationScale(messages, state)
-    // Resolve current status/age from the source, never from an old cache or slash preview.
-    const fresh = { ...state, toolParameters: new Map() }
-    syncToolCache(fresh, config, logger, messages)
-    const protectedSkillCallIds = collectProtectedSkillCallIds(fresh, config, messages)
-    const candidates = resolvePruneCandidates(fresh, config, messages, {
-        ...parsed,
-        olderThan: parsed.olderThan!,
-        toolGlobs: parsed.toolGlobs,
-        toolArguments: parsed.toolArguments,
-        excludeActiveTurnPeerMessages: true,
-    }).candidates
-    const parts = new Map<string, any>()
+    protectedSkillCallIds: ReadonlySet<string>,
+): Map<string, { messageID: string; part: any }> {
+    const parts = new Map<string, { messageID: string; part: any }>()
     for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
         const message = messages[messageIndex]
         if (isMessageCompacted(state, message)) continue
@@ -180,6 +169,54 @@ function selection(
             )
                 parts.set(part.callID, { messageID: message.info.id, part })
     }
+    return parts
+}
+
+function refreshSyncedToolEntries(state: SessionState, messages: WithParts[]): void {
+    let turnCounter = 0
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+        const message = messages[messageIndex]
+        if (isMessageCompacted(state, message)) continue
+        for (const part of message.parts) {
+            if (part.type === "step-start") {
+                turnCounter++
+                continue
+            }
+            if (part.type !== "tool" || !part.callID) continue
+            const existing = state.toolParameters.get(part.callID)
+            if (existing) {
+                existing.tool = part.tool
+                existing.parameters = part.state?.input ?? {}
+                existing.status = part.state.status as any
+                existing.error = part.state.status === "error" ? part.state.error : undefined
+                existing.turn = turnCounter
+            }
+        }
+    }
+}
+
+function selection(
+    state: SessionState,
+    config: PluginConfig,
+    logger: Logger,
+    messages: WithParts[],
+    parsed: ParsedPruneArgs,
+    options?: { scale?: number; skipSyncToolCache?: boolean },
+) {
+    const scale = options?.scale ?? getTokenCalibrationScale(messages, state)
+    if (!options?.skipSyncToolCache) {
+        syncToolCache(state, config, logger, messages, scale)
+    }
+    refreshSyncedToolEntries(state, messages)
+    const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
+    const candidates = resolvePruneCandidates(state, config, messages, {
+        ...parsed,
+        olderThan: parsed.olderThan!,
+        toolGlobs: parsed.toolGlobs,
+        toolArguments: parsed.toolArguments,
+        excludeActiveTurnPeerMessages: true,
+    }).candidates
+    const parts = collectSelectionParts(state, messages, protectedSkillCallIds)
     const targetTools =
         !!parsed.toolGlobs || !!parsed.indexes || parsed.topN !== undefined || !parsed.reasoning
     const work = resolveToolPruneWork(
@@ -193,6 +230,7 @@ function selection(
             excludeActiveTurnPeerMessages: true,
         },
         protectedSkillCallIds,
+        scale,
     )
     const workById = new Map(work.map((item) => [item.id, item]))
     let tools = (targetTools ? candidates : [])
@@ -200,7 +238,7 @@ function selection(
         .filter((c) => workById.has(c.id))
         .map((c) => ({
             ...c,
-            entry: { ...c.entry, tokenCount: selectionWeight(parts.get(c.id).part, scale) },
+            entry: { ...c.entry, tokenCount: selectionWeight(parts.get(c.id)!.part, scale) },
         }))
     const groups = buildOrderedGroups(tools)
     if (parsed.indexes?.some((i) => i > groups.length))
@@ -212,7 +250,7 @@ function selection(
           : groups
     const ids = new Set(selectedGroups.flatMap((g) => g.ids))
     tools = tools.filter((c) => ids.has(c.id))
-    const potential = resolveReasoningCandidates(state, messages, parsed.olderThan!)
+    const potential = resolveReasoningCandidates(state, messages, parsed.olderThan!, scale)
     const reasoning = parsed.reasoning ? potential : []
     const reasoningParts = new Map(
         messages.flatMap((m) =>
@@ -253,6 +291,81 @@ function selection(
                 (c) => [`reasoning:${c.id}`, fingerprint(reasoningParts.get(c.id))] as const,
             ),
         ]),
+    }
+}
+
+function verifyFrozenSelection(
+    state: SessionState,
+    config: PluginConfig,
+    logger: Logger,
+    current: WithParts[],
+    parsed: ParsedPruneArgs,
+    s: ReturnType<typeof selection>,
+    initialScale: number,
+): void {
+    const currentScale = getTokenCalibrationScale(current, state)
+    syncToolCache(state, config, logger, current, currentScale)
+    refreshSyncedToolEntries(state, current)
+
+    if (s.tools.length > 0) {
+        if (currentScale !== initialScale) {
+            throw new Error("Prune targets changed or unavailable; nothing pruned")
+        }
+        const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, current)
+        const eligibleIds = new Set(
+            resolvePruneCandidates(state, config, current, {
+                ...parsed,
+                olderThan: parsed.olderThan!,
+                toolGlobs: parsed.toolGlobs,
+                toolArguments: parsed.toolArguments,
+                excludeActiveTurnPeerMessages: true,
+            }).candidates.map((c) => c.id),
+        )
+        const parts = collectSelectionParts(state, current, protectedSkillCallIds)
+        for (const item of s.work) {
+            if (!eligibleIds.has(item.id)) {
+                throw new Error("Prune targets changed or unavailable; nothing pruned")
+            }
+            const source = parts.get(item.id)
+            if (!source) {
+                throw new Error("Prune targets changed or unavailable; nothing pruned")
+            }
+            const currentEffects = currentToolPruneEffects(state, item.id)
+            const target = resolveToolPruneTarget(
+                source.part,
+                currentEffects,
+                parsed.toolArguments,
+                !!parsed.toolGlobs,
+                parsed,
+            )
+            const currentHash = fingerprint({
+                source,
+                delta: item.delta,
+                target,
+            })
+            if (currentHash !== s.frozen.get(`tool:${item.id}`)) {
+                throw new Error("Prune targets changed or unavailable; nothing pruned")
+            }
+        }
+    }
+
+    if (s.reasoning.length > 0) {
+        const eligibleReasoningIds = resolveEligibleReasoningIds(state, current, parsed.olderThan!)
+        const reasoningParts = new Map(
+            current.flatMap((m) =>
+                m.parts
+                    .filter((p) => p.type === "reasoning")
+                    .map((p) => [p.id, { messageID: m.info.id, part: p }] as const),
+            ),
+        )
+        for (const c of s.reasoning) {
+            if (
+                !eligibleReasoningIds.has(c.id) ||
+                fingerprint(reasoningParts.get(c.id)) !== s.frozen.get(`reasoning:${c.id}`)
+            ) {
+                throw new Error("Prune targets changed or unavailable; nothing pruned")
+            }
+        }
     }
 }
 
@@ -323,8 +436,12 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                     )
             }
             await permitted()
-            syncToolCache(state, ctx.config, ctx.logger, messages)
-            const s = selection(state, ctx.config, ctx.logger, messages, parsed)
+            const scale = getTokenCalibrationScale(messages, state)
+            syncToolCache(state, ctx.config, ctx.logger, messages, scale)
+            const s = selection(state, ctx.config, ctx.logger, messages, parsed, {
+                scale,
+                skipSyncToolCache: true,
+            })
             const description = describe(s, reportedPrompt(state, messages))
             if (parsed.dryRun) return description
             if (s.frozen.size === 0) throw new Error("No meaningful eligible selection")
@@ -382,20 +499,12 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                     state.pruneEpisode?.pending !== pattern
                 )
                     throw new Error("Prune proposal invalidated")
-                const fresh = selection(state, ctx.config, ctx.logger, current, {
-                    ...parsed,
-                    indexes: undefined,
-                    topN: s.tools.length ? Number.MAX_SAFE_INTEGER : undefined,
-                })
-                for (const [id, hash] of s.frozen)
-                    if (fresh.frozen.get(id) !== hash)
-                        throw new Error("Prune targets changed or unavailable; nothing pruned")
+                verifyFrozenSelection(state, ctx.config, ctx.logger, current, parsed, s, scale)
                 const defaultIds: string[] = []
                 const argumentIds: string[] = []
                 let defaultTokens = 0
                 let argumentTokens = 0
-                for (const approved of s.tools) {
-                    const c = fresh.work.find((item) => item.id === approved.id)!
+                for (const c of s.work) {
                     const added = commitToolPruneDelta(state, c.id, c.delta, c.target)
                     if (added.defaultAdded) {
                         defaultIds.push(c.id)

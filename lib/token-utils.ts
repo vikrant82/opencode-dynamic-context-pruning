@@ -4,7 +4,48 @@ import { Logger } from "./logger"
 import * as _anthropicTokenizer from "@anthropic-ai/tokenizer"
 const anthropicCountTokens = (_anthropicTokenizer.countTokens ??
     (_anthropicTokenizer as any).default?.countTokens) as typeof _anthropicTokenizer.countTokens
+const anthropicGetTokenizer = (_anthropicTokenizer.getTokenizer ??
+    (_anthropicTokenizer as any).default?.getTokenizer) as
+    | typeof _anthropicTokenizer.getTokenizer
+    | undefined
 import { getLastUserMessage, isIgnoredUserMessage } from "./messages/query"
+
+let sharedTokenizer: ReturnType<typeof _anthropicTokenizer.getTokenizer> | null = null
+const MAX_TEXT_TOKEN_CACHE_SIZE = 16384
+const textTokenCache = new Map<string, number>()
+const MAX_PART_TOKEN_CACHE_SIZE = 8192
+const partTokenCache = new Map<string, { content: string; tokens: number }>()
+
+function getSharedTokenizer() {
+    if (!sharedTokenizer && typeof anthropicGetTokenizer === "function") {
+        sharedTokenizer = anthropicGetTokenizer()
+    }
+    return sharedTokenizer
+}
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+    if (!map.has(key) && map.size >= maxSize) {
+        const oldestKey = map.keys().next().value
+        if (oldestKey !== undefined) {
+            map.delete(oldestKey)
+        }
+    }
+    map.set(key, value)
+}
+
+function countTokensForKeyedContent(cacheKey: string | undefined, content: string): number {
+    if (!content) return 0
+    if (cacheKey) {
+        const existing = partTokenCache.get(cacheKey)
+        if (existing && existing.content === content) {
+            return existing.tokens
+        }
+        const tokens = countTokens(content)
+        setBoundedMap(partTokenCache, cacheKey, { content, tokens }, MAX_PART_TOKEN_CACHE_SIZE)
+        return tokens
+    }
+    return countTokens(content)
+}
 
 export function getCurrentTokenUsage(state: SessionState, messages: WithParts[]): number {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -68,11 +109,21 @@ export function getCurrentParams(
 
 export function countTokens(text: string): number {
     if (!text) return 0
+    const cached = textTokenCache.get(text)
+    if (cached !== undefined) return cached
+    let count: number
     try {
-        return anthropicCountTokens(text)
+        const tokenizer = getSharedTokenizer()
+        if (tokenizer) {
+            count = tokenizer.encode(text.normalize("NFKC"), "all").length
+        } else {
+            count = anthropicCountTokens(text)
+        }
     } catch {
-        return Math.round(text.length / 4)
+        count = Math.round(text.length / 4)
     }
+    setBoundedMap(textTokenCache, text, count, MAX_TEXT_TOKEN_CACHE_SIZE)
+    return count
 }
 
 export function estimateTokensBatch(texts: string[]): number {
@@ -150,6 +201,30 @@ const PRUNED_PART_PLACEHOLDERS = [
     "[Peer message body pruned — use /dcp unprune to restore]",
 ]
 
+function hasPrunedPlaceholder(value: unknown): boolean {
+    if (typeof value === "string") {
+        if (!value.includes("[")) return false
+        for (const marker of PRUNED_PART_PLACEHOLDERS) {
+            if (value === marker || value.includes(marker)) return true
+        }
+        return false
+    }
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            if (hasPrunedPlaceholder(value[i])) return true
+        }
+        return false
+    }
+    if (value && typeof value === "object") {
+        const values = Object.values(value as Record<string, unknown>)
+        for (let i = 0; i < values.length; i++) {
+            if (hasPrunedPlaceholder(values[i])) return true
+        }
+        return false
+    }
+    return false
+}
+
 export function isPartMutatedOrCompacted(part: any): boolean {
     if (!part) return false
     if (part.type === "tool") {
@@ -163,10 +238,7 @@ export function isPartMutatedOrCompacted(part: any): boolean {
             return true
         }
         if (input && typeof input === "object") {
-            const serialized = JSON.stringify(input)
-            for (const marker of PRUNED_PART_PLACEHOLDERS) {
-                if (serialized.includes(marker)) return true
-            }
+            if (hasPrunedPlaceholder(input)) return true
         }
     } else if (part.type === "text" && typeof part.text === "string") {
         if (
@@ -219,21 +291,37 @@ function messageHasPrunedOrMutatedPart(msg: WithParts | undefined, state?: Sessi
     return false
 }
 
-const lastCalibratedScaleByState = new WeakMap<
-    SessionState,
-    { scale: number; lastCompaction: number }
->()
+interface CalibrationCacheEntry {
+    scale: number
+    lastCompaction: number
+    modelId: string | undefined
+    cacheKey: string
+    empiricalScale?: number
+}
 
-function extractLatestModelId(messages: WithParts[]): string | undefined {
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const info = messages[i]?.info as any
-        if (!info) continue
-        if (typeof info.modelID === "string" && info.modelID.length > 0) {
-            return info.modelID
-        }
-        if (typeof info.model?.modelID === "string" && info.model.modelID.length > 0) {
-            return info.model.modelID
-        }
+const lastCalibratedScaleByState = new WeakMap<SessionState, CalibrationCacheEntry>()
+let lastStatelessCalibration: { cacheKey: string; scale: number } | null = null
+
+function extractMessageModelId(msg: WithParts | undefined): string | undefined {
+    const info = msg?.info as any
+    if (!info) return undefined
+    if (typeof info.modelID === "string" && info.modelID.length > 0) {
+        return info.modelID
+    }
+    if (typeof info.model?.modelID === "string" && info.model.modelID.length > 0) {
+        return info.model.modelID
+    }
+    return undefined
+}
+
+function extractLatestModelId(messages: WithParts[], startIndex = 0): string | undefined {
+    for (let i = messages.length - 1; i >= startIndex; i--) {
+        const modelId = extractMessageModelId(messages[i])
+        if (modelId) return modelId
+    }
+    for (let i = startIndex - 1; i >= 0; i--) {
+        const modelId = extractMessageModelId(messages[i])
+        if (modelId) return modelId
     }
     return undefined
 }
@@ -262,9 +350,63 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
         }
     }
 
-    const assistantTurns: Array<{ index: number; promptTokens: number }> = []
+    const latestModelId = extractLatestModelId(messages, startIndex)
+    let firstModelId: string | undefined
+    let hasAnyTelemetryTurn = false
+    let seenAssistantWithLatestModel = false
+    let hasAssistantWithLatestModelBeforeMismatch = false
+
     for (let i = startIndex; i < messages.length; i++) {
         const msg = messages[i]
+        const modelId = extractMessageModelId(msg)
+        if (!firstModelId && modelId) {
+            firstModelId = modelId
+        }
+        if (msg?.info?.role === "assistant") {
+            const info = msg.info as AssistantMessage
+            if ((info.tokens?.output || 0) > 0) {
+                const pt =
+                    (info.tokens?.input || 0) +
+                    (info.tokens?.cache?.read || 0) +
+                    (info.tokens?.cache?.write || 0)
+                if (pt > 0) {
+                    hasAnyTelemetryTurn = true
+                }
+            }
+            if (latestModelId && modelId === latestModelId) {
+                seenAssistantWithLatestModel = true
+            }
+        }
+        if (latestModelId && modelId && modelId !== latestModelId && seenAssistantWithLatestModel) {
+            hasAssistantWithLatestModelBeforeMismatch = true
+        }
+    }
+
+    if (
+        latestModelId &&
+        ((firstModelId && firstModelId !== latestModelId) ||
+            hasAssistantWithLatestModelBeforeMismatch)
+    ) {
+        for (let i = messages.length - 1; i >= startIndex; i--) {
+            const modelId = extractMessageModelId(messages[i])
+            if (modelId && modelId !== latestModelId) {
+                startIndex = i + 1
+                break
+            }
+        }
+    }
+
+    const assistantTurns: Array<{ index: number; promptTokens: number }> = []
+    let firstPrunedOrMutatedIndex = -1
+    const mutatedIndices: number[] = []
+    for (let i = startIndex; i < messages.length; i++) {
+        const msg = messages[i]
+        if (messageHasPrunedOrMutatedPart(msg, state)) {
+            if (firstPrunedOrMutatedIndex === -1) {
+                firstPrunedOrMutatedIndex = i
+            }
+            mutatedIndices.push(i)
+        }
         if (msg?.info?.role !== "assistant") continue
         const info = msg.info as AssistantMessage
         if ((info.tokens?.output || 0) <= 0) continue
@@ -275,6 +417,35 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
         if (promptTokens > 0) {
             assistantTurns.push({ index: i, promptTokens })
         }
+    }
+
+    const cacheKey = [
+        lastCompaction,
+        startIndex,
+        latestModelId ?? "",
+        messages.length,
+        hasAnyTelemetryTurn ? 1 : 0,
+        mutatedIndices.join(","),
+        state?.prune.tools.size ?? 0,
+        state?.prune.toolArguments.size ?? 0,
+        state?.prune.netToolIds.size ?? 0,
+        state?.prune.reasoning?.size ?? 0,
+        state?.prune.batches.length ?? 0,
+        state?.prune.messages?.activeBlockIds?.size ?? 0,
+        assistantTurns
+            .map((t) => {
+                const info = messages[t.index]?.info as AssistantMessage | undefined
+                return `${t.index}:${info?.id ?? ""}:${t.promptTokens}:${info?.tokens?.reasoning || 0}`
+            })
+            .join(","),
+    ].join("|")
+
+    const cached = state ? lastCalibratedScaleByState.get(state) : undefined
+    if (cached && cached.cacheKey === cacheKey) {
+        return cached.scale
+    }
+    if (!state && lastStatelessCalibration && lastStatelessCalibration.cacheKey === cacheKey) {
+        return lastStatelessCalibration.scale
     }
 
     let strictCleanActualDelta = 0
@@ -290,13 +461,8 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
             continue
         }
 
-        let hasPrunedBeforePrev = false
-        for (let m = startIndex; m < prev.index; m++) {
-            if (messageHasPrunedOrMutatedPart(messages[m], state)) {
-                hasPrunedBeforePrev = true
-                break
-            }
-        }
+        let hasPrunedBeforePrev =
+            firstPrunedOrMutatedIndex !== -1 && firstPrunedOrMutatedIndex < prev.index
         if (!hasPrunedBeforePrev && Array.isArray(state?.prune?.batches)) {
             const prevTime = (messages[prev.index]?.info as any)?.time?.created
             const currTime = (messages[curr.index]?.info as any)?.time?.created
@@ -349,7 +515,8 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
                     if (typeof (part as any).id === "string" && state?.prune.reasoning?.has((part as any).id)) {
                         intervalMarkedPruned = true
                     } else {
-                        const rTokens = countTokens((part as any).text)
+                        const rId = typeof (part as any).id === "string" ? `r:${(part as any).id}` : undefined
+                        const rTokens = countTokensForKeyedContent(rId, (part as any).text)
                         msgReasoningTextTokens += rTokens
                         rawAdded += rTokens
                     }
@@ -388,7 +555,15 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
     if (strictCleanRawAdded >= 200) {
         const scale = Math.min(2.0, Math.max(0.5, strictCleanActualDelta / strictCleanRawAdded))
         if (state) {
-            lastCalibratedScaleByState.set(state, { scale, lastCompaction })
+            lastCalibratedScaleByState.set(state, {
+                scale,
+                lastCompaction,
+                modelId: latestModelId,
+                cacheKey,
+                empiricalScale: scale,
+            })
+        } else {
+            lastStatelessCalibration = { cacheKey, scale }
         }
         return scale
     }
@@ -396,28 +571,65 @@ export function getTokenCalibrationScale(messages: WithParts[], state?: SessionS
     if (prePruneRawAdded >= 200) {
         const scale = Math.min(2.0, Math.max(0.5, prePruneActualDelta / prePruneRawAdded))
         if (state) {
-            lastCalibratedScaleByState.set(state, { scale, lastCompaction })
+            lastCalibratedScaleByState.set(state, {
+                scale,
+                lastCompaction,
+                modelId: latestModelId,
+                cacheKey,
+                empiricalScale: scale,
+            })
+        } else {
+            lastStatelessCalibration = { cacheKey, scale }
         }
         return scale
     }
 
+    if (
+        cached &&
+        cached.lastCompaction === lastCompaction &&
+        cached.modelId === latestModelId &&
+        cached.empiricalScale !== undefined
+    ) {
+        lastCalibratedScaleByState.set(state!, {
+            scale: cached.empiricalScale,
+            lastCompaction,
+            modelId: latestModelId,
+            cacheKey,
+            empiricalScale: cached.empiricalScale,
+        })
+        return cached.empiricalScale
+    }
+
+    const fallback =
+        assistantTurns.length === 0 && !hasAnyTelemetryTurn
+            ? 1
+            : getModelDefaultTokenScale(latestModelId)
+
     if (state) {
-        const cached = lastCalibratedScaleByState.get(state)
-        if (cached && cached.lastCompaction === lastCompaction) {
-            return cached.scale
-        }
+        lastCalibratedScaleByState.set(state, {
+            scale: fallback,
+            lastCompaction,
+            modelId: latestModelId,
+            cacheKey,
+        })
+    } else {
+        lastStatelessCalibration = { cacheKey, scale: fallback }
     }
 
-    if (assistantTurns.length === 0) {
-        return 1
-    }
-
-    return getModelDefaultTokenScale(extractLatestModelId(messages))
+    return fallback
 }
 
 export function countToolTokens(part: any, scale: number = 1): number {
     const contents = extractToolContent(part)
-    return scaleTokenCount(estimateTokensBatch(contents), scale)
+    if (contents.length === 0) return 0
+    const partKey =
+        typeof part?.callID === "string"
+            ? `tool:${part.callID}`
+            : typeof part?.id === "string"
+              ? `tool:${part.id}`
+              : undefined
+    const rawTokens = countTokensForKeyedContent(partKey, contents.join(" "))
+    return scaleTokenCount(rawTokens, scale)
 }
 
 export function getTotalToolTokens(state: SessionState, toolIds: string[]): number {
@@ -439,7 +651,8 @@ export function countMessageTextTokens(msg: WithParts): number {
         }
     }
     if (texts.length === 0) return 0
-    return estimateTokensBatch(texts)
+    const msgKey = typeof msg?.info?.id === "string" ? `msg_text:${msg.info.id}` : undefined
+    return countTokensForKeyedContent(msgKey, texts.join(" "))
 }
 
 export function countAllMessageTokens(msg: WithParts): number {
@@ -454,5 +667,6 @@ export function countAllMessageTokens(msg: WithParts): number {
         }
     }
     if (texts.length === 0) return 0
-    return estimateTokensBatch(texts)
+    const msgKey = typeof msg?.info?.id === "string" ? `msg_all:${msg.info.id}` : undefined
+    return countTokensForKeyedContent(msgKey, texts.join(" "))
 }

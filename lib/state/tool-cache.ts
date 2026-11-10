@@ -28,11 +28,12 @@ export function syncToolCache(
     config: PluginConfig,
     logger: Logger,
     messages: WithParts[],
+    scaleOverride?: number,
 ): void {
     try {
         logger.info("Syncing tool parameters from OpenCode messages")
 
-        const scale = getTokenCalibrationScale(messages, state)
+        const scale = scaleOverride ?? getTokenCalibrationScale(messages, state)
         const prevScale = lastSyncedScaleByState.get(state)
         const scaleChanged = prevScale !== undefined && prevScale !== scale
         let turnCounter = 0
@@ -68,6 +69,27 @@ export function syncToolCache(
                     if (!answeredPeer) {
                         continue
                     }
+                    const existingPeer = state.toolParameters.get(part.id)
+                    if (existingPeer) {
+                        if (scaleChanged && !isPartMutatedOrCompacted(part)) {
+                            const { body } = splitPeerMessageEnvelope(part.text)
+                            existingPeer.tokenCount =
+                                body === PRUNED_TOOL_OUTPUT_REPLACEMENT
+                                    ? 0
+                                    : Math.max(
+                                          0,
+                                          scaleTokenCount(countTokens(body), scale) -
+                                              scaleTokenCount(
+                                                  countTokens(PRUNED_TOOL_OUTPUT_REPLACEMENT),
+                                                  scale,
+                                              ),
+                                      )
+                        }
+                        continue
+                    }
+                    if (isProtectedByTurn) {
+                        continue
+                    }
                     const { body } = splitPeerMessageEnvelope(part.text)
                     const tokenCount =
                         body === PRUNED_TOOL_OUTPUT_REPLACEMENT
@@ -80,16 +102,6 @@ export function syncToolCache(
                                           scale,
                                       ),
                               )
-                    const existingPeer = state.toolParameters.get(part.id)
-                    if (existingPeer) {
-                        if (scaleChanged && !isPartMutatedOrCompacted(part)) {
-                            existingPeer.tokenCount = tokenCount
-                        }
-                        continue
-                    }
-                    if (isProtectedByTurn) {
-                        continue
-                    }
                     state.toolParameters.set(part.id, {
                         tool: PEER_MESSAGE_TOOL_NAME,
                         parameters: { id: part.id },

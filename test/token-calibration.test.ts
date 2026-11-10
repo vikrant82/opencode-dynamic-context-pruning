@@ -696,4 +696,221 @@ test("syncToolCache across Turn 1 (cold-start) -> Turn 2 (calibrated) updates Tu
     assert.notEqual(updatedEntry.tokenCount, countToolTokens(tool1, 1.5))
 })
 
+test("getTokenCalibrationScale invalidates cached scale when a new assistant turn arrives", () => {
+    const state = createSessionState()
+    const u1 = makeUserMessage("u1", "Start work", "claude-opus-5.5", 100)
+    const tool1 = makeCompletedToolPart(
+        "call_inv_1",
+        "read",
+        { filePath: "lib/one.ts" },
+        "export const firstTurnPayload = 'calibration_turn_one';\n".repeat(45),
+    )
+    const a1 = makeAssistantMessage(
+        "a1",
+        [tool1],
+        { input: 100, output: 40, cache: { read: 2000, write: 0 } },
+        "claude-opus-5.5",
+        200,
+    )
+    const u2 = makeUserMessage("u2", "Second step", "claude-opus-5.5", 300)
+    const raw1 = countAllMessageTokens(a1) + countAllMessageTokens(u2)
+    const actual1 = Math.round(raw1 * 1.2)
+    const tool2 = makeCompletedToolPart(
+        "call_inv_2",
+        "read",
+        { filePath: "lib/two.ts" },
+        "export const secondTurnPayload = 'calibration_turn_two';\n".repeat(90),
+    )
+    const a2 = makeAssistantMessage(
+        "a2",
+        [tool2],
+        { input: 100, output: 40, cache: { read: 2000 + actual1, write: 0 } },
+        "claude-opus-5.5",
+        400,
+    )
+
+    const messages: WithParts[] = [u1, a1, u2, a2]
+    const initialScale = getTokenCalibrationScale(messages, state)
+    assert.ok(Math.abs(initialScale - 1.2) < 0.02, `expected ~1.2, got ${initialScale}`)
+    assert.equal(getTokenCalibrationScale(messages, state), initialScale)
+
+    // Append a new turn with a 1.8x empirical delta; cache must invalidate and update scale
+    const u3 = makeUserMessage("u3", "Third step", "claude-opus-5.5", 500)
+    const raw2 = countAllMessageTokens(a2) + countAllMessageTokens(u3)
+    const actual2 = Math.round(raw2 * 1.8)
+    const a3 = makeAssistantMessage(
+        "a3",
+        [{ id: "p_a3", type: "text", text: "Completed third step." }],
+        { input: 100, output: 30, cache: { read: 2000 + actual1 + actual2, write: 0 } },
+        "claude-opus-5.5",
+        600,
+    )
+    messages.push(u3, a3)
+
+    const updatedScale = getTokenCalibrationScale(messages, state)
+    const expectedCombined = (actual1 + actual2) / (raw1 + raw2)
+    assert.ok(
+        Math.abs(updatedScale - expectedCombined) < 0.01,
+        `expected updated scale ~${expectedCombined}, got ${updatedScale}`,
+    )
+    assert.notEqual(updatedScale, initialScale)
+})
+
+test("getTokenCalibrationScale invalidates cached scale after session compaction", () => {
+    const state = createSessionState()
+    const u1 = makeUserMessage("u1", "Pre-compaction turn 1", "claude-opus-5.5", 100)
+    const tool1 = makeCompletedToolPart(
+        "call_comp_1",
+        "read",
+        { filePath: "lib/pre.ts" },
+        "export const preCompactionPayload = 'before_compaction_data';\n".repeat(50),
+    )
+    const a1 = makeAssistantMessage(
+        "a1",
+        [tool1],
+        { input: 100, output: 40, cache: { read: 2000, write: 0 } },
+        "claude-opus-5.5",
+        200,
+    )
+    const u2 = makeUserMessage("u2", "Pre-compaction turn 2", "claude-opus-5.5", 300)
+    const rawPre = countAllMessageTokens(a1) + countAllMessageTokens(u2)
+    const actualPre = Math.round(rawPre * 1.65)
+    const a2 = makeAssistantMessage(
+        "a2",
+        [{ id: "p_a2", type: "text", text: "Pre-compaction done." }],
+        { input: 100, output: 30, cache: { read: 2000 + actualPre, write: 0 } },
+        "claude-opus-5.5",
+        400,
+    )
+
+    const messages: WithParts[] = [u1, a1, u2, a2]
+    const preCompactionScale = getTokenCalibrationScale(messages, state)
+    assert.ok(Math.abs(preCompactionScale - 1.65) < 0.02)
+
+    // Compaction occurs at t=500; post-compaction turns grow at 1.15x
+    state.lastCompaction = 500
+    const summaryMsg: WithParts = {
+        info: {
+            id: "a_summary",
+            sessionID: "ses_cal",
+            role: "assistant",
+            modelID: "claude-opus-5.5",
+            summary: true,
+            time: { created: 500 },
+        } as any,
+        parts: [{ id: "p_sum", type: "text", text: "Session summary." } as any],
+    }
+    const u3 = makeUserMessage("u3", "Post-compaction turn 1", "claude-opus-5.5", 600)
+    const toolPost = makeCompletedToolPart(
+        "call_comp_2",
+        "read",
+        { filePath: "lib/post.ts" },
+        "export const postCompactionPayload = 'after_compaction_data';\n".repeat(50),
+    )
+    const a3 = makeAssistantMessage(
+        "a3",
+        [toolPost],
+        { input: 100, output: 40, cache: { read: 1000, write: 0 } },
+        "claude-opus-5.5",
+        700,
+    )
+    messages.push(summaryMsg, u3, a3)
+
+    // Immediately after 1 post-compaction turn (< 200 delta tokens), pre-compaction empirical scale is invalidated
+    const coldPostCompactionScale = getTokenCalibrationScale(messages, state)
+    assert.equal(coldPostCompactionScale, 1.5)
+
+    // Second post-compaction turn calibrates to 1.15x
+    const u4 = makeUserMessage("u4", "Post-compaction turn 2", "claude-opus-5.5", 800)
+    const rawPost = countAllMessageTokens(a3) + countAllMessageTokens(u4)
+    const actualPost = Math.round(rawPost * 1.15)
+    const a4 = makeAssistantMessage(
+        "a4",
+        [{ id: "p_a4", type: "text", text: "Post-compaction calibrated." }],
+        { input: 100, output: 30, cache: { read: 1000 + actualPost, write: 0 } },
+        "claude-opus-5.5",
+        900,
+    )
+    messages.push(u4, a4)
+
+    const postCompactionScale = getTokenCalibrationScale(messages, state)
+    assert.ok(
+        Math.abs(postCompactionScale - 1.15) < 0.02,
+        `expected post-compaction scale ~1.15, got ${postCompactionScale}`,
+    )
+})
+
+test("getTokenCalibrationScale invalidates cached scale after a model switch", () => {
+    const state = createSessionState()
+    const u1 = makeUserMessage("u1", "Start on Claude Opus", "claude-opus-5.5", 100)
+    const tool1 = makeCompletedToolPart(
+        "call_ms_1",
+        "read",
+        { filePath: "lib/opus.ts" },
+        "export const opusPayload = 'claude_model_calibration_data';\n".repeat(50),
+    )
+    const a1 = makeAssistantMessage(
+        "a1",
+        [tool1],
+        { input: 100, output: 40, cache: { read: 2000, write: 0 } },
+        "claude-opus-5.5",
+        200,
+    )
+    const u2 = makeUserMessage("u2", "Continue on Claude Opus", "claude-opus-5.5", 300)
+    const rawOpus = countAllMessageTokens(a1) + countAllMessageTokens(u2)
+    const actualOpus = Math.round(rawOpus * 1.55)
+    const a2 = makeAssistantMessage(
+        "a2",
+        [{ id: "p_a2", type: "text", text: "Opus response." }],
+        { input: 100, output: 30, cache: { read: 2000 + actualOpus, write: 0 } },
+        "claude-opus-5.5",
+        400,
+    )
+
+    const messages: WithParts[] = [u1, a1, u2, a2]
+    const opusScale = getTokenCalibrationScale(messages, state)
+    assert.ok(Math.abs(opusScale - 1.55) < 0.02, `expected ~1.55, got ${opusScale}`)
+
+    // User switches model to gpt-5 on the next turn
+    const u3 = makeUserMessage("u3", "Switch to GPT-5", "gpt-5", 500)
+    const toolGpt = makeCompletedToolPart(
+        "call_ms_2",
+        "read",
+        { filePath: "lib/gpt.ts" },
+        "export const gptPayload = 'gpt_model_calibration_data';\n".repeat(50),
+    )
+    const a3 = makeAssistantMessage(
+        "a3",
+        [toolGpt],
+        { input: 100, output: 40, cache: { read: 1800, write: 0 } },
+        "gpt-5",
+        600,
+    )
+    messages.push(u3, a3)
+
+    // With 1 turn on gpt-5, Claude's empirical 1.55x scale is invalidated in favor of gpt-5 default (0.93)
+    const switchedDefaultScale = getTokenCalibrationScale(messages, state)
+    assert.equal(switchedDefaultScale, 0.93)
+
+    // Second turn on gpt-5 calibrates empirically to 0.96x
+    const u4 = makeUserMessage("u4", "Second turn on GPT-5", "gpt-5", 700)
+    const rawGpt = countAllMessageTokens(a3) + countAllMessageTokens(u4)
+    const actualGpt = Math.round(rawGpt * 0.96)
+    const a4 = makeAssistantMessage(
+        "a4",
+        [{ id: "p_a4", type: "text", text: "GPT-5 calibrated." }],
+        { input: 100, output: 30, cache: { read: 1800 + actualGpt, write: 0 } },
+        "gpt-5",
+        800,
+    )
+    messages.push(u4, a4)
+
+    const gptEmpiricalScale = getTokenCalibrationScale(messages, state)
+    assert.ok(
+        Math.abs(gptEmpiricalScale - 0.96) < 0.02,
+        `expected gpt-5 empirical scale ~0.96, got ${gptEmpiricalScale}`,
+    )
+})
+
+
 

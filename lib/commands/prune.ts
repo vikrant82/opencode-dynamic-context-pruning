@@ -270,11 +270,12 @@ export function resolveReasoningCandidates(
     state: SessionState,
     messages: WithParts[],
     olderThan: number,
+    scaleOverride?: number,
 ): ReasoningCandidate[] {
     const lastUserIndex = getLastRealUserMessageIndex(messages)
     if (lastUserIndex < 0) return []
 
-    const scale = getTokenCalibrationScale(messages, state)
+    const scale = scaleOverride ?? getTokenCalibrationScale(messages, state)
     let turnCounter = 0
     const candidates: ReasoningCandidate[] = []
     let prefixBlocked = false
@@ -328,6 +329,47 @@ export function resolveReasoningCandidates(
         }
     }
     return candidates
+}
+
+/** Resolve eligible old reasoning IDs without tokenizing text parts. */
+export function resolveEligibleReasoningIds(
+    state: SessionState,
+    messages: WithParts[],
+    olderThan: number,
+): Set<string> {
+    const lastUserIndex = getLastRealUserMessageIndex(messages)
+    const eligible = new Set<string>()
+    if (lastUserIndex < 0) return eligible
+
+    let turnCounter = 0
+    let prefixBlocked = false
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+        const msg = messages[messageIndex]
+        if (isMessageCompacted(state, msg)) continue
+        const parts = Array.isArray(msg.parts) ? msg.parts : []
+        const partTurns = new Map<number, number>()
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i] as any
+            if (part.type === "step-start") {
+                turnCounter++
+            } else if (part.type === "reasoning") {
+                partTurns.set(i, turnCounter)
+            }
+        }
+        if (msg.info.role !== "assistant" || messageIndex >= lastUserIndex || prefixBlocked)
+            continue
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i] as any
+            if (part.type !== "reasoning" || typeof part.id !== "string") continue
+            if (state.prune.reasoning.has(part.id)) continue
+            if (state.currentTurn - (partTurns.get(i) ?? 0) < olderThan) {
+                prefixBlocked = true
+                break
+            }
+            eligible.add(part.id)
+        }
+    }
+    return eligible
 }
 
 function reasoningSourceLabel(candidates: ReasoningCandidate[]): string {
@@ -602,7 +644,7 @@ function collectToolPruneParts(
     return parts
 }
 
-function currentToolPruneEffects(state: SessionState, id: string): ToolPruneEffects {
+export function currentToolPruneEffects(state: SessionState, id: string): ToolPruneEffects {
     return {
         defaultPruned: state.prune.tools.has(id),
         argumentsPruned: state.prune.toolArguments.has(id),
@@ -611,7 +653,7 @@ function currentToolPruneEffects(state: SessionState, id: string): ToolPruneEffe
     }
 }
 
-function resolveToolPruneTarget(
+export function resolveToolPruneTarget(
     part: PrunablePart,
     current: ToolPruneEffects,
     toolArguments: boolean,
@@ -760,6 +802,7 @@ export function resolveToolPruneWork(
     explicit: boolean,
     exclusions: Partial<ToolPruneExclusions> & { excludeActiveTurnPeerMessages?: boolean } = {},
     protectedSkillCallIds?: ReadonlySet<string>,
+    scaleOverride?: number,
 ) {
     return resolveToolPruneWorkWithMemo(
         state,
@@ -770,6 +813,7 @@ export function resolveToolPruneWork(
         exclusions,
         undefined,
         protectedSkillCallIds,
+        scaleOverride,
     )
 }
 
@@ -792,8 +836,9 @@ function resolveToolPruneWorkWithMemo(
         undefined,
         messages,
     ),
+    scaleOverride?: number,
 ) {
-    const scale = getTokenCalibrationScale(messages, state)
+    const scale = scaleOverride ?? getTokenCalibrationScale(messages, state)
     const parts = collectToolPruneParts(
         state,
         messages,
@@ -988,7 +1033,8 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         )
         return
     }
-    syncToolCache(state, config, logger, messages)
+    const scale = getTokenCalibrationScale(messages, state)
+    syncToolCache(state, config, logger, messages, scale)
     // Reusable planning passes are synchronous and finish before any await or
     // prune-state commit; later command invocations receive a fresh map.
     const estimateMemo: RequestToolPruneEstimateMemo = new WeakMap()
@@ -1010,10 +1056,11 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         parsed,
         estimateMemo,
         protectedSkillCallIds,
+        scale,
     )
     const toolCandidates: PruneCandidate[] = toolWork
     const workById = new Map(toolWork.map((item) => [item.id, item]))
-    const reasoningCandidates = resolveReasoningCandidates(state, messages, parsed.olderThan!)
+    const reasoningCandidates = resolveReasoningCandidates(state, messages, parsed.olderThan!, scale)
     const reasoningTokens = reasoningCandidates.reduce((sum, item) => sum + item.tokenCount, 0)
     // Sort by the original cache weights before replacing displayed estimates.
     const groups = buildOrderedGroups(toolCandidates).map((group) => ({
@@ -1083,6 +1130,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
             parsed,
             estimateMemo,
             protectedSkillCallIds,
+            scale,
         )
         const totalTokens = work.reduce((sum, item) => sum + item.delta.totalTokens, 0)
         const message = formatDryRunMessage(
@@ -1210,6 +1258,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
                 parsed,
                 estimateMemo,
                 protectedSkillCallIds,
+                scale,
             ).map((candidate) => [candidate.id, candidate]),
         )
         const unavailable = selectedSnapshotIds.filter(
@@ -1266,6 +1315,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         parsed,
         estimateMemo,
         protectedSkillCallIds,
+        scale,
     )
     const candidateIds: string[] = []
     const defaultIds: string[] = []
