@@ -19,7 +19,7 @@ export const PRUNE_REASON_LABELS: Record<PruneReason, string> = {
     extraction: "Extraction",
 }
 
-interface CompressionNotificationEntry {
+export interface CompressionNotificationEntry {
     blockId: number
     runId: number
     summary: string

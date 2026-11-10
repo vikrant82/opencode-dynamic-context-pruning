@@ -78,31 +78,6 @@ const getPermissionRules = (permissionConfigs: PermissionConfig[]): PermissionRu
     return rules
 }
 
-export const compressDisabledByOpencode = (...permissionConfigs: PermissionConfig[]): boolean => {
-    const match = findLastMatchingRule(getPermissionRules(permissionConfigs), (rule) =>
-        wildcardMatch("compress", rule.permission),
-    )
-
-    return match?.pattern === "*" && match.action === "deny"
-}
-
-export const resolveEffectiveCompressPermission = (
-    basePermission: PermissionAction,
-    hostPermissions: HostPermissionSnapshot,
-    agentName?: string,
-): PermissionAction => {
-    if (basePermission === "deny") {
-        return "deny"
-    }
-
-    return compressDisabledByOpencode(
-        hostPermissions.global,
-        agentName ? hostPermissions.agents[agentName] : undefined,
-    )
-        ? "deny"
-        : basePermission
-}
-
 export const hasExplicitToolPermission = (
     permissionConfig: PermissionConfig,
     tool: string,

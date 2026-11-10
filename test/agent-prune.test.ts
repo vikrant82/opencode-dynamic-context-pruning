@@ -914,7 +914,6 @@ test("notification suppression survives restart and resets on compaction", async
         f.id,
         f.logger,
         f.messages,
-        false,
     )
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(restarted, f.config, f.logger, f.hostPermissions, outbound)
@@ -1317,7 +1316,7 @@ test("post-prune application boundary survives restart before usage report", asy
     )
     await handler({}, { messages: structuredClone(f.messages) })
     const restarted = createSessionState()
-    await ensureSessionInitialized(f.client, restarted, f.id, f.logger, f.messages, false)
+    await ensureSessionInitialized(f.client, restarted, f.id, f.logger, f.messages)
     ;(f.messages[3].info as any).tokens = { input: 260000, cache: { read: 0, write: 0 } }
     await appendPruneNudge(
         restarted,

@@ -25,24 +25,18 @@ import { filterMessages, filterMessagesInPlace } from "./messages/shape"
 import { getLastUserMessage } from "./messages/query"
 import {
     analyzeRawSystemPrompt,
-    applyPendingManualTrigger,
     handleCompressTopicsCommand,
     handleContextCommand,
     handleDecompressCommand,
     handleHelpCommand,
-    handleManualToggleCommand,
-    handleManualTriggerCommand,
     handlePruneCommand,
-    handleRecompressCommand,
     handleStatsCommand,
     handleUnpruneCommand,
 } from "./commands"
 import { type HostPermissionSnapshot } from "./host-permissions"
-import { compressPermission, syncCompressPermissionState } from "./compress-permission"
 import {
     checkSession,
     ensureSessionInitialized,
-    loadManualModeSetting,
     saveSessionState,
     syncToolCache,
 } from "./state"
@@ -89,7 +83,6 @@ export function createSystemPromptHandler(
                         input.sessionID!,
                         logger,
                         messages,
-                        config.manualMode.enabled,
                     ),
                 )
             } catch (err: any) {
@@ -99,24 +92,8 @@ export function createSystemPromptHandler(
             }
         }
 
-        const persistedManualMode = input.sessionID
-            ? await loadManualModeSetting(input.sessionID, logger)
-            : undefined
-        if (
-            state &&
-            state.manualMode !== "compress-pending" &&
-            persistedManualMode !== undefined
-        ) {
-            state.manualMode = persistedManualMode ? "active" : false
-        }
-
         const isSubAgent = state?.isSubAgent ?? false
-        const manualMode = state
-            ? !!state.manualMode
-            : (persistedManualMode ?? !!config.manualMode.enabled)
-        const effectivePermission = state
-            ? compressPermission(state, config)
-            : config.compress.permission
+        const effectivePermission = config.compress.permission
 
         if (state && input.model?.limit?.context) {
             state.modelContextLimit = input.model.limit.context
@@ -150,7 +127,7 @@ export function createSystemPromptHandler(
         const newPrompt = renderSystemPrompt(
             runtimePrompts,
             buildProtectedToolsExtension(config.compress.protectedTools),
-            manualMode,
+            false,
             isSubAgent && config.experimental.allowSubAgents,
         )
         if (output.system.length > 0) {
@@ -198,11 +175,8 @@ export function createChatMessageTransformHandler(
             store,
             logger,
             output.messages,
-            config.manualMode.enabled,
         )
         if (!state) return
-
-        syncCompressPermissionState(state, config, hostPermissions, output.messages)
 
         if (state.isSubAgent && !config.experimental.allowSubAgents) {
             return
@@ -259,7 +233,6 @@ export function createChatMessageTransformHandler(
             compressionPriorities,
         )
         injectMessageIds(state, config, output.messages, compressionPriorities)
-        applyPendingManualTrigger(state, output.messages, logger)
         stripStaleMetadata(output.messages)
 
         // Session metrics snapshot (debug only)
@@ -296,7 +269,7 @@ export function createCommandExecuteHandler(
             return
         }
 
-        if (input.command === "dcp" || input.command === "dcp-compress") {
+        if (input.command === "dcp") {
             const messagesResponse = await client.session.messages({
                 path: { id: input.sessionID },
             })
@@ -309,21 +282,12 @@ export function createCommandExecuteHandler(
                     input.sessionID,
                     logger,
                     messages,
-                    config.manualMode.enabled,
                 ),
             )
 
-            syncCompressPermissionState(state, config, hostPermissions, messages)
-
-            const effectivePermission = compressPermission(state, config)
-            if (effectivePermission === "deny") {
-                return
-            }
-
             const args = (input.arguments || "").trim().split(/\s+/).filter(Boolean)
-            const isCompressCommand = input.command === "dcp-compress"
-            const subcommand = isCompressCommand ? "compress" : args[0]?.toLowerCase() || ""
-            const subArgs = isCompressCommand ? args : args.slice(1)
+            const subcommand = args[0]?.toLowerCase() || ""
+            const subArgs = args.slice(1)
 
             const commandCtx = {
                 client,
@@ -363,11 +327,6 @@ export function createCommandExecuteHandler(
                 throw new Error("__DCP_UNPRUNE_HANDLED__")
             }
 
-            if (subcommand === "manual") {
-                await handleManualToggleCommand(commandCtx, subArgs[0]?.toLowerCase())
-                throw new Error("__DCP_MANUAL_HANDLED__")
-            }
-
             if (subcommand === "topics") {
                 await handleCompressTopicsCommand({
                     ...commandCtx,
@@ -376,55 +335,12 @@ export function createCommandExecuteHandler(
                 throw new Error("__DCP_TOPICS_HANDLED__")
             }
 
-            if (subcommand === "compress") {
-                if (subArgs[0]?.toLowerCase() === "topics") {
-                    await handleCompressTopicsCommand({
-                        ...commandCtx,
-                        args: subArgs.slice(1),
-                    })
-                    throw new Error("__DCP_TOPICS_HANDLED__")
-                }
-
-                const userFocus = subArgs.join(" ").trim()
-                const prompt = await handleManualTriggerCommand(commandCtx, "compress", userFocus)
-                if (!prompt) {
-                    throw new Error("__DCP_MANUAL_TRIGGER_BLOCKED__")
-                }
-
-                state.manualMode = "compress-pending"
-                state.pendingManualTrigger = {
-                    sessionId: input.sessionID,
-                    prompt,
-                }
-                const rawArgs = (input.arguments || "").trim()
-                output.parts.length = 0
-                output.parts.push({
-                    type: "text",
-                    text: isCompressCommand
-                        ? rawArgs
-                            ? `/dcp-compress ${rawArgs}`
-                            : "/dcp-compress"
-                        : rawArgs
-                          ? `/dcp ${rawArgs}`
-                          : `/dcp ${subcommand}`,
-                })
-                return
-            }
-
             if (subcommand === "decompress") {
                 await handleDecompressCommand({
                     ...commandCtx,
                     args: subArgs,
                 })
                 throw new Error("__DCP_DECOMPRESS_HANDLED__")
-            }
-
-            if (subcommand === "recompress") {
-                await handleRecompressCommand({
-                    ...commandCtx,
-                    args: subArgs,
-                })
-                throw new Error("__DCP_RECOMPRESS_HANDLED__")
             }
 
             await handleHelpCommand(commandCtx)
@@ -447,10 +363,7 @@ export function createEventHandler(store: SessionStateStore, logger: Logger) {
         const event = input.event
         if (event?.type !== "message.part.updated") return
         const part = event.properties?.part
-        if (
-            part?.type !== "tool" ||
-            (part.tool !== "compress" && part.tool !== "dcp_compress")
-        )
+        if (part?.type !== "tool" || part.tool !== "dcp_compress")
             return
 
         const eventSessionId =
@@ -557,7 +470,7 @@ export function createToolExecuteAfterHandler(
         ) {
             return
         }
-        if (isSelfProtectedDcpTool(input.tool) || input.tool === "compress") {
+        if (isSelfProtectedDcpTool(input.tool)) {
             return
         }
         if (!config.prune?.nudge?.enabled && !config.delegatedCompress?.nudge?.enabled) {
@@ -579,7 +492,6 @@ export function createToolExecuteAfterHandler(
                 store,
                 logger,
                 messages,
-                config.manualMode.enabled,
             )
             if (!state || state.isSubAgent) {
                 return

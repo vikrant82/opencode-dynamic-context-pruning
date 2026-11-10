@@ -4,7 +4,6 @@ import type { PluginConfig } from "../../config"
 import type { RuntimePrompts } from "../../prompts/store"
 import { formatMessageIdTag } from "../../message-ids"
 import type { CompressionPriorityMap } from "../priority"
-import { compressPermission } from "../../compress-permission"
 import {
     getLastUserMessage,
     isIgnoredUserMessage,
@@ -39,11 +38,7 @@ export const injectCompressNudges = (
     prompts: RuntimePrompts,
     compressionPriorities?: CompressionPriorityMap,
 ): void => {
-    if (compressPermission(state, config) === "deny") {
-        return
-    }
-
-    if (state.manualMode) {
+    if (config.compress.permission === "deny") {
         return
     }
 
@@ -162,7 +157,7 @@ export const injectMessageIds = (
     messages: WithParts[],
     compressionPriorities?: CompressionPriorityMap,
 ): void => {
-    if (compressPermission(state, config) === "deny" || state.manualMode === "active") {
+    if (config.compress.permission === "deny") {
         return
     }
 

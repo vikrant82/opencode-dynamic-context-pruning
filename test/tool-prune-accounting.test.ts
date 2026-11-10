@@ -103,7 +103,6 @@ test("pending ownership survives persistence and undo does not refund a flushed 
         source.sessionId!,
         testLogger(),
         [],
-        false,
     )
     assert.equal(restored.prune.pendingToolTokens, 5)
     assert.deepEqual([...restored.prune.pendingDefaultToolIds], ["pending"])

@@ -278,26 +278,3 @@ test("skip flags preserve default protections while explicit globs still select 
     )
     assert.equal(explicit.excludedToolIds, undefined)
 })
-
-test("manual mode puts all tools on the table without requiring explicit globs", () => {
-    const state = buildState(10)
-    state.manualMode = "active"
-    addTool(state, "c1", "read", { turn: 2 })
-    addTool(state, "c2", "question", { turn: 2 })
-    addTool(state, "c3", "edit", { turn: 2 })
-    addTool(state, "c4", "write", { turn: 2 })
-    addTool(state, "c5", "serena_find_symbol", { turn: 2 })
-    addTool(state, "c6", "task", { turn: 2 })
-    const result = resolvePruneCandidates(
-        state,
-        buildPruneConfig({ protectedTools: ["serena_*", "task", "read"] }),
-        [],
-        { olderThan: 5 },
-    )
-    assert.deepEqual(
-        result.candidates.map((c) => c.id),
-        ["c1", "c2", "c3", "c4", "c5", "c6"],
-    )
-    assert.equal(result.skips.builtinSkip, 0)
-    assert.equal(result.skips.protected, 0)
-})

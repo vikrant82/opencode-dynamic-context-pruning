@@ -177,13 +177,12 @@ function selection(
     }
     const targetTools =
         !!parsed.toolGlobs || !!parsed.indexes || parsed.topN !== undefined || !parsed.reasoning
-    const inManualMode = Boolean(state.manualMode) || config.manualMode.enabled
     const work = resolveToolPruneWork(
         state,
         messages,
         targetTools ? candidates : [],
         parsed.toolArguments,
-        !!parsed.toolGlobs || inManualMode,
+        !!parsed.toolGlobs,
         {
             ...parsed,
             excludeActiveTurnPeerMessages: true,
@@ -275,7 +274,7 @@ function describe(s: ReturnType<typeof selection>, prompt?: { tokens: number }):
 export function createAgentPruneTool(ctx: Context): ToolDefinition {
     return tool({
         description:
-            `Prune historical tool content. Configured prune permission: ${ctx.config.prune.permission}. With configured and effective host allow, decide and execute autonomously without a separate human go-ahead; ask uses native approval and deny blocks. Follow the dcp-pruning skill. A pruning opportunity is for dcp_prune, not compress; manual compression requires <compress triggered manually> in user context. args: all, --older-than N, --tools globs, --indexes rows, --top-N, --reasoning, --tool-arguments, --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs, --dry-run. --tools selects calls; outputs are pruned by default. Whole arguments require explicit --tool-arguments on each request, apply to the same selected calls, and can be pruned after their results were removed. --skip-tool-outputs disables the whole default effect, including legacy question/error input scrubs; use it with --tool-arguments for arguments-only pruning. --skip-subagents preserves task inputs and outputs; --skip-subagents-inputs keeps briefs, including errored-task inputs; --skip-subagents-outputs keeps findings while allowing explicitly requested argument removal. These flags cover parent-session task launches/resumptions only, not child histories or peer tools. Answered inbound [Peer message · ...] envelopes are indexed as tool group peer_message (header preserved on default output prune; arguments N/A). Skips win and do not restore earlier prunes. Repeat desired argument and skip flags on apply; previews do not enable them. In manual mode, all tools are eligible by default without needing --tools *; in automatic mode, omitting all/--tools respects ordinary protections. all matches /dcp prune all: age 1, wildcard tools, top 5 eligible groups and reasoning by default, with mandatory task input/output preservation even with --tool-arguments or --tools task. all leaves other whole arguments intact unless explicitly opted in. To deliberately prune tasks, use --tools task without all. Override age, tools or top-N as needed; explicit flags without top-N select all matching groups. Dry-run is optional and never commits removals. Tool estimates describe newly removed payload minus replacement costs, not retained arguments or measured provider billing. /dcp unprune restores tool components owned by the batch without undoing earlier pruning. ` +
+            `Prune historical tool content. Configured prune permission: ${ctx.config.prune.permission}. With configured and effective host allow, decide and execute autonomously without a separate human go-ahead; ask uses native approval and deny blocks. Follow the dcp-pruning skill. A pruning opportunity is for dcp_prune, not compress; manual compression requires <compress triggered manually> in user context. args: all, --older-than N, --tools globs, --indexes rows, --top-N, --reasoning, --tool-arguments, --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs, --dry-run. --tools selects calls; outputs are pruned by default. Whole arguments require explicit --tool-arguments on each request, apply to the same selected calls, and can be pruned after their results were removed. --skip-tool-outputs disables the whole default effect, including legacy question/error input scrubs; use it with --tool-arguments for arguments-only pruning. --skip-subagents preserves task inputs and outputs; --skip-subagents-inputs keeps briefs, including errored-task inputs; --skip-subagents-outputs keeps findings while allowing explicitly requested argument removal. These flags cover parent-session task launches/resumptions only, not child histories or peer tools. Answered inbound [Peer message · ...] envelopes are indexed as tool group peer_message (header preserved on default output prune; arguments N/A). Skips win and do not restore earlier prunes. Repeat desired argument and skip flags on apply; previews do not enable them. Omitting all/--tools respects ordinary protections. all matches /dcp prune all: age 1, wildcard tools, top 5 eligible groups and reasoning by default, with mandatory task input/output preservation even with --tool-arguments or --tools task. all leaves other whole arguments intact unless explicitly opted in. To deliberately prune tasks, use --tools task without all. Override age, tools or top-N as needed; explicit flags without top-N select all matching groups. Dry-run is optional and never commits removals. Tool estimates describe newly removed payload minus replacement costs, not retained arguments or measured provider billing. /dcp unprune restores tool components owned by the batch without undoing earlier pruning. ` +
             caveat,
         args: { args: tool.schema.string() },
         async execute({ args }, toolCtx) {
@@ -292,7 +291,6 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                 ctx.stateStore,
                 ctx.logger,
                 messages,
-                ctx.config.manualMode.enabled,
             )
             if (!state || state.sessionId !== toolCtx.sessionID || state.isSubAgent)
                 throw new Error("Session unavailable or subagent pruning disabled")
@@ -369,7 +367,6 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                     ctx.stateStore,
                     ctx.logger,
                     current,
-                    ctx.config.manualMode.enabled,
                 )
                 await permitted()
                 if (

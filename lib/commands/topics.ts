@@ -1,12 +1,11 @@
 /**
  * DCP Compress Topics Command
  * Lists high-level compressible conversation topics with message ranges,
- * remaining uncompressed token counts, and ready-to-run /dcp-compress commands.
+ * remaining uncompressed token counts, and ready-to-run dcp_compress commands.
  *
  * Usage:
- *   /dcp-compress topics          - Instant local (non-LLM) topic breakdown
- *   /dcp-compress topics --llm    - Out-of-band LLM topic clustering (uses compress.model)
- *   /dcp topics [--llm]           - Alias
+ *   /dcp topics          - Instant local (non-LLM) topic breakdown
+ *   /dcp topics --llm    - Out-of-band LLM topic clustering (uses side model)
  */
 
 import { basename } from "path"
@@ -718,12 +717,12 @@ export function formatTopicsReport(options: {
             lines.push(`      Activity: ${details.join(" · ")}`)
         }
         const shortTopic = topic.title.replace(/"/g, "").slice(0, 48).trim()
-        lines.push(`      Run: /dcp-compress ${rangeLabel} ${shortTopic}`)
+        lines.push(`      Run: dcp_compress({ args: "--rows ${idx + 1} --keep \\"${shortTopic}\\"" })`)
         lines.push("")
     })
 
     if (!modelLabel) {
-        lines.push("  Tip: Use /dcp-compress topics --llm for LLM-clustered topic titles.")
+        lines.push("  Tip: Use /dcp topics --llm for LLM-clustered topic titles.")
     }
 
     return lines.join("\n")

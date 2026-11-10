@@ -22,7 +22,7 @@ export function buildPriorityMap(
     state: SessionState,
     messages: WithParts[],
 ): CompressionPriorityMap {
-    if (config.compress.mode !== "message" || state.manualMode === "active") {
+    if (config.compress.mode !== "message") {
         return new Map()
     }
     const priorities: CompressionPriorityMap = new Map()

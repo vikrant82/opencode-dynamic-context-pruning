@@ -1,39 +1,4 @@
-import type { PluginConfig } from "../config"
-import type { Logger } from "../logger"
-import type { PromptStore } from "../prompts/store"
 import type { CompressionBlock, CompressionMode, SessionState, WithParts } from "../state"
-import type { SessionStateStore } from "../state/store"
-
-export interface ToolContext {
-    client: any
-    state?: SessionState
-    stateStore?: SessionStateStore
-    logger: Logger
-    config: PluginConfig
-    prompts: PromptStore
-}
-
-export interface CompressRangeEntry {
-    startId: string
-    endId: string
-    summary: string
-}
-
-export interface CompressRangeToolArgs {
-    topic: string
-    content: CompressRangeEntry[]
-}
-
-export interface CompressMessageEntry {
-    messageId: string
-    topic: string
-    summary: string
-}
-
-export interface CompressMessageToolArgs {
-    topic: string
-    content: CompressMessageEntry[]
-}
 
 export interface BoundaryReference {
     kind: "message" | "compressed-block"
@@ -58,25 +23,6 @@ export interface SelectionResolution {
     messageTokenById: Map<string, number>
     toolIds: string[]
     requiredBlockIds: number[]
-}
-
-export interface ResolvedMessageCompression {
-    entry: CompressMessageEntry
-    selection: SelectionResolution
-    anchorMessageId: string
-}
-
-export interface ResolvedRangeCompression {
-    index: number
-    entry: CompressRangeEntry
-    selection: SelectionResolution
-    anchorMessageId: string
-}
-
-export interface ResolvedMessageCompressionsResult {
-    plans: ResolvedMessageCompression[]
-    skippedIssues: string[]
-    skippedCount: number
 }
 
 export interface ParsedBlockPlaceholder {

@@ -45,7 +45,6 @@ import { homedir } from "os"
 import { isAbsolute, join, resolve } from "path"
 import { pathToFileURL } from "url"
 import type { PluginConfig } from "../config"
-import { compressPermission } from "../compress-permission"
 import {
     isSkillDisabledByPermissions,
     isToolDisabledByPermissions,
@@ -1272,7 +1271,7 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
         } else {
             let dcpPrompt = 0
             if (prompts && config) {
-                const effectivePerm = compressPermission(state, config)
+                const effectivePerm = config.compress.permission
                 if (
                     effectivePerm !== "deny" &&
                     !(state.isSubAgent && !config.experimental.allowSubAgents)
@@ -1282,7 +1281,7 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                         const dcpText = renderSystemPrompt(
                             runtimePrompts,
                             buildProtectedToolsExtension(config.compress.protectedTools),
-                            !!state.manualMode,
+                            false,
                             state.isSubAgent && config.experimental.allowSubAgents,
                         )
                         dcpPrompt = countTokens(dcpText)

@@ -3,12 +3,9 @@ import { Plugin } from "@opencode/plugin"
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin"
 import { z } from "zod"
 import { getConfig, type PluginConfig } from "../lib/config"
-import { createCompressMessageTool } from "../lib/compress/message"
-import { createCompressRangeTool } from "../lib/compress/range"
 import { createAgentPruneTool } from "../lib/agent-prune"
 import { createDelegatedCompressTool } from "../lib/delegated-compress"
 import {
-    compressDisabledByOpencode,
     resolveDelegatedCompressHostPermission,
     resolvePruneHostPermission,
     type HostPermissionSnapshot,
@@ -38,7 +35,6 @@ import {
     handleSideGenerateHttpRequest,
     isWorkProfileEnv,
     normalizeToPermissionConfig,
-    parseHostModelRef,
     type V2AdapterRuntime,
 } from "./v2-adapter"
 import {
@@ -341,12 +337,6 @@ export async function setupDcpServer(
     if (preGlobalDelegatedCompressPermission === "deny") {
         config.delegatedCompress.permission = "deny"
     }
-    if (
-        config.compress.permission !== "deny" &&
-        compressDisabledByOpencode(hostPermissions.global)
-    ) {
-        config.compress.permission = "deny"
-    }
 
     const systemPromptHandler = createSystemPromptHandler(
         store,
@@ -643,9 +633,6 @@ export async function setupDcpServer(
             initializedState?.isSubAgent ?? (await isSubAgentSession(compatClient, sessionID))
         if (isSubAgent && input.tools) {
             const primaryOnlyTools = new Set(["dcp_compress", "dcp_prune"])
-            if (!config.experimental.allowSubAgents) {
-                primaryOnlyTools.add("compress")
-            }
             if (Array.isArray(input.tools)) {
                 const kept = input.tools.filter(
                     (t: any) => !t || !primaryOnlyTools.has(String(t.name ?? "")),
@@ -725,7 +712,7 @@ export async function setupDcpServer(
                     const signal: AbortSignal =
                         toolCtx?.signal ?? legacyToolCtx?.abort ?? new AbortController().signal
 
-                    if (name === "compress" || name === "dcp_compress") {
+                    if (name === "dcp_compress") {
                         await eventHandler({
                             event: {
                                 type: "message.part.updated",
@@ -789,7 +776,7 @@ export async function setupDcpServer(
 
                     try {
                         const outputText = await def.execute(args, bridgedContext)
-                        if (name === "compress" || name === "dcp_compress") {
+                        if (name === "dcp_compress") {
                             await eventHandler({
                                 event: {
                                     type: "message.part.updated",
@@ -812,7 +799,7 @@ export async function setupDcpServer(
                             content: [{ type: "text" as const, text: outputText }],
                         }
                     } catch (err) {
-                        if (name === "compress" || name === "dcp_compress") {
+                        if (name === "dcp_compress") {
                             await eventHandler({
                                 event: {
                                     type: "message.part.updated",
@@ -855,110 +842,53 @@ export async function setupDcpServer(
             })
             register1xTool("dcp_compress", delegatedCompressDef)
         }
-
-        if (config.compress.permission !== "deny") {
-            if (config.compress.mode === "message") {
-                register1xTool("compress", createCompressMessageTool(compressToolContext))
-            } else {
-                register1xTool("compress", createCompressRangeTool(compressToolContext))
-            }
-        }
     })
     if (typeof toolTransformReg?.dispose === "function") {
         disposers.push(() => toolTransformReg.dispose())
     }
 
-    // 5. Register /dcp and /dcp-compress commands via ctx.command.transform((editor) => editor.add(...))
-    if (config.commands.enabled && config.compress.permission !== "deny") {
+    // 5. Register /dcp command via ctx.command.transform((editor) => editor.add(...))
+    if (config.commands.enabled) {
         const commandTransformReg = await ctx.command.transform((editor) => {
-            const registerCommand = (name: "dcp" | "dcp-compress", description: string) => {
-                editor.add({
-                    name,
-                    description,
-                    async execute(invocation) {
-                        const legacyInvocation = invocation as typeof invocation & {
-                            args?: string
+            editor.add({
+                name: "dcp",
+                description: "Show available DCP commands",
+                async execute(invocation) {
+                    const legacyInvocation = invocation as typeof invocation & {
+                        args?: string
+                    }
+                    const sessionID = String(invocation.sessionID)
+                    const rawArgs =
+                        invocation?.prompt?.text ?? legacyInvocation?.args ?? ""
+                    const prevSessionID = runtime.activeCommandSessionID
+                    runtime.activeCommandSessionID = sessionID
+                    const output: {
+                        parts: Array<{ type: string; text?: string; ignored?: boolean }>
+                    } = { parts: [] }
+                    try {
+                        await commandExecuteHandler(
+                            {
+                                command: "dcp",
+                                sessionID,
+                                arguments: rawArgs,
+                            },
+                            output,
+                        )
+                    } catch (err: unknown) {
+                        const msg = err instanceof Error ? err.message : ""
+                        if (
+                            typeof msg === "string" &&
+                            msg.startsWith("__DCP_") &&
+                            msg.endsWith("__")
+                        ) {
+                            return
                         }
-                        const sessionID = String(invocation.sessionID)
-                        const rawArgs =
-                            invocation?.prompt?.text ?? legacyInvocation?.args ?? ""
-                        const prevSessionID = runtime.activeCommandSessionID
-                        runtime.activeCommandSessionID = sessionID
-                        const output: {
-                            parts: Array<{ type: string; text?: string; ignored?: boolean }>
-                            model?: unknown
-                            agent?: string
-                        } = { parts: [] }
-                        try {
-                            await commandExecuteHandler(
-                                {
-                                    command: name,
-                                    sessionID,
-                                    arguments: rawArgs,
-                                },
-                                output,
-                            )
-                        } catch (err: unknown) {
-                            const msg = err instanceof Error ? err.message : ""
-                            if (
-                                typeof msg === "string" &&
-                                msg.startsWith("__DCP_") &&
-                                msg.endsWith("__")
-                            ) {
-                                return
-                            }
-                            throw err
-                        } finally {
-                            runtime.activeCommandSessionID = prevSessionID
-                        }
-
-                        // If manual compress trigger was armed (output.parts populated), admit trigger prompt
-                        const state = store.peek(sessionID)
-                        if (output.parts.length > 0 && state?.pendingManualTrigger) {
-                            const cmdCfg =
-                                rawHostCfg.commands?.[name] ??
-                                rawHostCfg.command?.[name] ??
-                                (name === "dcp"
-                                    ? (rawHostCfg.commands?.["dcp-compress"] ??
-                                      rawHostCfg.command?.["dcp-compress"])
-                                    : undefined)
-                            const parsedModel = parseHostModelRef(
-                                output.model ?? cmdCfg?.model ?? config.compress.model,
-                            )
-                            const cmdAgent =
-                                typeof output.agent === "string" && output.agent
-                                    ? output.agent
-                                    : typeof cmdCfg?.agent === "string" && cmdCfg.agent
-                                      ? cmdCfg.agent
-                                      : undefined
-                            await compatClient.session.prompt({
-                                path: { id: sessionID },
-                                body: {
-                                    parts: output.parts,
-                                    agent: cmdAgent,
-                                    model: parsedModel
-                                        ? {
-                                              providerID: parsedModel.providerID,
-                                              modelID: parsedModel.modelID,
-                                          }
-                                        : undefined,
-                                    variant: parsedModel?.variant,
-                                    files: invocation?.prompt?.files,
-                                    agents: invocation?.prompt?.agents,
-                                    skills: invocation?.prompt?.skills,
-                                    delivery: invocation?.delivery,
-                                },
-                            })
-                        }
-                    },
-                })
-            }
-
-            registerCommand("dcp", "Show available DCP commands")
-            registerCommand(
-                "dcp-compress",
-                "Trigger DCP manual compression with: /dcp-compress [focus|mXXXX..mYYYY|topics [--llm]]",
-            )
+                        throw err
+                    } finally {
+                        runtime.activeCommandSessionID = prevSessionID
+                    }
+                },
+            })
         })
         if (typeof commandTransformReg?.dispose === "function") {
             disposers.push(() => commandTransformReg.dispose())

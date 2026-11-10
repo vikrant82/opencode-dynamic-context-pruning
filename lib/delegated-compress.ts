@@ -66,8 +66,7 @@ import {
     wrapCompressedSummary,
 } from "./compress/state"
 import { applyPendingCompressionDurations } from "./compress/timing"
-import { sendCompressNotification } from "./ui/notification"
-import type { NotificationEntry } from "./compress/pipeline"
+import { sendCompressNotification, type CompressionNotificationEntry } from "./ui/notification"
 import { buildSummaryBudgetExtension } from "./prompts/extensions/tool"
 import type { BoundaryReference, SearchContext, SelectionResolution } from "./compress/types"
 
@@ -1007,7 +1006,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                 ctx.stateStore,
                 ctx.logger,
                 messages,
-                ctx.config.manualMode.enabled,
             )
             if (!state || state.sessionId !== toolCtx.sessionID || state.isSubAgent) {
                 throw new Error("Session unavailable or subagent delegated compression disabled")
@@ -1278,7 +1276,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                     ctx.stateStore,
                     ctx.logger,
                     currentMessages,
-                    ctx.config.manualMode.enabled,
                 )
                 await permitted()
                 if (
@@ -1416,7 +1413,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                 }
 
                 const appliedLines: string[] = []
-                const notifications: NotificationEntry[] = []
+                const notifications: CompressionNotificationEntry[] = []
                 let totalSavedTokens = 0
 
                 if (preparedSuccesses.length > 0) {

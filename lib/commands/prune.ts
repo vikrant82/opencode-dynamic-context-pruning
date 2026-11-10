@@ -133,7 +133,6 @@ export function resolvePruneCandidates(
     } & Partial<ToolPruneExclusions>,
 ): PruneResolution {
     const explicit = !!options.toolGlobs && options.toolGlobs.length > 0
-    const inManualMode = Boolean(state.manualMode) || config.manualMode.enabled
     const covered = collectCoveredToolIds(state, messages)
     const skips: PruneSkips = { protected: 0, builtinSkip: 0, compressed: 0, alreadyPruned: 0 }
     const candidates: PruneCandidate[] = []
@@ -173,15 +172,13 @@ export function resolvePruneCandidates(
                 skips.alreadyPruned++
                 continue
             }
-            if (!inManualMode) {
-                if (BUILTIN_SKIP_TOOLS.has(entry.tool)) {
-                    skips.builtinSkip++
-                    continue
-                }
-                if (isToolNameProtected(entry.tool, config.commands.protectedTools)) {
-                    skips.protected++
-                    continue
-                }
+            if (BUILTIN_SKIP_TOOLS.has(entry.tool)) {
+                skips.builtinSkip++
+                continue
+            }
+            if (isToolNameProtected(entry.tool, config.commands.protectedTools)) {
+                skips.protected++
+                continue
             }
         }
         if (covered.has(id)) {
@@ -205,7 +202,7 @@ export function resolvePruneCandidates(
                 part,
                 current,
                 !!options.toolArguments,
-                explicit || inManualMode,
+                explicit,
                 options,
             )
             if (!hasNewToolPruneEffects(part, current, target)) {
@@ -213,7 +210,7 @@ export function resolvePruneCandidates(
                     part,
                     current,
                     !!options.toolArguments,
-                    explicit || inManualMode,
+                    explicit,
                     {},
                 )
                 if (hasNewToolPruneEffects(part, current, baseline)) excludedToolIds.add(id)
@@ -509,7 +506,7 @@ const PRUNE_USAGE = [
     "  --indexes and --top-N are mutually exclusive; both compose with --tools.",
     "  Outputs are pruned by default; whole arguments are not. Skip flags win and do not restore earlier prunes.",
     "  /dcp prune all ignores ordinary protections but preserves task inputs and outputs, even with --tool-arguments.",
-    "  In manual mode, all tools are eligible by default without needing --tools *. In automatic mode, omit all/--tools to respect ordinary protections.",
+    "  Omit all/--tools to respect ordinary protections.",
     "  To deliberately prune tasks, use --tools task without all. Use --older-than N --top-5 to select the top 5 groups.",
     "  Answered inbound [Peer message · ...] envelopes are indexed as tool group peer_message (header line preserved on prune).",
     "  Reasoning stays eligible only before the latest user message; unprune cannot restore it.",
@@ -992,13 +989,12 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
     })
     const hasIndexSelection = parsed.indexes !== undefined || parsed.topN !== undefined
     const targetTools = !!parsed.toolGlobs || hasIndexSelection || !parsed.reasoning
-    const inManualMode = Boolean(state.manualMode) || config.manualMode.enabled
     const toolWork = resolveToolPruneWorkWithMemo(
         state,
         messages,
         targetTools ? resolution.candidates : [],
         parsed.toolArguments,
-        !!parsed.toolGlobs || inManualMode,
+        !!parsed.toolGlobs,
         parsed,
         estimateMemo,
     )
@@ -1070,7 +1066,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
             messages,
             effectiveCandidates,
             parsed.toolArguments,
-            !!parsed.toolGlobs || inManualMode,
+            !!parsed.toolGlobs,
             parsed,
             estimateMemo,
         )
@@ -1196,7 +1192,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
                 messages,
                 eligibilityResolution.candidates,
                 parsed.toolArguments,
-                !!effectiveToolGlobs || inManualMode,
+                !!effectiveToolGlobs,
                 parsed,
                 estimateMemo,
             ).map((candidate) => [candidate.id, candidate]),
@@ -1251,7 +1247,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         messages,
         effectiveCandidates,
         parsed.toolArguments,
-        !!effectiveToolGlobs || inManualMode,
+        !!effectiveToolGlobs,
         parsed,
         estimateMemo,
     )

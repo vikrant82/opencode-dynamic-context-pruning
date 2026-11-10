@@ -132,11 +132,6 @@ export interface Prune {
     preview: PrunePreview | null
 }
 
-export interface PendingManualTrigger {
-    sessionId: string
-    prompt: string
-}
-
 export interface MessageIdState {
     byRawId: Map<string, string>
     byRef: Map<string, string>
@@ -206,9 +201,6 @@ export interface SessionState {
     delegatedCompressListing?: DelegatedCompressListing
     sessionId: string | null
     isSubAgent: boolean
-    manualMode: false | "active" | "compress-pending"
-    compressPermission: "ask" | "allow" | "deny" | undefined
-    pendingManualTrigger: PendingManualTrigger | null
     prune: Prune
     nudges: Nudges
     stats: SessionStats

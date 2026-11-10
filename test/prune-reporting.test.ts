@@ -29,7 +29,6 @@ import { sendUnifiedNotification } from "../lib/ui/notification"
 import { getSessionStatsSnapshot } from "../lib/ui/utils"
 import { applyCompressionState } from "../lib/compress/state"
 import { handleDecompressCommand } from "../lib/commands/decompress"
-import { handleRecompressCommand } from "../lib/commands/recompress"
 import { estimateToolPruneDelta } from "../lib/messages/tool-pruning"
 
 function fixture(input: unknown = { giant: "retained ".repeat(1000) }, output = "small") {
@@ -179,7 +178,7 @@ test("arguments-only reports charge the actual remaining delta and omit skipped 
     assert.deepEqual(f.ctx.messages, source)
 })
 
-test("compression, decompress and recompress preserve signed tool contributions", async () => {
+test("compression and decompress preserve signed tool contributions", async () => {
     const f = fixture()
     await handlePruneCommand(f.ctx)
     const selection = {
@@ -210,9 +209,6 @@ test("compression, decompress and recompress preserve signed tool contributions"
     assert.equal(f.ctx.state.prune.pendingToolTokens, 0)
     await handleDecompressCommand({ ...f.ctx, args: ["1"] })
     assert.equal(f.ctx.state.stats.totalPruneTokens, f.expected)
-    assert.equal(f.ctx.state.stats.pruneTokenCounter, 0)
-    await handleRecompressCommand({ ...f.ctx, args: ["1"] })
-    assert.equal(f.ctx.state.stats.totalPruneTokens, f.expected + 30)
     assert.equal(f.ctx.state.stats.pruneTokenCounter, 0)
     assert.equal(f.ctx.state.stats.toolDefaultPruneTokens, f.expected)
 })

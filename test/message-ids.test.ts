@@ -76,7 +76,7 @@ test("checkSession resets message id aliases after native compaction", async () 
     state.messageIds.byRef.set("m9999", "old-message-9999")
     state.messageIds.nextRef = 9999
 
-    await checkSession({} as any, store, logger, messages, false)
+    await checkSession({} as any, store, logger, messages)
 
     assert.equal(state.lastCompaction, 2)
     assert.equal(state.messageIds.byRawId.size, 0)

@@ -28,7 +28,6 @@ async function initialize(source: SessionState): Promise<SessionState> {
         source.sessionId!,
         testLogger(),
         [],
-        false,
     )
     return state
 }
@@ -114,7 +113,6 @@ test("prune preview persists and restores across session initialization", async 
         source.sessionId!,
         logger,
         [],
-        false,
     )
     assert.deepEqual(state.prune.preview, source.prune.preview)
 })

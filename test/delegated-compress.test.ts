@@ -9,7 +9,7 @@ import {
     resolveStaleTopicCandidates,
 } from "../lib/delegated-compress"
 import { appendPruneNudge, createAgentPruneTool } from "../lib/agent-prune"
-import { createCompressRangeTool } from "../lib/compress/range"
+import { applyCompressionState } from "../lib/compress/state"
 import { prune } from "../lib/messages/prune"
 import {
     SessionStateStore,
@@ -548,10 +548,6 @@ test("parallel side calls respect concurrency cap, clean up ephemeral sessions, 
         outbound.some((m) => m.parts.some((p: any) => p.text?.includes("<dcp-message-id>b1</dcp-message-id>"))),
         true,
     )
-    assert.equal(
-        outbound.some((m) => m.parts.some((p: any) => /<dcp-message-id>m\d+<\/dcp-message-id>/.test(p.text ?? ""))),
-        false,
-    )
 
     // Verify /dcp decompress b1 restores row 1 messages
     const ignoredSent: string[] = []
@@ -687,11 +683,9 @@ test("partial failure and freeze mismatch skip affected ranges while applying va
     assert.match(freezeResult, /0 compressed, 1 failed\/skipped/)
 })
 
-test(" enforces primary-session-only, host permissions, and manualMode independence", async () => {
+test("enforces primary-session-only and host permissions", async () => {
     const f = buildDelegatedFixture()
 
-    // Works in manualMode without <compress triggered manually>
-    f.config.manualMode.enabled = true
     const topicsOut = await f.tool.execute({ args: "topics" }, f.toolCtx)
     assert.match(topicsOut, /DCP compressible topics/)
 
@@ -752,7 +746,6 @@ test("stale topics nudge checks age, file/tool overlap, growth episode, and merg
         f.stateStore,
         f.logger,
         f.messages,
-        f.config.manualMode.enabled,
     ))!
 
     // Turns 1 (turnsAgo=4, src/auth.ts, read) and 2 (turnsAgo=3, src/billing.ts, bash) are >= 3 turns old
@@ -892,28 +885,33 @@ test("(b) dcp_prune inside a selected range between topics and --rows succeeds, 
     )
     assert.match(compressRes, /row #1 → b1/)
 
-    // 2. Re-run topics (remaining rows: #1 billing, #2 db), then compress billing via range compress tool in between -> --rows 1 fails closed
+    // 2. Re-run topics (remaining rows: #1 billing, #2 db), then compress billing in between -> --rows 1 fails closed
     await f.tool.execute({ args: "topics" }, f.toolCtx)
-    const rangeCompressTool = createCompressRangeTool({
-        client: f.client,
+    applyCompressionState(
         state,
-        stateStore: f.stateStore,
-        logger: f.logger,
-        config: f.config,
-        prompts: new PromptStore(f.logger, "/tmp", false),
-    })
-    await rangeCompressTool.execute(
         {
             topic: "Billing webhook",
-            content: [
-                {
-                    startId: "m0003",
-                    endId: "m0004",
-                    summary: "Compressed billing turn via range compress tool.",
-                },
-            ],
+            batchTopic: "Billing webhook",
+            startId: "m0003",
+            endId: "m0004",
+            mode: "range",
+            runId: 2,
+            compressMessageId: "a_5",
+            summaryTokens: 12,
         },
-        f.toolCtx as any,
+        {
+            messageIds: ["u_2", "a_2"],
+            toolIds: ["call_2"],
+            messageTokenById: new Map([
+                ["u_2", 20],
+                ["a_2", 100],
+            ]),
+            requiredBlockIds: [],
+        } as any,
+        "u_2",
+        2,
+        "Compressed billing turn.",
+        [],
     )
 
     await assert.rejects(

@@ -229,6 +229,10 @@ describe("07-opencode-dcp v2 port seams", () => {
                     nudge: { enabled: true, frequency: 5 },
                     protectedTools: [],
                 },
+                delegatedCompress: {
+                    enabled: true,
+                    permission: "ask",
+                },
                 compress: {
                     mode: "range",
                     permission: "ask",
@@ -591,7 +595,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         await res.cleanup()
     })
 
-    it("wires dcp_prune and compress tools via editor.add with codemode:false, ctx.permission.assert, and toolCtx.progress", async () => {
+    it("wires dcp_prune and dcp_compress tools via editor.add with codemode:false, ctx.permission.assert, and toolCtx.progress", async () => {
         const addedTools: any[] = []
         const assertCalls: any[] = []
 
@@ -629,11 +633,35 @@ describe("07-opencode-dcp v2 port seams", () => {
                             time: { created: 2000, updated: 2000 },
                             content: [{ type: "text", text: "assistant reply" }],
                         },
+                        {
+                            type: "user",
+                            id: "m3",
+                            time: { created: 3000 },
+                            text: "second user message",
+                        },
+                        {
+                            type: "assistant",
+                            id: "m4",
+                            time: { created: 4000, updated: 4000 },
+                            content: [{ type: "text", text: "second assistant reply" }],
+                        },
+                        {
+                            type: "user",
+                            id: "m5",
+                            time: { created: 5000 },
+                            text: "third user message",
+                        },
+                        {
+                            type: "assistant",
+                            id: "m6",
+                            time: { created: 6000, updated: 6000 },
+                            content: [{ type: "text", text: "third assistant reply" }],
+                        },
                     ],
                     todo: async () => [],
                     prompt: async () => ({ messageID: "msg_p1" }),
                     synthetic: async () => ({ messageID: "msg_syn" }),
-                    generate: async () => ({ text: "" }),
+                    generate: async () => ({ text: "Compressed summary of m1..m2" }),
                     abort: async () => {},
                 },
                 permission: {
@@ -649,7 +677,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         )
 
         const pruneTool = addedTools.find((t) => t.name === "dcp_prune")
-        const compressTool = addedTools.find((t) => t.name === "compress")
+        const compressTool = addedTools.find((t) => t.name === "dcp_compress")
         assert.ok(pruneTool)
         assert.ok(compressTool)
         assert.deepEqual(pruneTool.options, { codemode: false })
@@ -658,20 +686,21 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.ok(compressTool.input)
 
         const progressCalls: any[] = []
-        const compressResult = await compressTool.execute(
-            {
-                topic: "auth",
-                content: [
-                    {
-                        startId: "m0001",
-                        endId: "m0002",
-                        summary: "Compressed summary of m1..m2",
-                    },
-                ],
-            },
+        await compressTool.execute(
+            { args: "topics" },
             {
                 sessionID: "ses_tool_1",
-                messageID: "m2",
+                messageID: "m6",
+                id: "call_topics_1",
+                agent: "build",
+                signal: new AbortController().signal,
+            },
+        )
+        const compressResult = await compressTool.execute(
+            { args: '--rows 1 --keep "preserve auth"' },
+            {
+                sessionID: "ses_tool_1",
+                messageID: "m6",
                 id: "call_compress_1",
                 agent: "build",
                 signal: new AbortController().signal,
@@ -681,20 +710,14 @@ describe("07-opencode-dcp v2 port seams", () => {
             },
         )
         assert.equal("output" in compressResult, false)
-        assert.deepEqual(compressResult, {
-            content: [
-                {
-                    type: "text",
-                    text: "Compressed 2 messages into [Compressed conversation section].",
-                },
-            ],
-        })
+        assert.equal(compressResult.content[0]?.type, "text")
+        assert.match(compressResult.content[0]?.text ?? "", /row #1 → b1/)
 
         const pruneResult = await pruneTool.execute(
             { args: "--dry-run" },
             {
                 sessionID: "ses_tool_1",
-                messageID: "m2",
+                messageID: "m6",
                 id: "call_prune_1",
                 agent: "build",
                 signal: new AbortController().signal,
@@ -719,11 +742,11 @@ describe("07-opencode-dcp v2 port seams", () => {
         })
 
         assert.equal(assertCalls.length, 1)
-        assert.equal(assertCalls[0].action, "compress")
+        assert.equal(assertCalls[0].action, "dcp_compress")
         assert.equal(assertCalls[0].sessionID, "ses_tool_1")
         assert.deepEqual(assertCalls[0].source, {
             type: "tool",
-            messageID: "m2",
+            messageID: "m6",
             id: "call_compress_1",
         })
         await res.cleanup()
@@ -860,7 +883,6 @@ describe("07-opencode-dcp v2 port seams", () => {
         const subagentTools: Record<string, any> = {
             dcp_compress: { description: "delegated" },
             dcp_prune: { description: "prune" },
-            compress: { description: "compress" },
             read: { description: "read" },
         }
         await contextHookFn({
@@ -880,7 +902,6 @@ describe("07-opencode-dcp v2 port seams", () => {
         })
         assert.equal("dcp_compress" in subagentTools, false)
         assert.equal("dcp_prune" in subagentTools, false)
-        assert.equal("compress" in subagentTools, false)
         assert.ok(subagentTools.read)
 
         await res.cleanup()
@@ -1195,126 +1216,6 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.deepEqual(toolResultPart.providerMetadata, { anthropic: { signature: "sig_tr" } })
     })
 
-    it("I2: applies dcp-compress agent/model overrides via ctx.session.switchAgent and ctx.session.switchModel and passes clean SessionPromptInput to ctx.session.prompt", async () => {
-        const addedCommands: any[] = []
-        const switchAgentCalls: any[] = []
-        const switchModelCalls: any[] = []
-        const promptCalls: any[] = []
-
-        const res = await setupDcpServer(
-            makeMockServerContext(tmpDir, {
-                options: {
-                    commands: {
-                        "dcp-compress": {
-                            template: "",
-                            agent: "compressor",
-                            model: {
-                                providerID: "anthropic",
-                                model: "claude-haiku-4-5",
-                                variant: "fast",
-                            },
-                        },
-                    },
-                },
-                command: {
-                    list: async () => [],
-                    transform: async (cb: (editor: any) => void) => {
-                        cb({
-                            add(cmd: any) {
-                                addedCommands.push(cmd)
-                            },
-                            get: () => undefined,
-                            replace: () => {},
-                            remove: () => {},
-                            list: () => addedCommands,
-                        })
-                        return { dispose: async () => {} }
-                    },
-                },
-                session: {
-                    hook: async () => ({ dispose: async () => {} }),
-                    get: async () => ({
-                        id: "ses_i2",
-                        agent: "build",
-                        messages: [
-                            {
-                                id: "m_u1",
-                                role: "user",
-                                content: [{ type: "text", text: "Hello world" }],
-                            },
-                            {
-                                id: "m_a1",
-                                role: "assistant",
-                                content: [{ type: "text", text: "Assistant response" }],
-                            },
-                        ],
-                    }),
-                    context: async () => [
-                        {
-                            id: "m_u1",
-                            role: "user",
-                            content: [{ type: "text", text: "Hello world" }],
-                        },
-                        {
-                            id: "m_a1",
-                            role: "assistant",
-                            content: [{ type: "text", text: "Assistant response" }],
-                        },
-                    ],
-                    todo: async () => [],
-                    switchAgent: async (arg: any) => {
-                        switchAgentCalls.push(arg)
-                    },
-                    switchModel: async (arg: any) => {
-                        switchModelCalls.push(arg)
-                    },
-                    prompt: async (arg: any) => {
-                        promptCalls.push(arg)
-                        return { messageID: "msg_p_i2" }
-                    },
-                    synthetic: async () => ({ messageID: "msg_s_i2" }),
-                    generate: async () => ({ text: "" }),
-                    abort: async () => {},
-                },
-            }),
-        )
-
-        const compressCmd = addedCommands.find((c) => c.name === "dcp-compress")
-        assert.ok(compressCmd)
-
-        await compressCmd.execute({
-            sessionID: "ses_i2",
-            prompt: {
-                text: "auth flow",
-                files: [{ uri: "file:///repo/auth.ts" }],
-            },
-            delivery: "steer",
-        })
-
-        assert.equal(switchAgentCalls.length, 1)
-        assert.deepEqual(switchAgentCalls[0], {
-            sessionID: "ses_i2",
-            agent: "compressor",
-        })
-        assert.equal(switchModelCalls.length, 1)
-        assert.deepEqual(switchModelCalls[0], {
-            sessionID: "ses_i2",
-            model: {
-                providerID: "anthropic",
-                id: "claude-haiku-4-5",
-                variant: "fast",
-            },
-        })
-        assert.equal(promptCalls.length, 1)
-        assert.equal(promptCalls[0].sessionID, "ses_i2")
-        assert.equal(promptCalls[0].text, "/dcp-compress auth flow")
-        assert.deepEqual(promptCalls[0].files, [{ uri: "file:///repo/auth.ts" }])
-        assert.equal(promptCalls[0].delivery, "steer")
-        assert.equal("model" in promptCalls[0], false)
-        assert.equal("agent" in promptCalls[0], false)
-        await res.cleanup()
-    })
-
     it("I3: adapts 2.1.4 session.tool.called/success and session.compaction.ended events in ctx.event.subscribe", async () => {
         const eventsToEmit: any[] = [
             {
@@ -1324,7 +1225,7 @@ describe("07-opencode-dcp v2 port seams", () => {
                     sessionID: "ses_i3",
                     assistantMessageID: "msg_i3_1",
                     id: "call_i3_1",
-                    name: "compress",
+                    name: "dcp_compress",
                     input: {},
                 },
             },
@@ -1335,7 +1236,7 @@ describe("07-opencode-dcp v2 port seams", () => {
                     sessionID: "ses_i3",
                     assistantMessageID: "msg_i3_1",
                     id: "call_i3_1",
-                    name: "compress",
+                    name: "dcp_compress",
                     content: [{ type: "text", text: "compressed" }],
                     metadata: {},
                 },
@@ -1956,9 +1857,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         )
 
         const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
-        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
         assert.ok(dcpCmd)
-        assert.ok(dcpCompressCmd)
 
         await dcpCmd.execute({
             sessionID: "ses_topics_llm",
@@ -1980,16 +1879,6 @@ describe("07-opencode-dcp v2 port seams", () => {
             true,
             "expected LLM topic title in synthetic output",
         )
-
-        await dcpCompressCmd.execute({
-            sessionID: "ses_topics_llm",
-            prompt: { text: "topics --llm" },
-            delivery: "steer",
-        })
-        assert.equal(promptCalls.length, 0)
-        assert.equal(generateCalls.length, 2)
-        assert.equal(syntheticCalls.length, 2)
-        assert.equal(syntheticCalls[1].text.includes("Auth token expiry & clock skew fix"), true)
 
         await res.cleanup()
     })
@@ -2387,9 +2276,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         )
 
         const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
-        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
         assert.ok(dcpCmd)
-        assert.ok(dcpCompressCmd)
         assert.ok(generateHook)
 
         // Start side call 1 (/dcp topics --llm) on ses_overlap
@@ -2441,8 +2328,8 @@ describe("07-opencode-dcp v2 port seams", () => {
             },
         )
 
-        // Start overlapping side call 2 (/dcp-compress topics --llm) on the SAME session before call 1's generateHook runs
-        const call2Promise = dcpCompressCmd.execute({
+        // Start overlapping side call 2 (/dcp topics --llm) on the SAME session before call 1's generateHook runs
+        const call2Promise = dcpCmd.execute({
             sessionID: "ses_overlap",
             prompt: { text: "topics --llm" },
             delivery: "steer",
@@ -3194,9 +3081,7 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         res.runtime.sessionActiveProvider.set("ses_i8d", "openai")
         const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
-        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
         assert.ok(dcpCmd)
-        assert.ok(dcpCompressCmd)
         assert.ok(generateHook)
         assert.ok(httpHook)
 
@@ -3210,7 +3095,7 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         // Update compress.model to openai/gpt-4.1-nano and start overlapping call 2 on the exact same messages
         res.config!.compress.model = "openai/gpt-4.1-nano"
-        const call2Promise = dcpCompressCmd.execute({
+        const call2Promise = dcpCmd.execute({
             sessionID: "ses_i8d",
             prompt: { text: "topics --llm" },
             delivery: "steer",
@@ -4915,10 +4800,10 @@ describe("07-opencode-dcp v2 port seams", () => {
             },
         )
 
-        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
-        assert.ok(dcpCompressCmd)
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        assert.ok(dcpCmd)
 
-        await dcpCompressCmd.execute({
+        await dcpCmd.execute({
             sessionID: "ses_copilot_opus",
             prompt: { text: "topics --llm" },
             delivery: "steer",
@@ -5044,10 +4929,10 @@ describe("07-opencode-dcp v2 port seams", () => {
             },
         )
 
-        const dcpCompressCmd = addedCommands.find((c: any) => c.name === "dcp-compress")
-        assert.ok(dcpCompressCmd)
+        const dcpCmd = addedCommands.find((c: any) => c.name === "dcp")
+        assert.ok(dcpCmd)
 
-        await dcpCompressCmd.execute({
+        await dcpCmd.execute({
             sessionID: "ses_copilot_fail",
             prompt: { text: "topics --llm" },
             delivery: "steer",

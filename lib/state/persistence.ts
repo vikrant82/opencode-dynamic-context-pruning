@@ -121,7 +121,6 @@ export async function saveSessionState(
             delegatedCompressEpisode: sessionState.delegatedCompressEpisode,
             delegatedCompressListing: sessionState.delegatedCompressListing,
             sessionName: sessionName,
-            manualMode: !!sessionState.manualMode,
             ...(typeof sessionState.rawSystemPromptTokens === "number" &&
             Number.isFinite(sessionState.rawSystemPromptTokens) &&
             sessionState.rawSystemPromptTokens > 0
@@ -378,58 +377,6 @@ function normalizeComponentState(state: PersistedSessionState): void {
             ((!defaultKnown || !argumentsKnown) &&
                 (pruneTokenCounter !== 0 || totalPruneTokens !== 0)),
     }
-}
-
-function emptyPersistedState(manualMode: boolean): PersistedSessionState {
-    return {
-        manualMode,
-        prune: {
-            tools: {},
-            reasoning: {},
-            messages: {
-                byMessageId: {},
-                blocksById: {},
-                activeBlockIds: [],
-                activeByAnchorMessageId: {},
-                nextBlockId: 1,
-                nextRunId: 1,
-            },
-        },
-        nudges: {
-            contextLimitAnchors: [],
-            turnNudgeAnchors: [],
-            iterationNudgeAnchors: [],
-        },
-        stats: {
-            pruneTokenCounter: 0,
-            totalPruneTokens: 0,
-            accountingVersion: 2,
-            toolDefaultPruneTokens: 0,
-            toolArgumentPruneTokens: 0,
-            hasLegacyEstimates: false,
-        },
-        lastUpdated: new Date().toISOString(),
-    }
-}
-
-export async function loadManualModeSetting(
-    sessionId: string,
-    logger: Logger,
-): Promise<boolean | undefined> {
-    const state = await loadSessionState(sessionId, logger)
-    return typeof state?.manualMode === "boolean" ? state.manualMode : undefined
-}
-
-export async function saveManualModeSetting(
-    sessionId: string,
-    manualMode: boolean,
-    logger: Logger,
-): Promise<void> {
-    const existing = await loadSessionState(sessionId, logger)
-    const state = existing ?? emptyPersistedState(manualMode)
-    state.manualMode = manualMode
-    state.lastUpdated = new Date().toISOString()
-    await writePersistedSessionState(sessionId, state, logger)
 }
 
 export interface AggregatedStats {

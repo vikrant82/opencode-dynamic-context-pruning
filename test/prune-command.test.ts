@@ -632,7 +632,6 @@ test("restart preserves argument preview IDs and an upgrade undo over a legacy d
         ctx.sessionId,
         ctx.logger,
         ctx.messages,
-        false,
     )
     assert.equal(restarted.prune.preview?.toolArguments, true)
     assert.deepEqual(restarted.prune.preview?.groups, [{ tool: "bash", ids: ["legacy"] }])
@@ -652,7 +651,6 @@ test("restart preserves argument preview IDs and an upgrade undo over a legacy d
         ctx.sessionId,
         ctx.logger,
         ctx.messages,
-        false,
     )
     await handleUnpruneCommand({ ...ctx, state: afterCommit, args: [] })
     assert.equal(afterCommit.prune.tools.get("legacy"), 55)

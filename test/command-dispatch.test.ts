@@ -2,11 +2,9 @@ import "./prune-env"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
-import { createChatMessageTransformHandler, createCommandExecuteHandler } from "../lib/hooks"
+import { createCommandExecuteHandler } from "../lib/hooks"
 import { SessionStateStore } from "../lib/state"
 import { loadSessionState } from "../lib/state/persistence"
-import { prepareSession } from "../lib/compress/pipeline"
-import { PromptStore } from "../lib/prompts/store"
 
 function makeHandler(sent: string[], messages: any[] = []) {
     const store = new SessionStateStore()
@@ -182,11 +180,8 @@ const handledCases: Array<{ arguments_: string; marker: string }> = [
     { arguments_: "stats", marker: "__DCP_STATS_HANDLED__" },
     { arguments_: "prune --older-than 5 --dry-run", marker: "__DCP_PRUNE_HANDLED__" },
     { arguments_: "unprune", marker: "__DCP_UNPRUNE_HANDLED__" },
-    { arguments_: "manual", marker: "__DCP_MANUAL_HANDLED__" },
     { arguments_: "topics", marker: "__DCP_TOPICS_HANDLED__" },
-    { arguments_: "compress topics", marker: "__DCP_TOPICS_HANDLED__" },
     { arguments_: "decompress", marker: "__DCP_DECOMPRESS_HANDLED__" },
-    { arguments_: "recompress", marker: "__DCP_RECOMPRESS_HANDLED__" },
     { arguments_: "help", marker: "__DCP_HELP_HANDLED__" },
     { arguments_: "bogus-subcommand", marker: "__DCP_HELP_HANDLED__" },
 ]
@@ -200,131 +195,7 @@ for (const { arguments_, marker } of handledCases) {
     })
 }
 
-test("/dcp compress keeps its re-trigger contract instead of throwing a handled marker", async () => {
-    const sent: string[] = []
-    const { handler } = makeHandler(sent)
-    const { output, thrown } = await runSubcommand(handler, "compress focus on tests")
-    if (thrown !== undefined) {
-        assert.equal(thrown, "__DCP_MANUAL_TRIGGER_BLOCKED__")
-    } else {
-        assert.equal(output.parts.length, 1)
-        assert.equal(output.parts[0].type, "text")
-        assert.ok((output.parts[0].text as string).startsWith("/dcp"))
-    }
-})
-
-test("/dcp-compress places its explicit trigger in the next user message and passes the compression gate", async () => {
-    const { store, handler, client, config, logger } = makeHandler([])
-    store.peek("session-dispatch")!.manualMode = "active"
-    config.compress.mode = "message"
-    const commandOutput = { parts: [] as any[] }
-
-    await handler(
-        { command: "dcp-compress", sessionID: "session-dispatch", arguments: "focus on tests" },
-        commandOutput,
-    )
-
-    assert.deepEqual(commandOutput.parts, [{ type: "text", text: "/dcp-compress focus on tests" }])
-
-    const transformed = {
-        messages: [
-            {
-                info: {
-                    id: "manual-user-message",
-                    sessionID: "session-dispatch",
-                    role: "user",
-                    model: { providerID: "test", modelID: "test" },
-                    time: { created: 1 },
-                },
-                parts: [{ type: "text", text: "/dcp-compress focus on tests" }],
-            },
-        ] as any[],
-    }
-    const prompts = new PromptStore(logger, "/tmp")
-    const transform = createChatMessageTransformHandler(
-        client,
-        store,
-        logger,
-        config,
-        prompts,
-        { global: undefined, agents: {} },
-        "/tmp",
-    )
-    await transform({}, transformed)
-
-    const triggerText = transformed.messages[0]!.parts[0]!.text as string
-    assert.match(triggerText, /^<compress triggered manually>/)
-    assert.match(triggerText, /Manual mode trigger received\. You must now use the compress tool\./)
-    assert.ok(triggerText.includes("Additional user focus:\nfocus on tests"))
-
-    const permissionRequests: any[] = []
-    const prepared = await prepareSession(
-        { client, stateStore: store, logger, config, prompts },
-        {
-            sessionID: "session-dispatch",
-            ask: async (request) => {
-                permissionRequests.push(request)
-            },
-            metadata: () => {},
-        },
-        "Explicit manual compression",
-    )
-    assert.deepEqual(prepared.rawMessages, [])
-    assert.deepEqual(permissionRequests, [
-        { permission: "compress", patterns: ["*"], always: ["*"], metadata: {} },
-    ])
-})
-
-test("/dcp-compress m0001..m0004 injects explicit startId and endId into manual trigger prompt", async () => {
-    const { store, handler, client, config, logger } = makeHandler([])
-    store.peek("session-dispatch")!.manualMode = "active"
-    const commandOutput = { parts: [] as any[] }
-
-    await handler(
-        {
-            command: "dcp-compress",
-            sessionID: "session-dispatch",
-            arguments: "m0001..m0004 Auth middleware refactor",
-        },
-        commandOutput,
-    )
-
-    const transformed = {
-        messages: [
-            {
-                info: {
-                    id: "manual-range-message",
-                    sessionID: "session-dispatch",
-                    role: "user",
-                    model: { providerID: "test", modelID: "test" },
-                    time: { created: 1 },
-                },
-                parts: [{ type: "text", text: "/dcp-compress m0001..m0004 Auth middleware refactor" }],
-            },
-        ] as any[],
-    }
-    const prompts = new PromptStore(logger, "/tmp")
-    const transform = createChatMessageTransformHandler(
-        client,
-        store,
-        logger,
-        config,
-        prompts,
-        { global: undefined, agents: {} },
-        "/tmp",
-    )
-    await transform({}, transformed)
-
-    const triggerText = transformed.messages[0]!.parts[0]!.text as string
-    assert.ok(triggerText.includes("Target range requested by user: m0001..m0004"))
-    assert.ok(
-        triggerText.includes(
-            'Call the compress tool with startId="m0001" and endId="m0004" in content (topic: "Auth middleware refactor").',
-        ),
-    )
-})
-
-test("/dcp-compress topics lists local compressible topics and supports --llm with compress.model out-of-band", async () => {
+test("/dcp topics lists local compressible topics and supports --llm with compress.model out-of-band", async () => {
     const topicMessages = [
         {
             info: {
@@ -364,7 +235,7 @@ test("/dcp-compress topics lists local compressible topics and supports --llm wi
                 model: { providerID: "anthropic", modelID: "claude-sonnet-4-5" },
                 time: { created: 3 },
             },
-            parts: [{ type: "text", text: "Implement /dcp-compress topics command" }],
+            parts: [{ type: "text", text: "Implement /dcp topics command" }],
         },
         {
             info: {
@@ -395,7 +266,7 @@ test("/dcp-compress topics lists local compressible topics and supports --llm wi
     let localThrown: string | undefined
     try {
         await handler(
-            { command: "dcp-compress", sessionID: "session-dispatch", arguments: "topics" },
+            { command: "dcp", sessionID: "session-dispatch", arguments: "topics" },
             { parts: [] },
         )
     } catch (err) {
@@ -407,9 +278,13 @@ test("/dcp-compress topics lists local compressible topics and supports --llm wi
     assert.ok(localReport.includes("Configured compress.model: github-copilot/gpt-5.6-luna"))
     assert.ok(localReport.includes("#1  m0001..m0002"))
     assert.ok(localReport.includes("Topic: Investigate DCP session token discrepancy"))
-    assert.ok(localReport.includes("Run: /dcp-compress m0001..m0002 Investigate DCP session token discrepancy"))
+    assert.ok(
+        localReport.includes(
+            'Run: dcp_compress({ args: "--rows 1 --keep \\"Investigate DCP session token discrepancy\\"" })',
+        ),
+    )
     assert.ok(localReport.includes("#2  m0003..m0004"))
-    assert.ok(localReport.includes("Topic: Implement /dcp-compress topics command"))
+    assert.ok(localReport.includes("Topic: Implement /dcp topics command"))
 
     // Test --llm out-of-band ephemeral session
     sent.length = 0
@@ -458,7 +333,7 @@ test("/dcp-compress topics lists local compressible topics and supports --llm wi
     let llmThrown: string | undefined
     try {
         await handler(
-            { command: "dcp-compress", sessionID: "session-dispatch", arguments: "topics --llm" },
+            { command: "dcp", sessionID: "session-dispatch", arguments: "topics --llm" },
             { parts: [] },
         )
     } catch (err) {

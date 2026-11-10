@@ -1,7 +1,7 @@
 import type { SessionState, ToolParameterEntry, WithParts } from "./types"
 import type { Logger } from "../logger"
 import { applyPendingCompressionDurations } from "../compress/timing"
-import { loadManualModeSetting, loadSessionState, saveSessionState } from "./persistence"
+import { loadSessionState, saveSessionState } from "./persistence"
 import {
     isSubAgentSession,
     findLastCompactionTimestamp,
@@ -20,7 +20,6 @@ export const checkSession = async (
     store: SessionStateStore,
     logger: Logger,
     messages: WithParts[],
-    manualModeDefault: boolean,
 ): Promise<SessionState | null> => {
     const lastUserMessage = getLastUserMessage(messages)
     const lastSessionId =
@@ -37,7 +36,6 @@ export const checkSession = async (
                 lastSessionId,
                 logger,
                 messages,
-                manualModeDefault,
             ),
         )
     } catch (err: any) {
@@ -60,7 +58,6 @@ export const checkSession = async (
     }
 
     state.currentTurn = countTurns(state, messages)
-    await refreshManualMode(state, lastSessionId, logger, manualModeDefault)
     return state
 }
 
@@ -72,9 +69,6 @@ export function createSessionState(): SessionState {
         delegatedCompressListing: undefined,
         sessionId: null,
         isSubAgent: false,
-        manualMode: false,
-        compressPermission: undefined,
-        pendingManualTrigger: null,
         prune: {
             pendingToolTokens: 0,
             pendingDefaultToolIds: new Set<string>(),
@@ -136,9 +130,6 @@ export function resetSessionState(state: SessionState): void {
     state.delegatedCompressListing = undefined
     state.sessionId = null
     state.isSubAgent = false
-    state.manualMode = false
-    state.compressPermission = undefined
-    state.pendingManualTrigger = null
     state.prune = {
         pendingToolTokens: 0,
         pendingDefaultToolIds: new Set<string>(),
@@ -190,7 +181,6 @@ export async function ensureSessionInitialized(
     sessionId: string,
     logger: Logger,
     messages: WithParts[],
-    manualModeEnabled: boolean,
 ): Promise<void> {
     if (state.sessionId === sessionId) {
         return
@@ -200,7 +190,6 @@ export async function ensureSessionInitialized(
     // logger.info("Initializing session state", { sessionId: sessionId })
 
     resetSessionState(state)
-    state.manualMode = manualModeEnabled ? "active" : false
     state.sessionId = sessionId
 
     const isSubAgent = await isSubAgentSession(client, sessionId)
@@ -214,10 +203,6 @@ export async function ensureSessionInitialized(
     const persisted = await loadSessionState(sessionId, logger)
     if (persisted === null) {
         return
-    }
-
-    if (typeof persisted.manualMode === "boolean") {
-        state.manualMode = persisted.manualMode ? "active" : false
     }
 
     state.prune.tools = loadPruneMap(persisted.prune.tools)
@@ -297,19 +282,4 @@ export async function ensureSessionInitialized(
     if (applied > 0) {
         await saveSessionState(state, logger)
     }
-}
-
-export async function refreshManualMode(
-    state: SessionState,
-    sessionId: string,
-    logger: Logger,
-    manualModeDefault: boolean,
-): Promise<void> {
-    if (state.manualMode === "compress-pending") {
-        return
-    }
-
-    const persisted = await loadManualModeSetting(sessionId, logger)
-    const enabled = persisted ?? manualModeDefault
-    state.manualMode = enabled ? "active" : false
 }

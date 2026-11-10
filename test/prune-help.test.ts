@@ -133,5 +133,5 @@ test("help, prune usage, and agent prune description document peer_message group
         hostPermissions: { global: { dcp_prune: "ask" }, agents: {} },
     })
     assert.ok(tool.description?.includes("peer_message"))
-    assert.match(tool.description ?? "", /manual mode.{0,80}eligible by default/i)
+    assert.match(tool.description ?? "", /Omitting all\/--tools respects ordinary protections/i)
 })

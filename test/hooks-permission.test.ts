@@ -3,7 +3,6 @@ import test from "node:test"
 import type { PluginConfig } from "../lib/config"
 import {
     createChatMessageTransformHandler,
-    createCommandExecuteHandler,
     createEventHandler,
     createSystemPromptHandler,
     createTextCompleteHandler,
@@ -13,8 +12,6 @@ import {
     createSessionState,
     SessionStateStore,
     ensureSessionInitialized,
-    refreshManualMode,
-    saveManualModeSetting,
     saveSessionState,
     type WithParts,
 } from "../lib/state"
@@ -142,31 +139,6 @@ test("chat message transform drops messages without info instead of crashing", a
     assert.equal(output.messages.length, 0)
 })
 
-test("command execute exits after effective permission resolves to deny", async () => {
-    let sessionMessagesCalls = 0
-    const output = { parts: [] as any[] }
-    const handler = createCommandExecuteHandler(
-        {
-            session: {
-                messages: async () => {
-                    sessionMessagesCalls += 1
-                    return { data: [] }
-                },
-            },
-        } as any,
-        new SessionStateStore(),
-        new Logger(false),
-        buildConfig("deny"),
-        "/tmp",
-        { global: undefined, agents: {} },
-    )
-
-    await handler({ command: "dcp", sessionID: "session-1", arguments: "context" }, output)
-
-    assert.equal(sessionMessagesCalls, 1)
-    assert.deepEqual(output.parts, [])
-})
-
 test("text complete strips hallucinated metadata tags", async () => {
     const output = { text: "alpha <dcp>beta</dcp> omega" }
     const handler = createTextCompleteHandler()
@@ -191,7 +163,7 @@ test("event hook attaches durations to matching blocks by message and call id", 
                 properties: {
                     part: {
                         type: "tool",
-                        tool: "compress",
+                        tool: "dcp_compress",
                         callID: "call-1",
                         messageID: "message-1",
                         sessionID: "session-1",
@@ -211,7 +183,7 @@ test("event hook attaches durations to matching blocks by message and call id", 
                 properties: {
                     part: {
                         type: "tool",
-                        tool: "compress",
+                        tool: "dcp_compress",
                         callID: "call-2",
                         messageID: "message-1",
                         sessionID: "session-1",
@@ -231,7 +203,7 @@ test("event hook attaches durations to matching blocks by message and call id", 
                 properties: {
                     part: {
                         type: "tool",
-                        tool: "compress",
+                        tool: "dcp_compress",
                         callID: "call-1",
                         messageID: "message-1",
                         sessionID: "session-1",
@@ -251,7 +223,7 @@ test("event hook attaches durations to matching blocks by message and call id", 
                 properties: {
                     part: {
                         type: "tool",
-                        tool: "compress",
+                        tool: "dcp_compress",
                         callID: "call-2",
                         messageID: "message-1",
                         sessionID: "session-1",
@@ -323,7 +295,7 @@ test("event hook attaches durations to matching blocks by message and call id", 
                 properties: {
                     part: {
                         type: "tool",
-                        tool: "compress",
+                        tool: "dcp_compress",
                         callID: "call-2",
                         messageID: "message-1",
                         sessionID: "session-1",
@@ -346,7 +318,7 @@ test("event hook attaches durations to matching blocks by message and call id", 
                 properties: {
                     part: {
                         type: "tool",
-                        tool: "compress",
+                        tool: "dcp_compress",
                         callID: "call-1",
                         messageID: "message-1",
                         sessionID: "session-1",
@@ -409,7 +381,7 @@ test("event hook falls back to completed runtime when running duration missing",
             properties: {
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "call-3",
                     messageID: "message-1",
                     sessionID: "session-1",
@@ -475,7 +447,7 @@ test("event hook queues duration updates until the matching session is loaded", 
                 sessionID: targetSessionId,
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "call-remote",
                     messageID: "message-1",
                     state: {
@@ -496,7 +468,7 @@ test("event hook queues duration updates until the matching session is loaded", 
                 sessionID: targetSessionId,
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "call-remote",
                     messageID: "message-1",
                     state: {
@@ -537,7 +509,6 @@ test("event hook queues duration updates until the matching session is loaded", 
                 parts: [],
             },
         ],
-        false,
     )
 
     assert.equal(targetState.prune.messages.blocksById.get(1)?.durationMs, 250)
@@ -609,7 +580,7 @@ test("event hook keeps same call id distinct across message ids", async () => {
             properties: {
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "shared-call",
                     messageID: "message-1",
                     sessionID: "session-1",
@@ -630,7 +601,7 @@ test("event hook keeps same call id distinct across message ids", async () => {
             properties: {
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "shared-call",
                     messageID: "message-2",
                     sessionID: "session-1",
@@ -651,7 +622,7 @@ test("event hook keeps same call id distinct across message ids", async () => {
             properties: {
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "shared-call",
                     messageID: "message-2",
                     sessionID: "session-1",
@@ -674,7 +645,7 @@ test("event hook keeps same call id distinct across message ids", async () => {
             properties: {
                 part: {
                     type: "tool",
-                    tool: "compress",
+                    tool: "dcp_compress",
                     callID: "shared-call",
                     messageID: "message-1",
                     sessionID: "session-1",
@@ -693,22 +664,4 @@ test("event hook keeps same call id distinct across message ids", async () => {
 
     assert.equal(state.prune.messages.blocksById.get(1)?.durationMs, 350)
     assert.equal(state.prune.messages.blocksById.get(2)?.durationMs, 150)
-})
-
-test("manual mode persisted setting refreshes server session state", async () => {
-    const logger = new Logger(false)
-    const sessionId = `manual-mode-${Date.now()}-${Math.random().toString(16).slice(2)}`
-
-    await saveManualModeSetting(sessionId, true, logger)
-
-    const state = createSessionState()
-    state.sessionId = sessionId
-    state.manualMode = false
-
-    await refreshManualMode(state, sessionId, logger, false)
-    assert.equal(state.manualMode, "active")
-
-    await saveManualModeSetting(sessionId, false, logger)
-    await refreshManualMode(state, sessionId, logger, true)
-    assert.equal(state.manualMode, false)
 })

@@ -211,7 +211,6 @@ test("ensureSessionInitialized restores notifiedToolIds from persisted state", a
         source.sessionId!,
         logger,
         [],
-        false,
     )
     assert.equal(state.sessionId, source.sessionId)
     assert.deepEqual([...state.prune.notifiedToolIds], ["call_9"])
