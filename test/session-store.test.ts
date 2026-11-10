@@ -33,7 +33,6 @@ function messages(sessionID: string): any[] {
 
 function makeTransform(store: SessionStateStore, delays?: Record<string, number>) {
     const config = buildPruneConfig()
-    config.experimental.allowSubAgents = true
     const client = {
         session: {
             get: async ({ path: { id } }: any) => {

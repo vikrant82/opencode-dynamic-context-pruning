@@ -868,7 +868,7 @@ async function summarizeMergedRange(options: {
             transcript: segments.map((s) => s.text).join("\n\n"),
             keep: options.keep,
             topic: options.plan.topic,
-            summaryBudget: options.config.compress.summaryBudget,
+            summaryBudget: options.config.delegatedCompress.summaryBudget,
             requiredBlockIds: options.plan.selection.requiredBlockIds,
         })
         return runEphemeralSidePrompt({
@@ -904,7 +904,7 @@ async function summarizeMergedRange(options: {
             transcript: chunks[idx]!,
             keep: options.keep,
             topic: options.plan.topic,
-            summaryBudget: options.config.compress.summaryBudget,
+            summaryBudget: options.config.delegatedCompress.summaryBudget,
             requiredBlockIds: options.plan.selection.requiredBlockIds,
             chunkLabel: `${options.plan.label} (chunk ${idx + 1} of ${chunks.length})`,
         })
@@ -922,7 +922,7 @@ async function summarizeMergedRange(options: {
         chunkSummaries,
         keep: options.keep,
         topic: options.plan.topic,
-        summaryBudget: options.config.compress.summaryBudget,
+        summaryBudget: options.config.delegatedCompress.summaryBudget,
         requiredBlockIds: options.plan.selection.requiredBlockIds,
     })
 
@@ -1204,10 +1204,10 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
             }
 
             const params = getCurrentParams(state, messages, ctx.logger)
-            const resolvedModel = parseConfiguredModel(ctx.config.compress.model, params)
+            const resolvedModel = parseConfiguredModel(ctx.config.delegatedCompress.model, params)
             if (!resolvedModel) {
                 throw new Error(
-                    "No model configured (compress.model) or detected on session for delegated compression.",
+                    "No model configured (delegatedCompress.model) or detected on session for delegated compression.",
                 )
             }
 

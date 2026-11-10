@@ -508,7 +508,7 @@ export async function generateLlmTopics(
     }
 
     const params = getCurrentParams(ctx.state, ctx.messages, ctx.logger)
-    const resolvedModel = parseConfiguredModel(ctx.config.compress.model, params)
+    const resolvedModel = parseConfiguredModel(ctx.config.delegatedCompress.model, params)
     if (!resolvedModel) {
         return {
             topics: fallbackTopics,
@@ -661,8 +661,8 @@ export function formatTopicsReport(options: {
     lines.push("╰─────────────────────────────────────────────────────────────────────────╯")
     lines.push("")
     lines.push(`  Mode: ${modeBadge}`)
-    if (config.compress.model) {
-        lines.push(`  Configured compress.model: ${config.compress.model}`)
+    if (config.delegatedCompress.model) {
+        lines.push(`  Configured delegatedCompress.model: ${config.delegatedCompress.model}`)
     }
     if (fallbackReason) {
         lines.push(`  Note: ${fallbackReason}`)

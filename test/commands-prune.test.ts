@@ -28,52 +28,7 @@ const peerNoopLogger: any = (pruneHelpers as any).noopLogger ?? {
 }
 
 function buildPeerConfig(): any {
-    const h = pruneHelpers as any
-    if (typeof h.buildConfig === "function") return h.buildConfig()
-    if (typeof h.makeConfig === "function") return h.makeConfig()
-    if (typeof h.createConfig === "function") return h.createConfig()
-    if (h.defaultConfig && typeof h.defaultConfig === "object") {
-        return structuredClone(h.defaultConfig)
-    }
-    return {
-        enabled: true,
-        debug: false,
-        pruneNotification: "minimal",
-        pruneNotificationType: "chat",
-        commands: { enabled: true, protectedTools: [] },
-        manualMode: { enabled: false, automaticStrategies: true },
-        turnProtection: { enabled: false, turns: 0 },
-        protectedFilePatterns: [],
-        experimental: { allowSubAgents: false, customPrompts: false },
-        llm: {},
-        tools: { settings: { protectedTools: [] } },
-        compress: {
-            mode: "range",
-            permission: "allow",
-            showCompression: false,
-            summaryBuffer: true,
-            maxContextLimit: "80%",
-            minContextLimit: 50000,
-            maxProtectedTokens: 50000,
-            minSavingsThreshold: 0.5,
-            nudgeFrequency: 5,
-            iterationNudgeThreshold: 15,
-            protectUserMessages: false,
-            protectedTools: [],
-        },
-        strategies: {
-            deduplication: { enabled: false, protectedTools: [] },
-            purgeErrors: { enabled: false, turns: 4, protectedTools: [] },
-            staleTools: { enabled: false, turns: 4, protectedTools: [] },
-            prune: {
-                permission: "ask",
-                nudgeEnabled: true,
-                nudgeFrequency: 5,
-                minContextLimit: 50000,
-                minSavingsRatio: 0.2,
-            },
-        },
-    }
+    return pruneHelpers.buildPruneConfig()
 }
 
 function buildPeerState(currentTurn = 2): any {

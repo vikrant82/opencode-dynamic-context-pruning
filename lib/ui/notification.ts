@@ -314,14 +314,14 @@ export async function sendCompressNotification(
         }
         message += ` | ${durationStr}`
         message += `\n\n${formatSessionStatsBlock(sessionStats)}`
-        if (config.compress.showCompression) {
+        if (config.delegatedCompress.showCompression) {
             message += `\n\n  Summary (~${summaryTokensStr}):\n    ${summary}`
         }
     }
 
     if (config.pruneNotificationType === "toast") {
         let toastMessage = message
-        if (config.compress.showCompression) {
+        if (config.delegatedCompress.showCompression) {
             const truncatedSummary = truncateToastSummary(summary)
             if (truncatedSummary !== summary) {
                 toastMessage = toastMessage.replace(

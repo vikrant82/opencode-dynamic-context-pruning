@@ -21,6 +21,8 @@ export function buildPruneConfig(overrides?: { protectedTools?: string[] }): Plu
         delegatedCompress: {
             enabled: false,
             permission: "ask",
+            showCompression: false,
+            summaryBudget: 0,
             concurrency: 3,
             protectRecentTurns: 2,
             maxRangeTokens: 60000,
@@ -34,47 +36,17 @@ export function buildPruneConfig(overrides?: { protectedTools?: string[] }): Plu
         },
         enabled: true,
         debug: false,
-        autoUpdate: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
         commands: {
             enabled: true,
             protectedTools: overrides?.protectedTools ?? [],
         },
-        manualMode: {
-            enabled: false,
-            automaticStrategies: false,
-        },
         turnProtection: {
             enabled: false,
             turns: 4,
         },
-        experimental: {
-            allowSubAgents: false,
-            customPrompts: false,
-        },
         protectedFilePatterns: [],
-        compress: {
-            mode: "range",
-            permission: "allow",
-            showCompression: false,
-            summaryBuffer: true,
-            summaryBudget: 0,
-            maxContextLimit: 150000,
-            minContextLimit: 50000,
-            minSavingsThreshold: 0,
-            nudgeFrequency: 5,
-            iterationNudgeThreshold: 15,
-            nudgeForce: "soft",
-            protectedTools: [],
-            protectTags: false,
-            protectUserMessages: false,
-        },
-        strategies: {
-            deduplication: { enabled: false, protectedTools: [] },
-            purgeErrors: { enabled: false, turns: 4, protectedTools: [] },
-            staleTools: { enabled: false, turns: 3, protectedTools: [] },
-        },
     }
 }
 

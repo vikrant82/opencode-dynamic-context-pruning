@@ -119,7 +119,7 @@ function buildDelegatedFixture() {
     config.delegatedCompress.protectRecentTurns = 2
     config.delegatedCompress.concurrency = 3
     config.delegatedCompress.maxRangeTokens = 60000
-    config.compress.model = "openai/gpt-4.1-mini"
+    config.delegatedCompress.model = "openai/gpt-4.1-mini"
 
     const logger = testLogger()
     const stateStore = new SessionStateStore()
@@ -276,6 +276,9 @@ test("config validation accepts delegatedCompress keys and rejects invalid types
         delegatedCompress: {
             enabled: true,
             permission: "ask",
+            model: "openai/gpt-4.1-mini",
+            showCompression: true,
+            summaryBudget: 6000,
             concurrency: 3,
             protectRecentTurns: 2,
             maxRangeTokens: 60000,
@@ -296,16 +299,35 @@ test("config validation accepts delegatedCompress keys and rejects invalid types
             unknownKey: true,
             nudge: { badNudgeKey: 1 },
         },
+        compress: {
+            mode: "range",
+        },
+        manualMode: {
+            enabled: true,
+        },
+        strategies: {
+            deduplication: { enabled: true },
+        },
     })
     assert.deepEqual(invalidKeys, [
         "delegatedCompress.unknownKey",
         "delegatedCompress.nudge.badNudgeKey",
+        "compress",
+        "compress.mode",
+        "manualMode",
+        "manualMode.enabled",
+        "strategies",
+        "strategies.deduplication",
+        "strategies.deduplication.enabled",
     ])
 
     const typeErrors = validateConfigTypes({
         delegatedCompress: {
             enabled: "yes",
             permission: "invalid",
+            model: "",
+            showCompression: "yes",
+            summaryBudget: -1,
             concurrency: 0,
             protectRecentTurns: -1,
             maxRangeTokens: -5,
@@ -318,7 +340,7 @@ test("config validation accepts delegatedCompress keys and rejects invalid types
             },
         },
     } as any)
-    assert.equal(typeErrors.length, 10)
+    assert.equal(typeErrors.length, 13)
 })
 
 test("parseDelegatedCompressArgs validates topics, --rows, --older-than, and mandatory --keep", () => {
@@ -475,7 +497,6 @@ test("adjacent rows merge into one range and --dry-run previews without side cal
 
 test("parallel side calls respect concurrency cap, clean up ephemeral sessions, and support /dcp decompress", async () => {
     const f = buildDelegatedFixture()
-    f.config.manualMode.enabled = true
     f.config.delegatedCompress.concurrency = 1
     await f.tool.execute({ args: "topics" }, f.toolCtx)
 

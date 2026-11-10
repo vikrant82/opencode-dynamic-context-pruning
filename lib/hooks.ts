@@ -73,7 +73,7 @@ export function createChatMessageTransformHandler(
         )
         if (!state) return
 
-        if (state.isSubAgent && !config.experimental.allowSubAgents) {
+        if (state.isSubAgent) {
             return
         }
 

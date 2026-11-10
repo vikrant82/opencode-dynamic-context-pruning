@@ -154,7 +154,7 @@ const filterCompressedRanges = (
                         anchorMessageId: msgId,
                         summaryLength: summaryContent.length,
                     })
-                    const budgetLimit = config.compress.summaryBudget
+                    const budgetLimit = config.delegatedCompress.summaryBudget
                     if (budgetLimit > 0) {
                         logger.debug("Summary budget check", {
                             summaryChars: summaryContent.length,

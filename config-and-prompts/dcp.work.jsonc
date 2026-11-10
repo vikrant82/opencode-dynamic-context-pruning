@@ -11,5 +11,22 @@
       "olderThan": 1,
       "tools": ["*"]
     }
+  },
+  "delegatedCompress": {
+    "enabled": true,
+    "permission": "allow",
+    "model": "github-copilot/gpt-6-luna",
+    "showCompression": true,
+    "summaryBudget": 6000,
+    "concurrency": 3,
+    "protectRecentTurns": 2,
+    "maxRangeTokens": 60000,
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 200000,
+      "staleTurns": 6,
+      "minStaleTokens": 25000,
+      "growthTokens": 50000
+    }
   }
 }

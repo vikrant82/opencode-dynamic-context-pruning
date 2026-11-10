@@ -719,7 +719,6 @@ test("host-cleared completed output contributes no nudge savings or prune stats"
 
 test("late pre-prune usage cannot establish baseline before the pruned request report", async () => {
     const f = fixture()
-    f.config.compress.permission = "deny"
     ;(f.messages[0].info as any).model = { providerID: "test", modelID: "test" }
     ;(f.messages[2].info as any).model = { providerID: "test", modelID: "test" }
     await f.tool.execute({ args: "" }, f.toolCtx)
@@ -1445,12 +1444,11 @@ test("reported invalid latest totals fall back to last valid report", () => {
     assert.equal(reportedPrompt(createSessionState(), f.messages)?.tokens, 140)
 })
 
-test("subagents cannot preview or execute pruning or receive nudges even when enabled experimentally", async () => {
+test("subagents cannot preview or execute pruning or receive nudges", async () => {
     const f = fixture()
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
     state.isSubAgent = true
-    f.config.experimental.allowSubAgents = true
     let asks = 0
     const subagentToolCtx = {
         ...f.toolCtx,

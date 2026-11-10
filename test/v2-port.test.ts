@@ -218,38 +218,25 @@ describe("07-opencode-dcp v2 port seams", () => {
             JSON.stringify({
                 enabled: true,
                 debug: false,
-                pruneNotification: "toast",
-                pruneNotificationType: "minimal",
-                manualMode: { enabled: false, automaticStrategies: true },
+                pruneNotification: "minimal",
+                pruneNotificationType: "toast",
                 commands: { enabled: true, protectedTools: [] },
                 prune: {
                     enabled: true,
                     permission: "allow",
-                    showPrune: true,
-                    nudge: { enabled: true, frequency: 5 },
-                    protectedTools: [],
+                    nudge: {
+                        enabled: true,
+                        contextThreshold: 200000,
+                        minSavingsRatio: 0.2,
+                        growthTokens: 50000,
+                        olderThan: 1,
+                        tools: ["*"],
+                    },
                 },
                 delegatedCompress: {
                     enabled: true,
                     permission: "ask",
-                },
-                compress: {
-                    mode: "range",
-                    permission: "ask",
                     showCompression: true,
-                    summaryBuffer: false,
-                    maxContextLimit: "80%",
-                    minContextLimit: 50000,
-                    nudgeFrequency: 5,
-                    iterationNudgeThreshold: 15,
-                    nudgeForce: "soft",
-                    protectedTools: [],
-                    protectUserMessages: false,
-                },
-                strategies: {
-                    deduplication: { enabled: true, protectedTools: [] },
-                    purgeErrors: { enabled: true, turns: 4, protectedTools: [] },
-                    staleTools: { enabled: false, turns: 6, protectedTools: [] },
                 },
             }),
             "utf8",
@@ -818,6 +805,8 @@ describe("07-opencode-dcp v2 port seams", () => {
                     delegatedCompress: {
                         enabled: true,
                         permission: "ask",
+                        showCompression: true,
+                        summaryBudget: 6000,
                         concurrency: 2,
                         protectRecentTurns: 1,
                         maxRangeTokens: 60000,
@@ -2543,7 +2532,7 @@ describe("07-opencode-dcp v2 port seams", () => {
             }),
             {
                 configOverride: {
-                    compress: {
+                    delegatedCompress: {
                         model: "openai/gpt-4.1-mini",
                     } as any,
                 },
@@ -2804,7 +2793,7 @@ describe("07-opencode-dcp v2 port seams", () => {
             if (msg.model) msg.model.providerID = "google"
         }
         res.runtime.sessionActiveProvider.set("ses_i8c", "google")
-        res.config!.compress.model = "google/gemini-2.5-flash"
+        res.config!.delegatedCompress.model = "google/gemini-2.5-flash"
         const geminiCmdPromise = dcpCmd.execute({
             sessionID: "ses_i8c",
             prompt: { text: "topics --llm" },
@@ -2859,7 +2848,7 @@ describe("07-opencode-dcp v2 port seams", () => {
             if (msg.model) msg.model.providerID = "bedrock"
         }
         res.runtime.sessionActiveProvider.set("ses_i8c", "bedrock")
-        res.config!.compress.model = "bedrock/anthropic.claude-3-5-haiku"
+        res.config!.delegatedCompress.model = "bedrock/anthropic.claude-3-5-haiku"
         const bedrockCmdPromise = dcpCmd.execute({
             sessionID: "ses_i8c",
             prompt: { text: "topics --llm" },
@@ -3059,7 +3048,7 @@ describe("07-opencode-dcp v2 port seams", () => {
             }),
             {
                 configOverride: {
-                    compress: {
+                    delegatedCompress: {
                         model: "openai/gpt-4.1-mini",
                     } as any,
                 },
@@ -3080,8 +3069,8 @@ describe("07-opencode-dcp v2 port seams", () => {
         })
         await waitForPendingGenerateCalls(pendingGenerateCalls, 1)
 
-        // Update compress.model to openai/gpt-4.1-nano and start overlapping call 2 on the exact same messages
-        res.config!.compress.model = "openai/gpt-4.1-nano"
+        // Update delegatedCompress.model to openai/gpt-4.1-nano and start overlapping call 2 on the exact same messages
+        res.config!.delegatedCompress.model = "openai/gpt-4.1-nano"
         const call2Promise = dcpCmd.execute({
             sessionID: "ses_i8d",
             prompt: { text: "topics --llm" },
@@ -3870,13 +3859,6 @@ describe("07-opencode-dcp v2 port seams", () => {
                     commands: {
                         enabled: true,
                         protectedTools: ["task"],
-                    },
-                    compress: {
-                        protectedTools: ["task"],
-                    } as any,
-                    experimental: {
-                        allowSubAgents: true,
-                        customPrompts: false,
                     },
                     protectedFilePatterns: ["src/protected.ts"],
                 },
@@ -4765,7 +4747,7 @@ describe("07-opencode-dcp v2 port seams", () => {
             }),
             {
                 configOverride: {
-                    compress: {
+                    delegatedCompress: {
                         model: "github-copilot/gpt-6-luna",
                     } as any,
                 },
@@ -4894,7 +4876,7 @@ describe("07-opencode-dcp v2 port seams", () => {
             }),
             {
                 configOverride: {
-                    compress: {
+                    delegatedCompress: {
                         model: "github-copilot/gpt-6-luna",
                     } as any,
                 },

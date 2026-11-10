@@ -195,7 +195,7 @@ for (const { arguments_, marker } of handledCases) {
     })
 }
 
-test("/dcp topics lists local compressible topics and supports --llm with compress.model out-of-band", async () => {
+test("/dcp topics lists local compressible topics and supports --llm with delegatedCompress.model out-of-band", async () => {
     const topicMessages = [
         {
             info: {
@@ -261,7 +261,7 @@ test("/dcp topics lists local compressible topics and supports --llm with compre
 
     const sent: string[] = []
     const { handler, client, config } = makeHandler(sent, topicMessages)
-    config.compress.model = "github-copilot/gpt-5.6-luna"
+    config.delegatedCompress.model = "github-copilot/gpt-5.6-luna"
 
     let localThrown: string | undefined
     try {
@@ -275,7 +275,7 @@ test("/dcp topics lists local compressible topics and supports --llm with compre
     assert.equal(localThrown, "__DCP_TOPICS_HANDLED__")
     const localReport = sent.join("\n")
     assert.ok(localReport.includes("Mode: Local (instant)"))
-    assert.ok(localReport.includes("Configured compress.model: github-copilot/gpt-5.6-luna"))
+    assert.ok(localReport.includes("Configured delegatedCompress.model: github-copilot/gpt-5.6-luna"))
     assert.ok(localReport.includes("#1  m0001..m0002"))
     assert.ok(localReport.includes("Topic: Investigate DCP session token discrepancy"))
     assert.ok(

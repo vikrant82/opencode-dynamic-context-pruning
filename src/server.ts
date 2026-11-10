@@ -142,14 +142,6 @@ export async function setupDcpServer(
                   ...baseConfig.commands,
                   ...(options.configOverride.commands ?? {}),
               },
-              manualMode: {
-                  ...baseConfig.manualMode,
-                  ...(options.configOverride.manualMode ?? {}),
-              },
-              compress: {
-                  ...baseConfig.compress,
-                  ...(options.configOverride.compress ?? {}),
-              },
               prune: {
                   ...baseConfig.prune,
                   ...(options.configOverride.prune ?? {}),
@@ -165,14 +157,6 @@ export async function setupDcpServer(
               turnProtection: {
                   ...baseConfig.turnProtection,
                   ...(options.configOverride.turnProtection ?? {}),
-              },
-              strategies: {
-                  ...baseConfig.strategies,
-                  ...(options.configOverride.strategies ?? {}),
-              },
-              experimental: {
-                  ...baseConfig.experimental,
-                  ...(options.configOverride.experimental ?? {}),
               },
           }
         : baseConfig
@@ -637,12 +621,12 @@ export async function setupDcpServer(
         disposers.push(() => generateHookReg.dispose())
     }
 
-    // 3. Same-provider compression.model rewrite on tagged generate calls via ctx.session.hook("http.request")
+    // 3. Same-provider delegatedCompress.model rewrite on tagged generate calls via ctx.session.hook("http.request")
     const httpHookReg = await ctx.session.hook("http.request", async (input) => {
         await handleSideGenerateHttpRequest(
             input,
             runtime,
-            config.compress.model,
+            config.delegatedCompress.model,
             logger,
         )
     })
