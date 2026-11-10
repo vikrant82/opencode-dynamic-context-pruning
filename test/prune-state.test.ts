@@ -373,8 +373,36 @@ test("session reset discards component metadata and per-session caches", () => {
     state.prune.notifiedArgumentIds.add("old")
     state.pruneEpisode = { compaction: 0, baseline: 50, pending: "old" }
     state.toolParameters.set("old", { tool: "bash", parameters: {}, turn: 1 })
-    state.subAgentResultCache.set("old", "old result")
     state.stats.toolArgumentPruneTokens = 10
     resetSessionState(state)
     assert.deepEqual(state, createSessionState())
+})
+
+test("persisted session files with legacy manualMode/nudges and new files without nudges both load", async () => {
+    const legacy = buildState(11)
+    legacy.prune.tools.set("call_legacy", 25)
+    legacy.prune.netToolIds.add("call_legacy")
+    legacy.stats.totalPruneTokens = 25
+    legacy.stats.toolDefaultPruneTokens = 25
+    await rewritePersisted(legacy, (raw) => {
+        raw.manualMode = true
+        raw.nudges = {
+            contextLimitAnchors: ["m0001"],
+            turnNudgeAnchors: ["m0002"],
+            iterationNudgeAnchors: ["m0003"],
+        }
+    })
+    const loadedLegacy = await initialize(legacy)
+    assert.equal(loadedLegacy.prune.tools.get("call_legacy"), 25)
+    assert.equal(loadedLegacy.stats.totalPruneTokens, 25)
+
+    const fresh = buildState(12)
+    fresh.prune.tools.set("call_fresh", 40)
+    fresh.prune.netToolIds.add("call_fresh")
+    fresh.stats.totalPruneTokens = 40
+    fresh.stats.toolDefaultPruneTokens = 40
+    await saveSessionState(fresh, testLogger())
+    const loadedFresh = await initialize(fresh)
+    assert.equal(loadedFresh.prune.tools.get("call_fresh"), 40)
+    assert.equal(loadedFresh.stats.totalPruneTokens, 40)
 })

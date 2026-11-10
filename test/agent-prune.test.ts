@@ -15,7 +15,6 @@ import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { countTokens } from "../lib/token-utils"
 import { register } from "node:module"
 import { createChatMessageTransformHandler, createToolExecuteAfterHandler } from "../lib/hooks"
-import { PromptStore } from "../lib/prompts/store"
 import { handleUnpruneCommand } from "../lib/commands/prune"
 
 // Match the existing config integration tests: load the library's published ESM source.
@@ -744,7 +743,6 @@ test("late pre-prune usage cannot establish baseline before the pruned request r
         f.stateStore,
         f.logger,
         f.config,
-        new PromptStore(f.logger, "/tmp", false),
         f.hostPermissions,
         "/tmp",
     )
@@ -870,7 +868,6 @@ test("approval baseline waits for a subsequent report rather than old prompt", a
         f.stateStore,
         f.logger,
         f.config,
-        new PromptStore(f.logger, "/tmp", false),
         f.hostPermissions,
         "/tmp",
     )
@@ -1310,7 +1307,6 @@ test("post-prune application boundary survives restart before usage report", asy
         f.stateStore,
         f.logger,
         f.config,
-        new PromptStore(f.logger, "/tmp", false),
         f.hostPermissions,
         "/tmp",
     )
@@ -1412,7 +1408,6 @@ test("outbound hook suppresses nudges for effective session allow", async () => 
         f.stateStore,
         f.logger,
         f.config,
-        new PromptStore(f.logger, "/tmp", false),
         f.hostPermissions,
         "/tmp",
     )
@@ -1477,8 +1472,6 @@ test("tool.execute.after appends opportunity inside completed tool result, skips
     const f = fixture()
     ;(f.messages[0].info as any).model = { providerID: "test", modelID: "test" }
     ;(f.messages[2].info as any).model = { providerID: "test", modelID: "test" }
-    f.config.compress.permission = "deny"
-    const prompts = new PromptStore(f.logger, "/tmp", false)
     const afterHandler = createToolExecuteAfterHandler(
         f.client,
         f.stateStore,
@@ -1491,7 +1484,6 @@ test("tool.execute.after appends opportunity inside completed tool result, skips
         f.stateStore,
         f.logger,
         f.config,
-        prompts,
         f.hostPermissions,
         "/tmp",
     )

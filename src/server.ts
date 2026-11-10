@@ -11,15 +11,15 @@ import {
     type HostPermissionSnapshot,
 } from "../lib/host-permissions"
 import { Logger } from "../lib/logger"
+import { analyzeRawSystemPrompt } from "../lib/commands/context"
+import { countTokens } from "../lib/token-utils"
 import { SessionStateStore, type WithParts } from "../lib/state"
 import { isSubAgentSession, resetOnCompaction } from "../lib/state/utils"
 import { saveSessionState } from "../lib/state/persistence"
-import { PromptStore } from "../lib/prompts/store"
 import {
     createChatMessageTransformHandler,
     createCommandExecuteHandler,
     createEventHandler,
-    createSystemPromptHandler,
     createToolExecuteAfterHandler,
 } from "../lib/hooks"
 import {
@@ -183,11 +183,6 @@ export async function setupDcpServer(
 
     const logger = new Logger(config.debug)
     const store = new SessionStateStore()
-    const prompts = new PromptStore(
-        logger,
-        directory,
-        config.experimental.customPrompts,
-    )
 
     const rawHostCfg: RawHostConfig =
         ctx.options && typeof ctx.options === "object"
@@ -338,20 +333,11 @@ export async function setupDcpServer(
         config.delegatedCompress.permission = "deny"
     }
 
-    const systemPromptHandler = createSystemPromptHandler(
-        store,
-        logger,
-        config,
-        prompts,
-        compatClient,
-    )
-
     const chatMessageTransformHandler = createChatMessageTransformHandler(
         compatClient,
         store,
         logger,
         config,
-        prompts,
         hostPermissions,
         directory,
     )
@@ -363,7 +349,6 @@ export async function setupDcpServer(
         config,
         directory,
         hostPermissions,
-        prompts,
     )
 
     const toolExecuteAfterHandler = createToolExecuteAfterHandler(
@@ -594,41 +579,33 @@ export async function setupDcpServer(
         // Cache pre-transform snapshot so compatClient.session.messages() sees unpruned history
         latestContextWithParts.set(sessionID, structuredClone(withParts))
 
-        // Transform system prompt
-        const systemStrings = Array.isArray(input.system)
-            ? input.system.map((s) => s.text)
-            : []
-        const rawModel = input.model as
-            | { limit?: { context?: number } }
-            | undefined
-        await systemPromptHandler(
-            {
-                sessionID,
-                model: {
-                    limit: {
-                        context: rawModel?.limit?.context ?? 200_000,
-                    },
-                },
-            },
-            { system: systemStrings },
-        )
-
-        if (Array.isArray(input.system)) {
-            const newSystemParts = systemStrings.map((text, idx) => {
-                const existing = input.system[idx]
-                return existing
-                    ? { ...existing, text }
-                    : { type: "text" as const, text }
-            })
-            input.system.splice(0, input.system.length, ...newSystemParts)
-        }
-
         // Transform messages (prune tool outputs/inputs/errors/reasoning/peer-messages,
-        // filter compressed ranges, inject [mNNNN] message IDs, inject nudges/manual triggers)
+        // filter compressed ranges)
         await chatMessageTransformHandler({ sessionID }, { messages: withParts })
 
-        // Hide primary-only tools (dcp_compress, dcp_prune) from subagent tool schemas on v2
+        // Cache model context limit and raw system prompt breakdown for /dcp context
         const initializedState = store.peekInitialized(sessionID)
+        if (initializedState) {
+            const rawModel = input.model as
+                | { limit?: { context?: number } }
+                | undefined
+            initializedState.modelContextLimit =
+                rawModel?.limit?.context ?? 200_000
+            const systemStrings = Array.isArray(input.system)
+                ? input.system.map((s) => s.text)
+                : []
+            const systemText = systemStrings.join("\n")
+            if (systemText) {
+                initializedState.rawSystemPromptTokens = countTokens(systemText)
+                initializedState.rawSystemPromptBreakdown =
+                    analyzeRawSystemPrompt(systemStrings)
+                if (initializedState.sessionId) {
+                    saveSessionState(initializedState, logger).catch(() => {})
+                }
+            }
+        }
+
+        // Hide primary-only tools (dcp_compress, dcp_prune) from subagent tool schemas on v2
         const isSubAgent =
             initializedState?.isSubAgent ?? (await isSubAgentSession(compatClient, sessionID))
         if (isSubAgent && input.tools) {
@@ -673,13 +650,12 @@ export async function setupDcpServer(
         disposers.push(() => httpHookReg.dispose())
     }
 
-    // 4. Register compress and dcp_prune tools via ctx.tool.transform((editor) => editor.add(...))
+    // 4. Register dcp_compress and dcp_prune tools via ctx.tool.transform((editor) => editor.add(...))
     const compressToolContext = {
         client: compatClient,
         stateStore: store,
         logger,
         config,
-        prompts,
     }
 
     let toolCallSeq = 0

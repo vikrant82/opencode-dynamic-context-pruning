@@ -1287,7 +1287,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         await res.cleanup()
     })
 
-    it("I4: runs systemPromptHandler, chatMessageTransformHandler, and applyWithPartsToV2Messages end-to-end inside setupDcpServer context hook", async () => {
+    it("I4: runs chatMessageTransformHandler and applyWithPartsToV2Messages end-to-end inside setupDcpServer context hook without mutating system prompt or injecting message IDs", async () => {
         let contextHook: ((input: any) => Promise<void>) | undefined
         const sessionMessages = [
             {
@@ -1296,7 +1296,7 @@ describe("07-opencode-dcp v2 port seams", () => {
                 content: [
                     {
                         type: "text",
-                        text: "Please inspect the logs <dcp>hallucinated</dcp>",
+                        text: "Please inspect the logs",
                         providerMetadata: { anthropic: { cacheControl: { type: "ephemeral" } } },
                     },
                 ],
@@ -1307,7 +1307,7 @@ describe("07-opencode-dcp v2 port seams", () => {
                 content: [
                     {
                         type: "text",
-                        text: "Here is my response <dcp-message-id>m9999</dcp-message-id>",
+                        text: "Here is my response",
                     },
                 ],
             },
@@ -1347,36 +1347,23 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         await contextHook(contextInput)
 
-        // M1 guard: systemPromptHandler must append DCP instructions into input.system
         assert.equal(
-            contextInput.system[0].text.length > "Base host system prompt".length,
-            true,
-            "systemPromptHandler must append DCP system prompt to input.system",
+            contextInput.system[0].text,
+            "Base host system prompt",
+            "context hook must leave input.system unchanged",
         )
-        assert.equal(
-            contextInput.system.some((s: any) => s.text.includes("compress") || s.text.includes("dcp-message-id")),
-            true,
-        )
+        const state = res.store!.peek("ses_i4")!
+        assert.equal(state.modelContextLimit, 200_000)
+        assert.ok((state.rawSystemPromptTokens ?? 0) > 0)
 
-        // M2 & M3 guard: chatMessageTransformHandler must strip hallucinated <dcp> tags and inject <dcp-message-id>,
-        // and applyWithPartsToV2Messages must write those mutated parts (plus providerMetadata) back to input.messages
         const uText = contextInput.messages[0].content[0].text
         const aText = contextInput.messages[1].content[0].text
         assert.equal(
-            uText.includes("<dcp>hallucinated</dcp>"),
-            false,
-            "hallucinated <dcp> tag in user message must be stripped and written back",
-        )
-        assert.equal(
-            aText.includes("<dcp-message-id>m9999</dcp-message-id>"),
-            false,
-            "hallucinated <dcp-message-id>m9999</dcp-message-id> in assistant message must be stripped and written back",
-        )
-        assert.equal(
             uText.includes("<dcp-message-id>"),
-            true,
-            "chatMessageTransformHandler must inject <dcp-message-id> and write back to v2 messages",
+            false,
+            "chatMessageTransformHandler must not inject <dcp-message-id> into regular messages",
         )
+        assert.equal(aText, "Here is my response")
         assert.deepEqual(contextInput.messages[0].content[0].providerMetadata, {
             anthropic: { cacheControl: { type: "ephemeral" } },
         })
@@ -3592,13 +3579,10 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.equal(activeSubscribers.size, 0, "disposing fallback must abort the makeRpc SSE stream")
     })
 
-    it("v2 tool-name aliases: preserves subagent on dcp_prune all/--skip-subagents, protects subagent via protectedTools task, selects across task/subagent and bash/shell and apply_patch/patch, and injects extended subagent results while keeping v2 tool names in display", async () => {
+    it("v2 tool-name aliases: preserves subagent on dcp_prune all/--skip-subagents, protects subagent via protectedTools task, and selects across task/subagent and bash/shell and apply_patch/patch while keeping v2 tool names in display", async () => {
         const { Schema } = await import("effect")
         const { SessionMessage } = await import("@opencode/schema/session-message")
         const { Message, ToolCallPart, ToolResultPart } = await import("@opencode/ai")
-        const { injectExtendedSubAgentResults } = await import(
-            "../lib/messages/inject/subagent-results"
-        )
         const decodeSessionMessage = Schema.decodeUnknownSync(SessionMessage.Info)
 
         const addedTools: any[] = []
@@ -3972,9 +3956,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.equal(state1.prune.toolArguments.has("call_sh_1"), true)
 
         // 3. Outbound context hook transform on real 2.1.4 toLLMMessages shapes (no tool.state.metadata on tool-result):
-        //    - Completed `subagent` (`call_sub_1`) receives extended subagent result from `ses_child_sub_1`
-        //      inside `<subagent sessionID="ses_child_sub_1" state="completed">...</subagent>`, bounded by time.completed (240)
-        //    - Background `subagent` (`call_sub_bg`) placeholder is NOT expanded even though input.sessionID is set
+        //    - Completed `subagent` (`call_sub_1`) and background `subagent` (`call_sub_bg`) outputs remain intact
         //    - `shell` output IS pruned
         const llmContextMessages: any[] = lowerTo214LlmMessages(
             currentMessages.slice(0, 3),
@@ -3993,25 +3975,15 @@ describe("07-opencode-dcp v2 port seams", () => {
         const subResult = transformedToolResults.find((c: any) => c.id === "call_sub_1")
         const bgResult = transformedToolResults.find((c: any) => c.id === "call_sub_bg")
         const shResult = transformedToolResults.find((c: any) => c.id === "call_sh_1")
-        assert.match(
+        assert.equal(
             subResult.result.value,
-            /<subagent sessionID="ses_child_sub_1" state="completed">\s*Extended subagent finding from child session ses_child_sub_1\s*<\/subagent>/,
-            "injectExtendedSubAgentResults must expand 2.1.4 <subagent ... state=\"completed\"> block when tool-result metadata was dropped by toLLMMessages",
-        )
-        assert.doesNotMatch(
-            subResult.result.value,
-            /Later child message after call_sub_1 completed/,
-            "injectExtendedSubAgentResults must bound child messages by AssistantTool time.completed",
+            completedSubagentOutput,
+            "completed subagent output must remain unpruned",
         )
         assert.match(
             bgResult.result.value,
             /^The subagent is working in the background \(sessionID: ses_child_sub_1\)\./,
-            "background subagent launch placeholder must remain unchanged even when input.sessionID is present",
-        )
-        assert.doesNotMatch(
-            bgResult.result.value,
-            /Extended subagent finding/,
-            "background subagent launch placeholder must not expand child session messages",
+            "background subagent launch placeholder must remain unchanged",
         )
         assert.match(shResult.result.value, /\[Output removed to save context/)
 

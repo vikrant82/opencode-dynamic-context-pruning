@@ -10,7 +10,6 @@ import {
     createPruneMessagesState,
     loadPruneMessagesState,
     loadPruneMap,
-    collectTurnNudgeAnchors,
 } from "./utils"
 import { getLastUserMessage } from "../messages/query"
 import type { SessionStateStore } from "./store"
@@ -85,11 +84,6 @@ export function createSessionState(): SessionState {
             batches: [],
             preview: null,
         },
-        nudges: {
-            contextLimitAnchors: new Set<string>(),
-            turnNudgeAnchors: new Set<string>(),
-            iterationNudgeAnchors: new Set<string>(),
-        },
         stats: {
             pruneTokenCounter: 0,
             totalPruneTokens: 0,
@@ -103,7 +97,6 @@ export function createSessionState(): SessionState {
             pendingByCallId: new Map(),
         },
         toolParameters: new Map<string, ToolParameterEntry>(),
-        subAgentResultCache: new Map<string, string>(),
         messageIds: {
             byRawId: new Map<string, string>(),
             byRef: new Map<string, string>(),
@@ -146,11 +139,6 @@ export function resetSessionState(state: SessionState): void {
         batches: [],
         preview: null,
     }
-    state.nudges = {
-        contextLimitAnchors: new Set<string>(),
-        turnNudgeAnchors: new Set<string>(),
-        iterationNudgeAnchors: new Set<string>(),
-    }
     state.stats = {
         pruneTokenCounter: 0,
         totalPruneTokens: 0,
@@ -160,7 +148,6 @@ export function resetSessionState(state: SessionState): void {
         hasLegacyEstimates: false,
     }
     state.toolParameters.clear()
-    state.subAgentResultCache.clear()
     state.messageIds = {
         byRawId: new Map<string, string>(),
         byRef: new Map<string, string>(),
@@ -198,7 +185,6 @@ export async function ensureSessionInitialized(
 
     state.lastCompaction = findLastCompactionTimestamp(messages)
     state.currentTurn = countTurns(state, messages)
-    state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
 
     const persisted = await loadSessionState(sessionId, logger)
     if (persisted === null) {
@@ -234,14 +220,6 @@ export async function ensureSessionInitialized(
     if (persisted.delegatedCompressListing?.compaction === state.lastCompaction) {
         state.delegatedCompressListing = persisted.delegatedCompressListing
     }
-    state.nudges.contextLimitAnchors = new Set<string>(persisted.nudges.contextLimitAnchors || [])
-    state.nudges.turnNudgeAnchors = new Set<string>([
-        ...state.nudges.turnNudgeAnchors,
-        ...(persisted.nudges.turnNudgeAnchors || []),
-    ])
-    state.nudges.iterationNudgeAnchors = new Set<string>(
-        persisted.nudges.iterationNudgeAnchors || [],
-    )
     state.stats = { ...persisted.stats }
     if (
         typeof persisted.rawSystemPromptTokens === "number" &&
@@ -257,13 +235,11 @@ export async function ensureSessionInitialized(
         const b = persisted.rawSystemPromptBreakdown
         if (
             typeof b.instructions === "number" &&
-            typeof b.agentAndEnv === "number" &&
-            typeof b.dcpPrompt === "number"
+            typeof b.agentAndEnv === "number"
         ) {
             state.rawSystemPromptBreakdown = {
                 instructions: Math.max(0, b.instructions),
                 agentAndEnv: Math.max(0, b.agentAndEnv),
-                dcpPrompt: Math.max(0, b.dcpPrompt),
             }
         }
     }

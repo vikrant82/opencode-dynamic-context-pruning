@@ -1,20 +1,12 @@
-import type { SessionState, SessionStateStore, WithParts } from "./state"
+import type { SessionStateStore, WithParts } from "./state"
 import type { Logger } from "./logger"
 import type { PluginConfig } from "./config"
 import { assignMessageRefs } from "./message-ids"
 import {
-    buildPriorityMap,
-    injectCompressNudges,
-    injectExtendedSubAgentResults,
-    injectMessageIds,
     prune,
-    stripHallucinations,
-    stripHallucinationsFromString,
     stripStaleMetadata,
     syncCompressionBlocks,
 } from "./messages"
-import { renderSystemPrompt, type PromptStore } from "./prompts"
-import { buildProtectedToolsExtension } from "./prompts/extensions/system"
 import {
     applyPendingCompressionDurations,
     buildCompressionTimingKey,
@@ -24,7 +16,6 @@ import {
 import { filterMessages, filterMessagesInPlace } from "./messages/shape"
 import { getLastUserMessage } from "./messages/query"
 import {
-    analyzeRawSystemPrompt,
     handleCompressTopicsCommand,
     handleContextCommand,
     handleDecompressCommand,
@@ -49,108 +40,12 @@ import {
     markDelegatedCompressOutboundApplication,
 } from "./delegated-compress"
 import { isSelfProtectedDcpTool } from "./protected-patterns"
-import { countTokens } from "./token-utils"
-
-const INTERNAL_AGENT_SIGNATURES = [
-    "You are a title generator",
-    "You are a helpful AI assistant tasked with summarizing conversations",
-    "You are an anchored context summarization assistant for coding sessions",
-    "Summarize what was done in this conversation",
-]
-
-export function createSystemPromptHandler(
-    store: SessionStateStore,
-    logger: Logger,
-    config: PluginConfig,
-    prompts: PromptStore,
-    client?: any,
-) {
-    return async (
-        input: { sessionID?: string; model: { limit: { context: number } } },
-        output: { system: string[] },
-    ) => {
-        let state = input.sessionID ? store.peekInitialized(input.sessionID) : undefined
-        if (!state && input.sessionID && client?.session?.messages) {
-            try {
-                const messagesResponse = await client.session.messages({
-                    path: { id: input.sessionID },
-                })
-                const messages: WithParts[] = messagesResponse.data || messagesResponse || []
-                state = await store.ensureInitialized(input.sessionID, (sessionState) =>
-                    ensureSessionInitialized(
-                        client,
-                        sessionState,
-                        input.sessionID!,
-                        logger,
-                        messages,
-                    ),
-                )
-            } catch (err: any) {
-                logger.warn("Failed to initialize session state for system prompt", {
-                    error: err?.message,
-                })
-            }
-        }
-
-        const isSubAgent = state?.isSubAgent ?? false
-        const effectivePermission = config.compress.permission
-
-        if (state && input.model?.limit?.context) {
-            state.modelContextLimit = input.model.limit.context
-            logger.debug("Cached model context limit", { limit: state.modelContextLimit })
-        }
-
-        if (isSubAgent && !config.experimental.allowSubAgents) {
-            return
-        }
-
-        const preDcpParts = [...output.system]
-        const systemText = output.system.join("\n")
-        if (INTERNAL_AGENT_SIGNATURES.some((sig) => systemText.includes(sig))) {
-            logger.info("Skipping DCP system prompt injection for internal agent")
-            return
-        }
-
-        if (effectivePermission === "deny") {
-            if (state) {
-                state.rawSystemPromptTokens = countTokens(systemText)
-                state.rawSystemPromptBreakdown = analyzeRawSystemPrompt(preDcpParts, "")
-                if (state.sessionId) {
-                    saveSessionState(state, logger).catch(() => {})
-                }
-            }
-            return
-        }
-
-        prompts.reload()
-        const runtimePrompts = prompts.getRuntimePrompts()
-        const newPrompt = renderSystemPrompt(
-            runtimePrompts,
-            buildProtectedToolsExtension(config.compress.protectedTools),
-            false,
-            isSubAgent && config.experimental.allowSubAgents,
-        )
-        if (output.system.length > 0) {
-            output.system[output.system.length - 1] += "\n\n" + newPrompt
-        } else {
-            output.system.push(newPrompt)
-        }
-        if (state) {
-            state.rawSystemPromptTokens = countTokens(output.system.join("\n"))
-            state.rawSystemPromptBreakdown = analyzeRawSystemPrompt(preDcpParts, newPrompt)
-            if (state.sessionId) {
-                saveSessionState(state, logger).catch(() => {})
-            }
-        }
-    }
-}
 
 export function createChatMessageTransformHandler(
     client: any,
     store: SessionStateStore,
     logger: Logger,
     config: PluginConfig,
-    prompts: PromptStore,
     hostPermissions: HostPermissionSnapshot,
     workingDirectory: string,
 ) {
@@ -182,7 +77,6 @@ export function createChatMessageTransformHandler(
             return
         }
 
-        stripHallucinations(output.messages)
         cacheSystemPromptTokens(state, output.messages)
         assignMessageRefs(state, output.messages)
         syncCompressionBlocks(state, logger, output.messages)
@@ -215,24 +109,6 @@ export function createChatMessageTransformHandler(
                 workingDirectory,
             )
         }
-        await injectExtendedSubAgentResults(
-            client,
-            state,
-            logger,
-            output.messages,
-            config.experimental.allowSubAgents,
-        )
-        const compressionPriorities = buildPriorityMap(config, state, output.messages)
-        prompts.reload()
-        injectCompressNudges(
-            state,
-            config,
-            logger,
-            output.messages,
-            prompts.getRuntimePrompts(),
-            compressionPriorities,
-        )
-        injectMessageIds(state, config, output.messages, compressionPriorities)
         stripStaleMetadata(output.messages)
 
         // Session metrics snapshot (debug only)
@@ -259,7 +135,6 @@ export function createCommandExecuteHandler(
     config: PluginConfig,
     workingDirectory: string,
     hostPermissions: HostPermissionSnapshot,
-    prompts?: PromptStore,
 ) {
     return async (
         input: { command: string; sessionID: string; arguments: string },
@@ -296,7 +171,6 @@ export function createCommandExecuteHandler(
                 logger,
                 sessionId: input.sessionID,
                 messages,
-                prompts,
                 workingDirectory,
                 hostPermissions,
             }
@@ -346,15 +220,6 @@ export function createCommandExecuteHandler(
             await handleHelpCommand(commandCtx)
             throw new Error("__DCP_HELP_HANDLED__")
         }
-    }
-}
-
-export function createTextCompleteHandler() {
-    return async (
-        _input: { sessionID: string; messageID: string; partID: string },
-        output: { text: string },
-    ) => {
-        output.text = stripHallucinationsFromString(output.text)
     }
 }
 

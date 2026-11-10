@@ -4,8 +4,6 @@ import type { PluginConfig } from "../lib/config"
 import {
     createChatMessageTransformHandler,
     createEventHandler,
-    createSystemPromptHandler,
-    createTextCompleteHandler,
 } from "../lib/hooks"
 import { Logger } from "../lib/logger"
 import {
@@ -18,104 +16,19 @@ import {
 
 import { buildPruneConfig } from "./prune-helpers"
 
-function buildConfig(permission: "allow" | "ask" | "deny" = "allow"): PluginConfig {
-    const config = buildPruneConfig()
-    config.compress.permission = permission
-    return config
+function buildConfig(): PluginConfig {
+    return buildPruneConfig()
 }
-
-function buildMessage(id: string, role: "user" | "assistant", text: string): WithParts {
-    return {
-        info: {
-            id,
-            role,
-            sessionID: "session-1",
-            agent: "assistant",
-            time: { created: 1 },
-        } as WithParts["info"],
-        parts: [
-            {
-                id: `${id}-part`,
-                messageID: id,
-                sessionID: "session-1",
-                type: "text",
-                text,
-            },
-        ],
-    }
-}
-
-test("system prompt handler caches full model context for percentage thresholds", async () => {
-    const store = new SessionStateStore()
-    const state = await store.ensureInitialized("session-1", async (sessionState) => {
-        sessionState.sessionId = "session-1"
-    })
-    const handler = createSystemPromptHandler(store, new Logger(false), buildConfig("deny"), {
-        reload() {},
-        getRuntimePrompts() {
-            return {} as any
-        },
-    } as any)
-
-    await handler(
-        {
-            sessionID: "session-1",
-            model: {
-                limit: {
-                    context: 200000,
-                    output: 131072,
-                },
-            },
-        } as any,
-        { system: ["base system"] },
-    )
-
-    assert.equal(store.peek("session-1")?.modelContextLimit, 200000)
-})
-
-test("chat message transform strips hallucinated tags even when compress is denied", async () => {
-    const store = new SessionStateStore()
-    const logger = new Logger(false)
-    const config = buildConfig("deny")
-    const handler = createChatMessageTransformHandler(
-        { session: { get: async () => ({}) } } as any,
-        store,
-        logger,
-        config,
-        {
-            reload() {},
-            getRuntimePrompts() {
-                return {} as any
-            },
-        } as any,
-        { global: undefined, agents: {} },
-        "/tmp",
-    )
-    const output = {
-        messages: [buildMessage("assistant-1", "assistant", "alpha <dcp>beta</dcp> omega")],
-    }
-
-    await handler({}, output)
-
-    assert.equal(output.messages[0]?.parts[0]?.type, "text")
-    assert.equal((output.messages[0]?.parts[0] as any).text, "alpha  omega")
-})
 
 test("chat message transform drops messages without info instead of crashing", async () => {
     const store = new SessionStateStore()
     const logger = new Logger(false)
-    const config = buildConfig("deny")
+    const config = buildConfig()
     const handler = createChatMessageTransformHandler(
         { session: { get: async () => ({}) } } as any,
         store,
         logger,
         config,
-        {
-            reload() {},
-            getRuntimePrompts() {
-                return {} as any
-            },
-        } as any,
         { global: undefined, agents: {} },
         "/tmp",
     )
@@ -137,15 +50,6 @@ test("chat message transform drops messages without info instead of crashing", a
     await handler({}, output as any)
 
     assert.equal(output.messages.length, 0)
-})
-
-test("text complete strips hallucinated metadata tags", async () => {
-    const output = { text: "alpha <dcp>beta</dcp> omega" }
-    const handler = createTextCompleteHandler()
-
-    await handler({ sessionID: "session-1", messageID: "message-1", partID: "part-1" }, output)
-
-    assert.equal(output.text, "alpha  omega")
 })
 
 test("event hook attaches durations to matching blocks by message and call id", async () => {

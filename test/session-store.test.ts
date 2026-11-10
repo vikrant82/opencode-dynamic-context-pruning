@@ -3,7 +3,6 @@ import test from "node:test"
 import { SessionStateStore } from "../lib/state"
 import {
     createChatMessageTransformHandler,
-    createSystemPromptHandler,
 } from "../lib/hooks"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
 
@@ -48,17 +47,6 @@ function makeTransform(store: SessionStateStore, delays?: Record<string, number>
         store,
         testLogger(),
         config,
-        {
-            reload() {},
-            getRuntimePrompts: () => ({
-                manualExtension: "",
-                subagentExtension: "",
-                system: "",
-                contextLimitNudge: "",
-                turnNudge: "",
-                iterationNudge: "",
-            }),
-        } as any,
         { global: undefined, agents: {} },
         "/tmp",
     )
@@ -114,12 +102,11 @@ test("LRU eviction honors capacity and protects sessions initializing in flight"
     assert.equal(store.peek("a"), undefined)
 })
 
-test("parent aliases and result cache survive child transforms; system hook selects parent", async () => {
+test("parent aliases survive child transforms", async () => {
     const store = new SessionStateStore()
     const transform = makeTransform(store)
     const first = await transform("parent")
     const parent = store.peek("parent")!
-    parent.subAgentResultCache.set("task-call", "cached result")
     const aliases = [...parent.messageIds.byRawId]
     const firstUser = (first[0].parts[0] as any).text
 
@@ -128,15 +115,6 @@ test("parent aliases and result cache survive child transforms; system hook sele
     const third = await transform("parent")
     assert.equal((third[0].parts[0] as any).text, firstUser)
     assert.deepEqual([...parent.messageIds.byRawId], aliases)
-    assert.equal(parent.subAgentResultCache.get("task-call"), "cached result")
-
-    const system = createSystemPromptHandler(store, testLogger(), buildPruneConfig(), {
-        reload() {},
-        getRuntimePrompts: () => ({ manualExtension: "", subagentExtension: "", system: "" }),
-    } as any)
-    await system({ sessionID: "parent", model: { limit: { context: 123 } } }, { system: [] })
-    assert.equal(parent.modelContextLimit, 123)
-    assert.equal(store.peek("child")?.modelContextLimit, undefined)
 })
 
 test("first compaction appended after a non-compacted transform resets state", async () => {
@@ -151,17 +129,6 @@ test("first compaction appended after a non-compacted transform resets state", a
         store,
         testLogger(),
         buildPruneConfig(),
-        {
-            reload() {},
-            getRuntimePrompts: () => ({
-                manualExtension: "",
-                subagentExtension: "",
-                system: "",
-                contextLimitNudge: "",
-                turnNudge: "",
-                iterationNudge: "",
-            }),
-        } as any,
         { global: undefined, agents: {} },
         "/tmp",
     )
@@ -193,7 +160,7 @@ test("crossing concurrent initialization keeps parent aliases independent of chi
         transform("parent"),
         transform("child"),
     ])
-    assert.match((parentMessages[0].parts[0] as any).text, /dcp-message-id/)
+    assert.doesNotMatch((parentMessages[0].parts[0] as any).text, /dcp-message-id/)
     assert.doesNotMatch((childMessages[0].parts[0] as any).text, /dcp-message-id/)
     assert.deepEqual(
         [...store.peek("parent")!.messageIds.byRawId],

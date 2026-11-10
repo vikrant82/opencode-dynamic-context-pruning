@@ -51,8 +51,6 @@ import {
     type HostPermissionSnapshot,
 } from "../host-permissions"
 import type { Logger } from "../logger"
-import { renderSystemPrompt, type PromptStore } from "../prompts"
-import { buildProtectedToolsExtension } from "../prompts/extensions/system"
 import {
     saveSessionState,
     type SessionState,
@@ -88,7 +86,6 @@ export interface ContextCommandContext {
     logger: Logger
     sessionId: string
     messages: WithParts[]
-    prompts?: PromptStore
     workingDirectory?: string
     hostPermissions?: HostPermissionSnapshot
 }
@@ -165,7 +162,6 @@ const CORE_AND_PLUGIN_TOOLS = new Set([
     "patch",
     "multiedit",
     "invalid",
-    "compress",
     "dcp_prune",
     "dcp_compress",
     "plan_enter",
@@ -184,7 +180,6 @@ const MCP_INSTRUCTIONS_REGEX = /<mcp_instructions>[\s\S]*?<\/mcp_instructions>/g
 
 export function analyzeRawSystemPrompt(
     preDcpSystemParts: string[],
-    dcpPromptText?: string,
 ): SystemPromptBreakdown {
     const instructionChunks: string[] = []
     const skillChunks: string[] = []
@@ -228,7 +223,6 @@ export function analyzeRawSystemPrompt(
         skills: skillChunks.length > 0 ? countTokens(skillChunks.join("\n")) : 0,
         skillCount,
         agentAndEnv: agentEnvChunks.length > 0 ? countTokens(agentEnvChunks.join("\n")) : 0,
-        dcpPrompt: dcpPromptText ? countTokens(dcpPromptText) : 0,
     }
 }
 
@@ -631,7 +625,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         if (breakdown.systemPrompt !== undefined && state.rawSystemPromptBreakdown) {
             const rawB = state.rawSystemPromptBreakdown
             const rawSkills = rawB.skills ?? 0
-            const rawBSum = rawB.instructions + rawSkills + rawB.agentAndEnv + rawB.dcpPrompt
+            const rawBSum = rawB.instructions + rawSkills + rawB.agentAndEnv
             if (rawBSum > 0) {
                 const instructions = Math.min(
                     breakdown.systemPrompt,
@@ -641,20 +635,15 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                     Math.max(0, breakdown.systemPrompt - instructions),
                     Math.round((rawSkills / rawBSum) * breakdown.systemPrompt),
                 )
-                const dcpPrompt = Math.min(
-                    Math.max(0, breakdown.systemPrompt - instructions - skills),
-                    Math.round((rawB.dcpPrompt / rawBSum) * breakdown.systemPrompt),
-                )
                 const agentAndEnv = Math.max(
                     0,
-                    breakdown.systemPrompt - instructions - skills - dcpPrompt,
+                    breakdown.systemPrompt - instructions - skills,
                 )
                 breakdown.promptBreakdown = {
                     instructions,
                     ...(rawB.skills !== undefined ? { skills } : {}),
                     ...(rawB.skillCount !== undefined ? { skillCount: rawB.skillCount } : {}),
                     agentAndEnv,
-                    dcpPrompt,
                 }
             }
         }
@@ -819,18 +808,11 @@ export function formatContextMessage(breakdown: TokenBreakdown): string {
                     char: "▫",
                 })
             }
-            rows.push(
-                {
-                    label: "  │   ├─ Agent & Env",
-                    value: pb.agentAndEnv,
-                    char: "▫",
-                },
-                {
-                    label: "  │   └─ DCP prompt",
-                    value: pb.dcpPrompt,
-                    char: "▫",
-                },
-            )
+            rows.push({
+                label: "  │   └─ Agent & Env",
+                value: pb.agentAndEnv,
+                char: "▫",
+            })
         }
         rows.push({ label: "  └─ Schemas", value: breakdown.toolSchemas, char: "▫" })
         if (breakdown.schemaGroups && breakdown.schemaGroups.length > 0) {
@@ -1188,8 +1170,7 @@ async function estimateSkillsTokens(
 }
 
 export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise<void> {
-    const { client, state, config, logger, messages, prompts, workingDirectory, hostPermissions } =
-        ctx
+    const { client, state, logger, messages, workingDirectory, hostPermissions } = ctx
     const params = getCurrentParams(state, messages, logger)
     let dirty = false
 
@@ -1241,7 +1222,7 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
 
     if (
         (!state.rawSystemPromptBreakdown || state.rawSystemPromptBreakdown.skills === undefined) &&
-        (prompts || workingDirectory || hostPermissions)
+        (workingDirectory || hostPermissions)
     ) {
         const skillsEst = skillsInToolSchema
             ? { tokens: 0, count: 0 }
@@ -1249,15 +1230,14 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
 
         if (state.rawSystemPromptBreakdown && state.rawSystemPromptBreakdown.skills === undefined) {
             const prev = state.rawSystemPromptBreakdown
-            const totalRaw =
-                state.rawSystemPromptTokens || prev.instructions + prev.agentAndEnv + prev.dcpPrompt
+            const totalRaw = state.rawSystemPromptTokens || prev.instructions + prev.agentAndEnv
             const diskInstructions = estimateInstructionTokensFromDisk(
                 workingDirectory,
                 hostPermissions?.instructions,
             )
             const instructions =
                 diskInstructions > 0 ? Math.min(diskInstructions, totalRaw) : prev.instructions
-            const remaining = Math.max(0, totalRaw - instructions - prev.dcpPrompt)
+            const remaining = Math.max(0, totalRaw - instructions)
             const effectiveSkills = Math.min(skillsEst.tokens, Math.max(0, remaining - 200))
             const agentAndEnv = Math.max(0, remaining - effectiveSkills)
             state.rawSystemPromptBreakdown = {
@@ -1265,32 +1245,9 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                 skills: effectiveSkills,
                 skillCount: skillsEst.count,
                 agentAndEnv,
-                dcpPrompt: prev.dcpPrompt,
             }
             dirty = true
         } else {
-            let dcpPrompt = 0
-            if (prompts && config) {
-                const effectivePerm = config.compress.permission
-                if (
-                    effectivePerm !== "deny" &&
-                    !(state.isSubAgent && !config.experimental.allowSubAgents)
-                ) {
-                    try {
-                        const runtimePrompts = prompts.getRuntimePrompts()
-                        const dcpText = renderSystemPrompt(
-                            runtimePrompts,
-                            buildProtectedToolsExtension(config.compress.protectedTools),
-                            false,
-                            state.isSubAgent && config.experimental.allowSubAgents,
-                        )
-                        dcpPrompt = countTokens(dcpText)
-                    } catch {
-                        // Ignore prompt render failures
-                    }
-                }
-            }
-
             const instructions = estimateInstructionTokensFromDisk(
                 workingDirectory,
                 hostPermissions?.instructions,
@@ -1301,10 +1258,7 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                 Number.isFinite(state.rawSystemPromptTokens) &&
                 state.rawSystemPromptTokens > 0
             ) {
-                const remaining = Math.max(
-                    0,
-                    state.rawSystemPromptTokens - instructions - dcpPrompt,
-                )
+                const remaining = Math.max(0, state.rawSystemPromptTokens - instructions)
                 const effectiveSkills = Math.min(skillsEst.tokens, Math.max(0, remaining - 200))
                 const agentAndEnv = Math.max(0, remaining - effectiveSkills)
                 state.rawSystemPromptBreakdown = {
@@ -1312,7 +1266,6 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                     skills: effectiveSkills,
                     skillCount: skillsEst.count,
                     agentAndEnv,
-                    dcpPrompt,
                 }
                 dirty = true
             } else {
@@ -1365,7 +1318,7 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                 }
 
                 if (inferredRawPrompt !== undefined) {
-                    const remaining = Math.max(200, inferredRawPrompt - instructions - dcpPrompt)
+                    const remaining = Math.max(200, inferredRawPrompt - instructions)
                     const effectiveSkills = Math.min(
                         skillsEst.tokens,
                         Math.max(0, remaining - 200),
@@ -1376,15 +1329,12 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                         skills: effectiveSkills,
                         skillCount: skillsEst.count,
                         agentAndEnv,
-                        dcpPrompt,
                     }
-                    state.rawSystemPromptTokens =
-                        instructions + effectiveSkills + agentAndEnv + dcpPrompt
+                    state.rawSystemPromptTokens = instructions + effectiveSkills + agentAndEnv
                     dirty = true
                 } else if (
                     instructions > 0 ||
                     skillsEst.tokens > 0 ||
-                    dcpPrompt > 0 ||
                     customAgentTokens > 0
                 ) {
                     const agentAndEnv = baseAgentFloor
@@ -1393,10 +1343,9 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
                         skills: skillsEst.tokens,
                         skillCount: skillsEst.count,
                         agentAndEnv,
-                        dcpPrompt,
                     }
                     state.rawSystemPromptTokens =
-                        instructions + skillsEst.tokens + agentAndEnv + dcpPrompt
+                        instructions + skillsEst.tokens + agentAndEnv
                     dirty = true
                 }
             }

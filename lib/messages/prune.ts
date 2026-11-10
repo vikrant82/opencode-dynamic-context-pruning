@@ -2,7 +2,7 @@ import type { SessionState, WithParts } from "../state"
 import type { Logger } from "../logger"
 import type { PluginConfig } from "../config"
 import { isMessageCompacted } from "../state/utils"
-import { createSyntheticUserMessage, replaceBlockIdsWithBlocked } from "./utils"
+import { createSyntheticUserMessage } from "./utils"
 import {
     getLastRealUserMessageIndex,
     getLastUserMessage,
@@ -12,7 +12,6 @@ import {
     isAnsweredPeerMessage,
     type PeerMessageEnvelopePart,
 } from "./query"
-import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { isSelfProtectedDcpTool } from "../protected-patterns"
 import { applyToolPruneEffects, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
 export {
@@ -145,11 +144,7 @@ const filterCompressedRanges = (
                 const userMessage = getLastUserMessage(messages, msgIndex)
 
                 if (userMessage) {
-                    const userInfo = userMessage.info as UserMessage
-                    const summaryContent =
-                        config.compress.mode === "message"
-                            ? replaceBlockIdsWithBlocked(rawSummaryContent)
-                            : rawSummaryContent
+                    const summaryContent = rawSummaryContent
                     const summarySeed = `${summary.blockId}:${summary.anchorMessageId}`
                     result.push(
                         createSyntheticUserMessage(userMessage, summaryContent, summarySeed),

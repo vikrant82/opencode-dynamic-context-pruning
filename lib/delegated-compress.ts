@@ -55,11 +55,6 @@ import {
     validateSummaryPlaceholders,
 } from "./compress/range-utils"
 import {
-    appendProtectedPromptInfo,
-    appendProtectedTools,
-    appendProtectedUserMessages,
-} from "./compress/protected-content"
-import {
     allocateBlockId,
     allocateRunId,
     applyCompressionState,
@@ -67,8 +62,20 @@ import {
 } from "./compress/state"
 import { applyPendingCompressionDurations } from "./compress/timing"
 import { sendCompressNotification, type CompressionNotificationEntry } from "./ui/notification"
-import { buildSummaryBudgetExtension } from "./prompts/extensions/tool"
 import type { BoundaryReference, SearchContext, SelectionResolution } from "./compress/types"
+
+/**
+ * Builds a summary budget instruction appended to the compress prompt.
+ * Returns empty string when budget is 0 (disabled) or negative.
+ */
+function buildSummaryBudgetExtension(summaryBudget: number): string {
+    if (!summaryBudget || summaryBudget <= 0) {
+        return ""
+    }
+
+    return `\n\nSUMMARY SIZE BUDGET
+Each summary you write MUST stay within approximately ${summaryBudget} characters. Be concise: prioritize decisions, file paths, function signatures, and key findings. Omit verbose explanations, large code blocks, and step-by-step narratives. If the budget is tight, use bullet points and abbreviations.`
+}
 
 export interface DelegatedCompressContext {
     client: any
@@ -1370,32 +1377,8 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         startReference,
                         endReference,
                     )
-                    const summaryWithUsers = appendProtectedUserMessages(
-                        injected.expandedSummary,
-                        selection,
-                        currentSearchContext,
-                        state,
-                        ctx.config.compress.protectUserMessages,
-                    )
-                    const summaryWithPromptInfo = appendProtectedPromptInfo(
-                        summaryWithUsers,
-                        selection,
-                        currentSearchContext,
-                        state,
-                        ctx.config.compress.protectTags,
-                    )
-                    const summaryWithTools = await appendProtectedTools(
-                        ctx.client,
-                        state,
-                        ctx.config.experimental.allowSubAgents,
-                        summaryWithPromptInfo,
-                        selection,
-                        currentSearchContext,
-                        ctx.config.compress.protectedTools,
-                        ctx.config.protectedFilePatterns,
-                    )
                     const completedSummary = appendMissingBlockSummaries(
-                        summaryWithTools,
+                        injected.expandedSummary,
                         missingBlockIds,
                         currentSearchContext.summaryByBlockId,
                         injected.consumedBlockIds,

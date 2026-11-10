@@ -589,11 +589,10 @@ test("context breakdown separates system prompt vs schemas, tool inputs vs outpu
     })
 
     state.rawSystemPromptBreakdown = {
-        instructions: 180,
+        instructions: 240,
         skills: 60,
         skillCount: 12,
-        agentAndEnv: 90,
-        dcpPrompt: 70,
+        agentAndEnv: 100,
     }
     state.rawToolSchemaGroups = [
         { label: "MCP: serena", tokens: 260, toolCount: 15 },
@@ -607,11 +606,10 @@ test("context breakdown separates system prompt vs schemas, tool inputs vs outpu
     assert.equal(breakdown.systemPrompt, 400)
     assert.equal(breakdown.toolSchemas, 600)
     assert.deepEqual(breakdown.promptBreakdown, {
-        instructions: 180,
+        instructions: 240,
         skills: 60,
         skillCount: 12,
-        agentAndEnv: 90,
-        dcpPrompt: 70,
+        agentAndEnv: 100,
     })
     assert.equal(breakdown.schemaGroups?.length, 4)
     assert.equal(
@@ -649,8 +647,7 @@ test("context breakdown separates system prompt vs schemas, tool inputs vs outpu
     assert.match(formatted, /├─ Prompt/)
     assert.match(formatted, /│\s+├─ Instructions/)
     assert.match(formatted, /│\s+├─ Skills \(12\)/)
-    assert.match(formatted, /│\s+├─ Agent & Env/)
-    assert.match(formatted, /│\s+└─ DCP prompt/)
+    assert.match(formatted, /│\s+└─ Agent & Env/)
     assert.match(formatted, /└─ Schemas/)
     assert.match(formatted, /├─ MCP: serena/)
     assert.match(formatted, /├─ MCP: codebase/)
@@ -669,22 +666,18 @@ test("context breakdown separates system prompt vs schemas, tool inputs vs outpu
         /Compressed:\s+1 summary in context \(b1: ~120 tokens replacing 3 messages\)/,
     )
 
-    const parsedPrompt = analyzeRawSystemPrompt(
+    const parsedPrompt = analyzeRawSystemPrompt([
         [
-            [
-                "You are Build agent.\n<env>\nWorking directory: /repo\n</env>",
-                "Instructions from: /repo/AGENTS.md\nFollow all rules.",
-                "<mcp_instructions>\nUse serena tools.\n</mcp_instructions>",
-                "Skills provide specialized instructions and workflows for specific tasks.\nUse the skill tool to load a skill when a task matches its description.\n<available_skills>\n  <skill>\n    <name>dcp_prune</name>\n    <description>Prune noisy outputs</description>\n  </skill>\n  <skill>\n    <name>dcp_compress</name>\n    <description>Compress message ranges</description>\n  </skill>\n</available_skills>",
-            ].join("\n\n"),
-        ],
-        "<context-management>\nUse dcp_prune and compress.\n</context-management>",
-    )
+            "You are Build agent.\n<env>\nWorking directory: /repo\n</env>",
+            "Instructions from: /repo/AGENTS.md\nFollow all rules.",
+            "<mcp_instructions>\nUse serena tools.\n</mcp_instructions>",
+            "Skills provide specialized instructions and workflows for specific tasks.\nUse the skill tool to load a skill when a task matches its description.\n<available_skills>\n  <skill>\n    <name>dcp_prune</name>\n    <description>Prune noisy outputs</description>\n  </skill>\n  <skill>\n    <name>dcp_compress</name>\n    <description>Compress message ranges</description>\n  </skill>\n</available_skills>",
+        ].join("\n\n"),
+    ])
     assert.ok(parsedPrompt.instructions > 0)
     assert.ok((parsedPrompt.skills ?? 0) > 0)
     assert.equal(parsedPrompt.skillCount, 2)
     assert.ok(parsedPrompt.agentAndEnv > 0)
-    assert.ok(parsedPrompt.dcpPrompt > 0)
 
     const schemaGroups = groupToolSchemas(
         [

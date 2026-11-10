@@ -138,18 +138,11 @@ export interface MessageIdState {
     nextRef: number
 }
 
-export interface Nudges {
-    contextLimitAnchors: Set<string>
-    turnNudgeAnchors: Set<string>
-    iterationNudgeAnchors: Set<string>
-}
-
 export interface SystemPromptBreakdown {
     instructions: number
     skills?: number
     skillCount?: number
     agentAndEnv: number
-    dcpPrompt: number
 }
 
 export interface ToolSchemaGroup {
@@ -202,11 +195,9 @@ export interface SessionState {
     sessionId: string | null
     isSubAgent: boolean
     prune: Prune
-    nudges: Nudges
     stats: SessionStats
     compressionTiming: CompressionTimingState
     toolParameters: Map<string, ToolParameterEntry>
-    subAgentResultCache: Map<string, string>
     messageIds: MessageIdState
     lastCompaction: number
     currentTurn: number

@@ -50,23 +50,15 @@ export interface PersistedPrune {
     preview?: PrunePreview | null
 }
 
-export interface PersistedNudges {
-    contextLimitAnchors: string[]
-    turnNudgeAnchors?: string[]
-    iterationNudgeAnchors?: string[]
-}
-
 export interface PersistedSessionState {
     pruneEpisode?: SessionState["pruneEpisode"]
     delegatedCompressEpisode?: SessionState["delegatedCompressEpisode"]
     delegatedCompressListing?: SessionState["delegatedCompressListing"]
     sessionName?: string
-    manualMode?: boolean
     rawSystemPromptTokens?: number
     rawSystemPromptBreakdown?: SystemPromptBreakdown
     rawToolSchemaGroups?: ToolSchemaGroup[]
     prune: PersistedPrune
-    nudges: PersistedNudges
     stats: SessionStats
     lastUpdated: string
 }
@@ -148,11 +140,6 @@ export async function saveSessionState(
                 batches: sessionState.prune.batches,
                 preview: sessionState.prune.preview,
             },
-            nudges: {
-                contextLimitAnchors: Array.from(sessionState.nudges.contextLimitAnchors),
-                turnNudgeAnchors: Array.from(sessionState.nudges.turnNudgeAnchors),
-                iterationNudgeAnchors: Array.from(sessionState.nudges.iterationNudgeAnchors),
-            },
             stats: sessionState.stats,
             lastUpdated: new Date().toISOString(),
         }
@@ -187,68 +174,18 @@ export async function loadSessionState(
 
         const hasPruneTools = state?.prune?.tools && typeof state.prune.tools === "object"
         const hasPruneMessages = state?.prune?.messages && typeof state.prune.messages === "object"
-        const hasNudgeFormat = state?.nudges && typeof state.nudges === "object"
         if (
             !state ||
             !state.prune ||
             !hasPruneTools ||
             !hasPruneMessages ||
-            !state.stats ||
-            !hasNudgeFormat
+            !state.stats
         ) {
             logger.warn("Invalid session state file, ignoring", {
                 sessionId: sessionId,
             })
             return null
         }
-
-        const rawContextLimitAnchors = Array.isArray(state.nudges.contextLimitAnchors)
-            ? state.nudges.contextLimitAnchors
-            : []
-        const validAnchors = rawContextLimitAnchors.filter(
-            (entry): entry is string => typeof entry === "string",
-        )
-        const dedupedAnchors = [...new Set(validAnchors)]
-        if (validAnchors.length !== rawContextLimitAnchors.length) {
-            logger.warn("Filtered out malformed contextLimitAnchors entries", {
-                sessionId: sessionId,
-                original: rawContextLimitAnchors.length,
-                valid: validAnchors.length,
-            })
-        }
-        state.nudges.contextLimitAnchors = dedupedAnchors
-
-        const rawTurnNudgeAnchors = Array.isArray(state.nudges.turnNudgeAnchors)
-            ? state.nudges.turnNudgeAnchors
-            : []
-        const validSoftAnchors = rawTurnNudgeAnchors.filter(
-            (entry): entry is string => typeof entry === "string",
-        )
-        const dedupedSoftAnchors = [...new Set(validSoftAnchors)]
-        if (validSoftAnchors.length !== rawTurnNudgeAnchors.length) {
-            logger.warn("Filtered out malformed turnNudgeAnchors entries", {
-                sessionId: sessionId,
-                original: rawTurnNudgeAnchors.length,
-                valid: validSoftAnchors.length,
-            })
-        }
-        state.nudges.turnNudgeAnchors = dedupedSoftAnchors
-
-        const rawIterationNudgeAnchors = Array.isArray(state.nudges.iterationNudgeAnchors)
-            ? state.nudges.iterationNudgeAnchors
-            : []
-        const validIterationAnchors = rawIterationNudgeAnchors.filter(
-            (entry): entry is string => typeof entry === "string",
-        )
-        const dedupedIterationAnchors = [...new Set(validIterationAnchors)]
-        if (validIterationAnchors.length !== rawIterationNudgeAnchors.length) {
-            logger.warn("Filtered out malformed iterationNudgeAnchors entries", {
-                sessionId: sessionId,
-                original: rawIterationNudgeAnchors.length,
-                valid: validIterationAnchors.length,
-            })
-        }
-        state.nudges.iterationNudgeAnchors = dedupedIterationAnchors
 
         normalizeComponentState(state)
 

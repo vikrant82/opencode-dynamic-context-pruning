@@ -19,7 +19,6 @@ import {
 import { resetOnCompaction } from "../lib/state/utils"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { createChatMessageTransformHandler } from "../lib/hooks"
-import { PromptStore } from "../lib/prompts/store"
 import { handleDecompressCommand } from "../lib/commands/decompress"
 import { buildLocalTopics, handleCompressTopicsCommand } from "../lib/commands/topics"
 import { getTokenCalibrationScale, scaleTokenCount } from "../lib/token-utils"
@@ -523,15 +522,13 @@ test("parallel side calls respect concurrency cap, clean up ephemeral sessions, 
     assert.match(b1!.summary, /\[Compressed conversation section\]/)
     assert.match(b1!.summary, /<dcp-message-id>b1<\/dcp-message-id>/)
 
-    // Verify outbound chat transform in manualMode replaces compressed messages with synthetic summary and does not inject mNNNN
-    f.config.manualMode.enabled = true
+    // Verify outbound chat transform replaces compressed messages with synthetic summary and does not inject mNNNN
     const outbound = structuredClone(f.messages)
     const transform = createChatMessageTransformHandler(
         f.client,
         f.stateStore,
         f.logger,
         f.config,
-        new PromptStore(f.logger, "/tmp", false),
         f.hostPermissions,
         "/tmp",
     )
@@ -547,6 +544,10 @@ test("parallel side calls respect concurrency cap, clean up ephemeral sessions, 
     assert.equal(
         outbound.some((m) => m.parts.some((p: any) => p.text?.includes("<dcp-message-id>b1</dcp-message-id>"))),
         true,
+    )
+    assert.equal(
+        outbound.some((m) => m.parts.some((p: any) => /<dcp-message-id>m\d+<\/dcp-message-id>/.test(p.text ?? ""))),
+        false,
     )
 
     // Verify /dcp decompress b1 restores row 1 messages
@@ -841,7 +842,6 @@ test("(a) multi-step flow: topics -> outbound chat transform + new step-start ->
         f.stateStore,
         f.logger,
         f.config,
-        new PromptStore(f.logger, "/tmp", false),
         f.hostPermissions,
         "/tmp",
     )
@@ -980,25 +980,6 @@ test("(c) range containing an existing (bN) block nests b1 inside b2 and /dcp de
     assert.deepEqual(state.prune.messages.byMessageId.get("u_2")?.activeBlockIds, [1])
     assert.equal(state.prune.messages.byMessageId.get("u_3")?.activeBlockIds.length ?? 0, 0)
     assert.match(ignoredMessages[0] ?? "", /Also restored nested compression\(s\): 1\./)
-})
-
-test("(d) protectUserMessages and protectedTools preserve content verbatim in compressed block", async () => {
-    const f = buildDelegatedFixture()
-    f.config.compress.protectUserMessages = true
-    f.config.compress.protectedTools = ["read"]
-
-    await f.tool.execute({ args: "topics" }, f.toolCtx)
-    f.setSideHandler(async () => "Concise side summary of auth investigation.")
-
-    await f.tool.execute({ args: '--rows 1 --keep "keep auth findings"' }, f.toolCtx)
-    const state = f.stateStore.get(f.id)!
-    const b1 = state.prune.messages.blocksById.get(1)!
-    assert.ok(b1?.active)
-    // Verbatim user prompt text and protected 'read' tool section are appended to the block summary
-    assert.match(b1.summary, /The following user messages were sent in this conversation verbatim:/)
-    assert.match(b1.summary, /Investigate auth login failure in m0001 token flow/)
-    assert.match(b1.summary, /The following protected tools were used in this conversation as well:/)
-    assert.match(b1.summary, /### Tool: read/)
 })
 
 test("(e) abort mid-side-call leaves state unmutated and clears pending guard", async () => {

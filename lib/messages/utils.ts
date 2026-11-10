@@ -6,9 +6,6 @@ import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
 import type { UserMessage } from "@opencode-ai/sdk/v2"
 
 const SUMMARY_ID_HASH_LENGTH = 16
-const DCP_BLOCK_ID_TAG_REGEX = /(<dcp-message-id(?=[\s>])[^>]*>)b\d+(<\/dcp-message-id>)/g
-const DCP_PAIRED_TAG_REGEX = /<dcp[^>]*>[\s\S]*?<\/dcp[^>]*>/gi
-const DCP_UNPAIRED_TAG_REGEX = /<\/?dcp[^>]*>/gi
 const DCP_PRUNE_REMINDER_BODY =
     String.raw`DCP prune opportunity \(dry-run\)\n# tool \| calls \| estimated net tokens\n[\s\S]*?\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress\.[^\n]*A pruning opportunity does not authorize manual compression\.`
 const DCP_DELEGATED_COMPRESS_REMINDER_BODY =
@@ -55,87 +52,8 @@ export const createSyntheticUserMessage = (
     }
 }
 
-export const createSyntheticTextPart = (
-    baseMessage: WithParts,
-    content: string,
-    stableSeed?: string,
-) => {
-    const userInfo = baseMessage.info as UserMessage
-    const deterministicSeed = stableSeed?.trim() || userInfo.id
-    const partId = generateStableId("prt_dcp_text", deterministicSeed)
-
-    return {
-        id: partId,
-        sessionID: userInfo.sessionID,
-        messageID: userInfo.id,
-        type: "text" as const,
-        text: content,
-    }
-}
-
 type MessagePart = WithParts["parts"][number]
 type ToolPart = Extract<MessagePart, { type: "tool" }>
-type TextPart = Extract<MessagePart, { type: "text" }>
-
-export const appendToLastTextPart = (message: WithParts, injection: string): boolean => {
-    const textPart = findLastTextPart(message)
-    if (!textPart) {
-        return false
-    }
-
-    return appendToTextPart(textPart, injection)
-}
-
-const findLastTextPart = (message: WithParts): TextPart | null => {
-    for (let i = message.parts.length - 1; i >= 0; i--) {
-        const part = message.parts[i]
-        if (part.type === "text") {
-            return part
-        }
-    }
-
-    return null
-}
-
-export const appendToTextPart = (part: TextPart, injection: string): boolean => {
-    if (typeof part.text !== "string") {
-        return false
-    }
-
-    const normalizedInjection = injection.replace(/^\n+/, "")
-    if (!normalizedInjection.trim()) {
-        return false
-    }
-    if (part.text.includes(normalizedInjection)) {
-        return true
-    }
-
-    const baseText = part.text.replace(/\n*$/, "")
-    part.text = baseText.length > 0 ? `${baseText}\n\n${normalizedInjection}` : normalizedInjection
-    return true
-}
-
-export const appendToAllToolParts = (message: WithParts, tag: string): boolean => {
-    let injected = false
-    for (const part of message.parts) {
-        if (part.type === "tool") {
-            injected = appendToToolPart(part, tag) || injected
-        }
-    }
-    return injected
-}
-
-export const appendToToolPart = (part: ToolPart, tag: string): boolean => {
-    if (part.state?.status !== "completed" || typeof part.state.output !== "string") {
-        return false
-    }
-    if (part.state.output.includes(tag)) {
-        return true
-    }
-
-    part.state.output = `${part.state.output}${tag}`
-    return true
-}
 
 const isEligibleReminderToolPart = (
     state: SessionState,
@@ -148,7 +66,7 @@ const isEligibleReminderToolPart = (
     if (part?.type !== "tool" || typeof part.callID !== "string" || !part.callID) {
         return false
     }
-    if (isSelfProtectedDcpTool(part.tool) || part.tool === "compress") {
+    if (isSelfProtectedDcpTool(part.tool)) {
         return false
     }
     if (state.prune.tools.has(part.callID)) {
@@ -230,42 +148,4 @@ export const stripDcpToolReminders = (text: string): string => {
         return text
     }
     return text.replace(DCP_REMINDER_BLOCK_REGEX, "")
-}
-
-export const hasContent = (message: WithParts): boolean => {
-    return message.parts.some(
-        (part) =>
-            (part.type === "text" &&
-                typeof part.text === "string" &&
-                part.text.trim().length > 0) ||
-            (part.type === "tool" &&
-                part.state?.status === "completed" &&
-                typeof part.state.output === "string"),
-    )
-}
-
-export const replaceBlockIdsWithBlocked = (text: string): string => {
-    return text.replace(DCP_BLOCK_ID_TAG_REGEX, "$1BLOCKED$2")
-}
-
-export const stripHallucinationsFromString = (text: string): string => {
-    return text.replace(DCP_PAIRED_TAG_REGEX, "").replace(DCP_UNPAIRED_TAG_REGEX, "")
-}
-
-export const stripHallucinations = (messages: WithParts[]): void => {
-    for (const message of messages) {
-        for (const part of message.parts) {
-            if (part.type === "text" && typeof part.text === "string") {
-                part.text = stripHallucinationsFromString(part.text)
-            }
-
-            if (
-                part.type === "tool" &&
-                part.state?.status === "completed" &&
-                typeof part.state.output === "string"
-            ) {
-                part.state.output = stripHallucinationsFromString(part.state.output)
-            }
-        }
-    }
 }
