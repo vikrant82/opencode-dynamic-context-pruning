@@ -353,3 +353,82 @@ test("/dcp topics lists local compressible topics and supports --llm with delega
     assert.ok(llmReport.includes("Summary: Inspected config.ts and diagnosed token discrepancy."))
     assert.ok(llmReport.includes("Topic: Compress Topics Command Implementation"))
 })
+
+test("context command dispatch forwards --full to show all breakdown rows instead of top-8 truncation", async () => {
+    const sent: string[] = []
+    const messages = [
+        {
+            info: {
+                id: "u_ctx",
+                sessionID: "session-dispatch",
+                role: "user",
+                time: { created: 1 },
+            },
+            parts: [{ id: "u_ctx_p", type: "text", text: "Hello" }],
+        },
+        {
+            info: {
+                id: "a_ctx",
+                sessionID: "session-dispatch",
+                role: "assistant",
+                modelID: "claude-3-5-sonnet",
+                providerID: "anthropic",
+                time: { created: 2, completed: 3 },
+                tokens: {
+                    input: 200,
+                    output: 50,
+                    reasoning: 0,
+                    cache: { read: 0, write: 1800 },
+                },
+            },
+            parts: [{ id: "a_ctx_p", type: "text", text: "Hi" }],
+        },
+    ]
+    const { store, handler } = makeHandler(sent, messages)
+    const state = store.get("session-dispatch")!
+    state.rawSystemPromptTokens = 1000
+    state.rawSystemPromptBreakdown = {
+        instructions: 200,
+        instructionFiles: [{ label: "/repo/AGENTS.md", tokens: 200 }],
+        skills: 500,
+        skillCount: 10,
+        skillItems: Array.from({ length: 10 }, (_, idx) => ({
+            label: `skill_${String(idx + 1).padStart(2, "0")}`,
+            tokens: 50,
+        })),
+        agentAndEnv: 300,
+        agentPrompt: 200,
+        codeMode: 0,
+        mcpInstructions: 0,
+        mcpInstructionItems: [],
+        envAndModel: 100,
+        other: 0,
+    }
+    state.rawToolSchemaGroups = [
+        {
+            label: "Core & plugins",
+            tokens: 800,
+            toolCount: 10,
+            tools: Array.from({ length: 10 }, (_, idx) => ({
+                label: `tool_${String(idx + 1).padStart(2, "0")}`,
+                tokens: 80,
+            })),
+        },
+    ]
+
+    const defaultRun = await runSubcommand(handler, "context")
+    assert.equal(defaultRun.thrown, "__DCP_CONTEXT_HANDLED__")
+    assert.equal(sent.length, 1)
+    assert.match(sent[0], /├─ skill_08/)
+    assert.doesNotMatch(sent[0], /skill_09/)
+    assert.match(sent[0], /└─ 2 more/)
+
+    sent.length = 0
+    const fullRun = await runSubcommand(handler, "context --full")
+    assert.equal(fullRun.thrown, "__DCP_CONTEXT_HANDLED__")
+    assert.equal(sent.length, 1)
+    assert.match(sent[0], /├─ skill_09/)
+    assert.match(sent[0], /└─ skill_10/)
+    assert.match(sent[0], /└─ tool_10/)
+    assert.doesNotMatch(sent[0], /└─ 2 more/)
+})

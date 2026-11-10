@@ -138,17 +138,31 @@ export interface MessageIdState {
     nextRef: number
 }
 
+export interface BreakdownItem {
+    label: string
+    tokens: number
+}
+
 export interface SystemPromptBreakdown {
     instructions: number
+    instructionFiles?: BreakdownItem[]
     skills?: number
     skillCount?: number
+    skillItems?: BreakdownItem[]
     agentAndEnv: number
+    agentPrompt?: number
+    codeMode?: number
+    mcpInstructions?: number
+    mcpInstructionItems?: BreakdownItem[]
+    envAndModel?: number
+    other?: number
 }
 
 export interface ToolSchemaGroup {
     label: string
     tokens: number
     toolCount: number
+    tools?: BreakdownItem[]
 }
 
 export interface DelegatedCompressListingRow {

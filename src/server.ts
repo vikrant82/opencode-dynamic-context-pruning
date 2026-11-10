@@ -11,7 +11,7 @@ import {
     type HostPermissionSnapshot,
 } from "../lib/host-permissions"
 import { Logger } from "../lib/logger"
-import { analyzeRawSystemPrompt } from "../lib/commands/context"
+import { analyzeRawSystemPrompt, groupToolSchemas } from "../lib/commands/context"
 import { countTokens } from "../lib/token-utils"
 import { SessionStateStore, type WithParts } from "../lib/state"
 import { isSubAgentSession, resetOnCompaction } from "../lib/state/utils"
@@ -575,29 +575,8 @@ export async function setupDcpServer(
         // filter compressed ranges)
         await chatMessageTransformHandler({ sessionID }, { messages: withParts })
 
-        // Cache model context limit and raw system prompt breakdown for /dcp context
-        const initializedState = store.peekInitialized(sessionID)
-        if (initializedState) {
-            const rawModel = input.model as
-                | { limit?: { context?: number } }
-                | undefined
-            initializedState.modelContextLimit =
-                rawModel?.limit?.context ?? 200_000
-            const systemStrings = Array.isArray(input.system)
-                ? input.system.map((s) => s.text)
-                : []
-            const systemText = systemStrings.join("\n")
-            if (systemText) {
-                initializedState.rawSystemPromptTokens = countTokens(systemText)
-                initializedState.rawSystemPromptBreakdown =
-                    analyzeRawSystemPrompt(systemStrings)
-                if (initializedState.sessionId) {
-                    saveSessionState(initializedState, logger).catch(() => {})
-                }
-            }
-        }
-
         // Hide primary-only tools (dcp_compress, dcp_prune) from subagent tool schemas on v2
+        const initializedState = store.peekInitialized(sessionID)
         const isSubAgent =
             initializedState?.isSubAgent ?? (await isSubAgentSession(compatClient, sessionID))
         if (isSubAgent && input.tools) {
@@ -611,6 +590,55 @@ export async function setupDcpServer(
                 for (const toolName of primaryOnlyTools) {
                     delete (input.tools as Record<string, unknown>)[toolName]
                 }
+            }
+        }
+
+        // Cache model context limit, raw system prompt breakdown, and tool schema groups for /dcp context
+        if (initializedState) {
+            const rawModel = input.model as
+                | { limit?: { context?: number } }
+                | undefined
+            initializedState.modelContextLimit =
+                rawModel?.limit?.context ?? 200_000
+            let stateDirty = false
+            const systemStrings = Array.isArray(input.system)
+                ? input.system.map((s) => s.text)
+                : []
+            const systemText = systemStrings.join("\n")
+            if (systemText) {
+                initializedState.rawSystemPromptTokens = countTokens(systemText)
+                initializedState.rawSystemPromptBreakdown =
+                    analyzeRawSystemPrompt(systemStrings)
+                stateDirty = true
+            }
+            if (input.tools) {
+                const contextTools: Array<{
+                    id: string
+                    description?: string
+                    parameters?: unknown
+                }> = Array.isArray(input.tools)
+                    ? input.tools
+                          .filter((t: any) => t && typeof t.name === "string")
+                          .map((t: any) => ({
+                              id: String(t.name),
+                              description: t.description ?? "",
+                              parameters: t.parameters ?? t.input ?? {},
+                          }))
+                    : Object.entries(input.tools as Record<string, any>)
+                          .filter(([, def]) => def && typeof def === "object")
+                          .map(([id, def]) => ({
+                              id,
+                              description: def.description ?? "",
+                              parameters: def.parameters ?? def.input ?? {},
+                          }))
+                const groups = groupToolSchemas(contextTools, hostPermissions, agentName)
+                if (groups.length > 0) {
+                    initializedState.rawToolSchemaGroups = groups
+                    stateDirty = true
+                }
+            }
+            if (stateDirty && initializedState.sessionId) {
+                saveSessionState(initializedState, logger).catch(() => {})
             }
         }
 

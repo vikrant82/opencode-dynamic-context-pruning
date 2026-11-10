@@ -19,9 +19,10 @@ import {
     analyzeRawSystemPrompt,
     formatContextMessage,
     groupToolSchemas,
+    handleContextCommand,
 } from "../lib/commands/context"
 import { createAgentPruneTool } from "../lib/agent-prune"
-import { SessionStateStore, type WithParts } from "../lib/state"
+import { createSessionState, ensureSessionInitialized, SessionStateStore, type WithParts } from "../lib/state"
 import { saveSessionState, loadAllSessionStats } from "../lib/state/persistence"
 import { prune, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
 import { resetOnCompaction, takeUnnotifiedPrunedToolIds } from "../lib/state/utils"
@@ -708,4 +709,462 @@ test("context breakdown separates system prompt vs schemas, tool inputs vs outpu
         schemaGroupsWithoutEmbeddedCatalog.map((g) => g.label),
         ["MCP: serena", "Core & plugins"],
     )
+})
+
+test("detailed system prompt and schema breakdown: per-file instructions without env overrun, per-skill and MCP rows, per-tool schemas, loaded skills, top-8 truncation vs --full, child sum invariant, and legacy persisted state compatibility", async () => {
+    const agentPromptPart = [
+        "You are **OpenCode**, an interactive CLI coding agent.",
+        "",
+        "## Subagent Delegation & Execution Policy",
+        "Keep primary context lean and delegate bounded slices to workers.",
+    ].join("\n")
+
+    const modelBlockPart = [
+        "# Your Model",
+        "- Name: Claude Opus 4.6",
+        "- Provider ID: github-copilot",
+        "- Model ID: claude-opus-4.6",
+    ].join("\n")
+
+    const codeModeBlock = [
+        "# Code Mode",
+        "",
+        "The tools listed below are available only through the `execute` tool (Code Mode), not as direct tool calls.",
+        "",
+        "## Code Mode tools (call only inside `execute`)",
+        "",
+        "- serena (24 tools) // symbolic code navigation",
+        "- tools.serena.find_symbol(input: { name_path_pattern: string }): Promise<string>",
+        "- tools.serena.get_symbols_overview(input: { relative_path: string }): Promise<string>",
+    ].join("\n")
+
+    const mcpInstructionsBlock = [
+        "<mcp_instructions>",
+        '  <server name="serena">',
+        "    CRITICAL: Activate project before calling symbolic tools. ".repeat(12).trim(),
+        "  </server>",
+        '  <server name="codebase-memory-mcp">',
+        "    Use search_graph and trace_path for cross-file call graph queries.",
+        "  </server>",
+        "</mcp_instructions>",
+    ].join("\n")
+
+    const skillDefs = [
+        { name: "serena-memory-management", repeat: 18 },
+        { name: "spec-kit-workflow", repeat: 16 },
+        { name: "design-and-plan-workflow", repeat: 14 },
+        { name: "writing-effective-tests", repeat: 12 },
+        { name: "inspecting-opencode-sessions", repeat: 10 },
+        { name: "systematic-debugging", repeat: 9 },
+        { name: "codebase-memory", repeat: 8 },
+        { name: "peer-worker", repeat: 7 },
+        { name: "brainstorming", repeat: 4 },
+        { name: "pause-session", repeat: 2 },
+    ]
+    const skillsBlock = [
+        "Skills provide specialized instructions and workflows for specific tasks.",
+        "Use the skill tool to load a skill when a task matches its description.",
+        "The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.",
+        "<available_skills>",
+        ...skillDefs.flatMap((s) => [
+            "  <skill>",
+            `    <id>${s.name}</id>`,
+            `    <name>${s.name}</name>`,
+            `    <description>${`Detailed workflow guidance for ${s.name}. `.repeat(s.repeat).trim()}</description>`,
+            "  </skill>",
+        ]),
+        "</available_skills>",
+    ].join("\n")
+
+    const globalInstructionsBlock = [
+        "Instructions from: /workspace/config/opencode/AGENTS.md",
+        "## Global Agent Instructions",
+        "Follow authority hierarchy, invariants, and test effectiveness rules. ".repeat(16).trim(),
+    ].join("\n")
+
+    const repoInstructionsBlock = [
+        "Instructions from: /workspace/repo/AGENTS.md",
+        "## Repository Instructions",
+        "Run build and typecheck before claiming completion. ".repeat(6).trim(),
+    ].join("\n")
+
+    const dateAndEnvBlock = [
+        "Today's date: Tue Nov 10 2026",
+        "",
+        "Here is some useful information about the environment you are running in:",
+        "<env>",
+        "  Working directory: /workspace/repo",
+        "  Workspace root folder: /workspace/repo",
+        "  Is directory a git repo: yes",
+        "  Platform: darwin",
+        "  Prefer /private/var/folders/tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.",
+        "</env>",
+    ].join("\n")
+
+    const unmatchedReferencesBlock = [
+        "Project references provide additional directories that can be accessed when relevant.",
+        "<available_references>",
+        '  <reference name="shared-docs">/workspace/shared-docs</reference>',
+        "</available_references>",
+    ].join("\n")
+
+    const worktreeNotePart =
+        "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory."
+
+    const instructionStatePart = [
+        codeModeBlock,
+        mcpInstructionsBlock,
+        skillsBlock,
+        globalInstructionsBlock,
+        repoInstructionsBlock,
+        dateAndEnvBlock,
+        unmatchedReferencesBlock,
+    ].join("\n\n")
+
+    const systemParts = [agentPromptPart, modelBlockPart, instructionStatePart, worktreeNotePart]
+    const parsed = analyzeRawSystemPrompt(systemParts)
+
+    // 1. Per-file instructions & env after AGENTS.md not counted as Instructions
+    const expectedInstructionsTokens = countTokens(
+        [globalInstructionsBlock, repoInstructionsBlock].join("\n"),
+    )
+    assert.equal(parsed.instructions, expectedInstructionsTokens)
+    assert.equal(parsed.instructionFiles?.length, 2)
+    assert.equal(parsed.instructionFiles?.[0].label, "/workspace/config/opencode/AGENTS.md")
+    assert.equal(parsed.instructionFiles?.[1].label, "/workspace/repo/AGENTS.md")
+    assert.ok(parsed.instructionFiles![0].tokens > parsed.instructionFiles![1].tokens)
+    assert.equal(
+        parsed.instructionFiles!.reduce((sum, f) => sum + f.tokens, 0),
+        parsed.instructions,
+    )
+
+    const expectedEnvAndModelTokens = countTokens(
+        [modelBlockPart, dateAndEnvBlock, worktreeNotePart].join("\n"),
+    )
+    assert.equal(parsed.envAndModel, expectedEnvAndModelTokens)
+
+    // 2. Per-skill rows in <available_skills>, sorted by size
+    assert.equal(parsed.skillCount, 10)
+    assert.equal(parsed.skillItems?.length, 10)
+    assert.equal(parsed.skillItems?.[0].label, "serena-memory-management")
+    assert.equal(parsed.skillItems?.[9].label, "pause-session")
+    for (let i = 1; i < parsed.skillItems!.length; i++) {
+        assert.ok(
+            parsed.skillItems![i - 1].tokens >= parsed.skillItems![i].tokens,
+            `expected skillItems[${i - 1}] >= skillItems[${i}]`,
+        )
+    }
+    assert.equal(
+        parsed.skillItems!.reduce((sum, s) => sum + s.tokens, 0),
+        parsed.skills,
+    )
+
+    // 3. Separate rows replacing Agent & Env: Agent prompt, Code Mode catalog, MCP instructions, Env & model, Other
+    assert.equal(parsed.agentPrompt, countTokens(agentPromptPart))
+    assert.equal(parsed.codeMode, countTokens(codeModeBlock))
+    assert.equal(parsed.mcpInstructions, countTokens(mcpInstructionsBlock))
+    assert.deepEqual(
+        parsed.mcpInstructionItems?.map((m) => m.label),
+        ["serena", "codebase-memory-mcp"],
+    )
+    assert.ok(parsed.mcpInstructionItems![0].tokens > parsed.mcpInstructionItems![1].tokens)
+    assert.equal(
+        parsed.mcpInstructionItems!.reduce((sum, m) => sum + m.tokens, 0),
+        parsed.mcpInstructions,
+    )
+    assert.equal(parsed.other, countTokens(unmatchedReferencesBlock))
+    assert.equal(
+        parsed.agentAndEnv,
+        parsed.agentPrompt! +
+            parsed.codeMode! +
+            parsed.mcpInstructions! +
+            parsed.envAndModel! +
+            parsed.other!,
+    )
+
+    // 4. Core & plugins schemas: one row per tool, sorted by size
+    const toolDefs = [
+        { id: "serena_find_symbol", description: "MCP serena tool ".repeat(25), parameters: { type: "object" } },
+        { id: "dcp_prune", description: "Prune context tools and arguments ".repeat(22), parameters: { type: "object" } },
+        { id: "dcp_compress", description: "Compress conversation ranges ".repeat(18), parameters: { type: "object" } },
+        { id: "bash", description: "Execute shell command ".repeat(16), parameters: { type: "object" } },
+        { id: "edit", description: "Edit file contents ".repeat(14), parameters: { type: "object" } },
+        { id: "read", description: "Read file from disk ".repeat(12), parameters: { type: "object" } },
+        { id: "write", description: "Write file to disk ".repeat(10), parameters: { type: "object" } },
+        { id: "grep", description: "Search file contents ".repeat(8), parameters: { type: "object" } },
+        { id: "glob", description: "Find files by pattern ".repeat(6), parameters: { type: "object" } },
+        { id: "subagent", description: "Delegate task ".repeat(4), parameters: { type: "object" } },
+        { id: "todowrite", description: "Update todo list", parameters: { type: "object" } },
+    ]
+    const groups = groupToolSchemas(
+        toolDefs,
+        { global: undefined, agents: {}, mcpServers: ["serena"] },
+        "build",
+    )
+    const coreGroup = groups.find((g) => g.label === "Core & plugins")
+    assert.ok(coreGroup)
+    assert.equal(coreGroup.toolCount, 10)
+    assert.equal(coreGroup.tools?.length, 10)
+    assert.equal(coreGroup.tools?.[0].label, "dcp_prune")
+    assert.equal(coreGroup.tools?.[9].label, "todowrite")
+    for (let i = 1; i < coreGroup.tools!.length; i++) {
+        assert.ok(coreGroup.tools![i - 1].tokens >= coreGroup.tools![i].tokens)
+    }
+    assert.equal(
+        coreGroup.tools!.reduce((sum, t) => sum + t.tokens, 0),
+        coreGroup.tokens,
+    )
+
+    // 5 & 6. Full end-to-end analyzeContextTokens + formatContextMessage (loaded skills, top-8 truncation vs --full, children sum to parent)
+    const state = buildState(5)
+    state.rawSystemPromptTokens = countTokens(systemParts.join("\n"))
+    state.rawSystemPromptBreakdown = parsed
+    state.rawToolSchemaGroups = groups
+
+    const userText = "Check context breakdown and loaded skills."
+    const firstUserTokens = countTokens(userText)
+    // Use a scaled provider total to exercise proportional scaling + rounding remainder handling
+    const providerSystemTokens = 3333
+
+    const loadedSkillPayloads = [
+        { name: "systematic-debugging", content: "Root cause investigation steps. ".repeat(30) },
+        { name: "writing-effective-tests", content: "Behavior-focused test rules. ".repeat(20) },
+        { name: "peer-worker", content: "Dedicated peer handback protocol. ".repeat(10) },
+    ]
+
+    const messages: WithParts[] = [
+        {
+            info: {
+                id: "u1",
+                sessionID: state.sessionId!,
+                role: "user",
+                agent: "build",
+                model: { providerID: "anthropic", modelID: "claude-3-5-sonnet" },
+                time: { created: 1 },
+            } as any,
+            parts: [
+                {
+                    id: "u1_p1",
+                    sessionID: state.sessionId!,
+                    messageID: "u1",
+                    type: "text",
+                    text: userText,
+                } as any,
+            ],
+        },
+        {
+            info: {
+                id: "a1",
+                sessionID: state.sessionId!,
+                role: "assistant",
+                agent: "build",
+                modelID: "claude-3-5-sonnet",
+                providerID: "anthropic",
+                time: { created: 2, completed: 3 },
+                tokens: {
+                    input: 333,
+                    output: 250,
+                    reasoning: 0,
+                    cache: { read: 0, write: providerSystemTokens + firstUserTokens - 333 },
+                },
+            } as any,
+            parts: [
+                { id: "a1_s", sessionID: state.sessionId!, messageID: "a1", type: "step-start" } as any,
+                ...loadedSkillPayloads.map((sk, idx) => ({
+                    id: `a1_sk_${idx}`,
+                    sessionID: state.sessionId!,
+                    messageID: "a1",
+                    type: "tool",
+                    callID: `call_skill_${idx}`,
+                    tool: "skill",
+                    state: {
+                        status: "completed",
+                        input: { name: sk.name },
+                        output: `<skill_content name="${sk.name}">\n${sk.content}\n</skill_content>`,
+                        time: { start: 2, end: 3 },
+                    },
+                })) as any[],
+                {
+                    id: "a1_read",
+                    sessionID: state.sessionId!,
+                    messageID: "a1",
+                    type: "tool",
+                    callID: "call_read_1",
+                    tool: "read",
+                    state: {
+                        status: "completed",
+                        input: { filePath: "lib/commands/context.ts" },
+                        output: "export function analyzeRawSystemPrompt() {}\n".repeat(15),
+                        time: { start: 2, end: 3 },
+                    },
+                } as any,
+                {
+                    id: "a1_t",
+                    sessionID: state.sessionId!,
+                    messageID: "a1",
+                    type: "text",
+                    text: "Context analysis complete.",
+                } as any,
+            ],
+        },
+    ]
+
+    const breakdown = analyzeContextTokens(state, messages)
+    assert.equal(breakdown.system, providerSystemTokens)
+    assert.equal(breakdown.systemPrompt! + breakdown.toolSchemas!, breakdown.system)
+
+    // Verify children sum to parent across scaled breakdown
+    const pb = breakdown.promptBreakdown!
+    assert.equal(
+        pb.instructions +
+            (pb.skills ?? 0) +
+            (pb.agentPrompt ?? 0) +
+            (pb.codeMode ?? 0) +
+            (pb.mcpInstructions ?? 0) +
+            (pb.envAndModel ?? 0) +
+            (pb.other ?? 0),
+        breakdown.systemPrompt,
+    )
+    assert.equal(
+        pb.instructionFiles!.reduce((sum, f) => sum + f.tokens, 0),
+        pb.instructions,
+    )
+    assert.equal(
+        pb.skillItems!.reduce((sum, s) => sum + s.tokens, 0),
+        pb.skills,
+    )
+    assert.equal(
+        pb.mcpInstructionItems!.reduce((sum, m) => sum + m.tokens, 0),
+        pb.mcpInstructions,
+    )
+    assert.equal(
+        breakdown.schemaGroups!.reduce((sum, g) => sum + g.tokens, 0),
+        breakdown.toolSchemas,
+    )
+    const scaledCoreGroup = breakdown.schemaGroups!.find((g) => g.label === "Core & plugins")!
+    assert.equal(
+        scaledCoreGroup.tools!.reduce((sum, t) => sum + t.tokens, 0),
+        scaledCoreGroup.tokens,
+    )
+
+    // Verify loaded skills in Tools section
+    assert.deepEqual(
+        breakdown.loadedSkills?.map((s) => s.label),
+        ["systematic-debugging", "writing-effective-tests", "peer-worker"],
+    )
+    const skillToolSummary = breakdown.topTools.find((t) => t.tool === "skill")!
+    assert.equal(
+        breakdown.loadedSkills!.reduce((sum, s) => sum + s.tokens, 0),
+        skillToolSummary.totalTokens,
+    )
+
+    // Verify default (top-8 truncated) output vs --full output
+    const defaultOutput = formatContextMessage(breakdown)
+    const fullOutput = formatContextMessage(breakdown, { full: true })
+
+    // Per-file instructions & new prompt rows appear, and old "Agent & Env" does not
+    assert.match(defaultOutput, /├─ Instructions/)
+    assert.match(defaultOutput, /├─ \/workspace\/config\/opencode\/AGENTS\.md/)
+    assert.match(defaultOutput, /└─ \/workspace\/repo\/AGENTS\.md/)
+    assert.match(defaultOutput, /├─ Skills \(10\)/)
+    assert.match(defaultOutput, /├─ Agent prompt/)
+    assert.match(defaultOutput, /├─ Code Mode catalog/)
+    assert.match(defaultOutput, /├─ MCP instructions/)
+    assert.match(defaultOutput, /├─ serena/)
+    assert.match(defaultOutput, /└─ codebase-memory-mcp/)
+    assert.match(defaultOutput, /├─ Env & model/)
+    assert.match(defaultOutput, /└─ Other/)
+    assert.doesNotMatch(defaultOutput, /Agent & Env/)
+
+    // Top-8 truncation in defaultOutput for Skills (10) and Core & plugins (10)
+    assert.match(defaultOutput, /├─ serena-memory-management/)
+    assert.match(defaultOutput, /├─ peer-worker/)
+    assert.doesNotMatch(defaultOutput, /├─ brainstorming/)
+    assert.doesNotMatch(defaultOutput, /pause-session/)
+    const expectedSkillsMoreTokens =
+        pb.skills! - pb.skillItems!.slice(0, 8).reduce((sum, s) => sum + s.tokens, 0)
+    assert.match(
+        defaultOutput,
+        new RegExp(`└─ 2 more\\s+\\d+\\.\\d+%\\s+│[^│]*│\\s+~${expectedSkillsMoreTokens} tokens`),
+    )
+
+    assert.match(defaultOutput, /├─ dcp_prune/)
+    assert.match(defaultOutput, /├─ glob/)
+    assert.doesNotMatch(defaultOutput, /├─ subagent/)
+    assert.doesNotMatch(defaultOutput, /todowrite/)
+    const expectedCoreMoreTokens =
+        scaledCoreGroup.tokens -
+        scaledCoreGroup.tools!.slice(0, 8).reduce((sum, t) => sum + t.tokens, 0)
+    assert.match(
+        defaultOutput,
+        new RegExp(`└─ 2 more\\s+\\d+\\.\\d+%\\s+│[^│]*│\\s+~${expectedCoreMoreTokens} tokens`),
+    )
+
+    // Loaded skills under Tools section
+    assert.match(defaultOutput, /└─ Skills \(3\)/)
+    assert.match(defaultOutput, /├─ systematic-debugging/)
+    assert.match(defaultOutput, /├─ writing-effective-tests/)
+    assert.match(defaultOutput, /└─ peer-worker/)
+
+    // --full output shows all 10 skills and all 10 core tools with no "2 more" line
+    assert.match(fullOutput, /├─ brainstorming/)
+    assert.match(fullOutput, /└─ pause-session/)
+    assert.match(fullOutput, /├─ subagent/)
+    assert.match(fullOutput, /└─ todowrite/)
+    assert.doesNotMatch(fullOutput, /└─ 2 more/)
+
+    // Also verify handleContextCommand passes --full through
+    const sentMessages: string[] = []
+    await handleContextCommand({
+        client: fakeClient(sentMessages),
+        state,
+        config: buildPruneConfig(),
+        logger: testLogger(),
+        sessionId: state.sessionId!,
+        messages,
+        args: ["--full"],
+    })
+    assert.equal(sentMessages.length, 1)
+    assert.match(sentMessages[0], /└─ pause-session/)
+    assert.match(sentMessages[0], /└─ todowrite/)
+    assert.doesNotMatch(sentMessages[0], /└─ 2 more/)
+
+    // 7. Old persisted session state from older versions loads and renders flat breakdown
+    const legacySessionId = `legacy-context-session-${process.pid}-${Date.now()}`
+    const legacyToSave = createSessionState()
+    legacyToSave.sessionId = legacySessionId
+    legacyToSave.rawSystemPromptTokens = 600
+    legacyToSave.rawSystemPromptBreakdown = {
+        instructions: 300,
+        skills: 120,
+        skillCount: 15,
+        agentAndEnv: 180,
+    }
+    legacyToSave.rawToolSchemaGroups = [
+        { label: "MCP: serena", tokens: 250, toolCount: 14 },
+        { label: "Core & plugins", tokens: 150, toolCount: 10 },
+    ]
+    await saveSessionState(legacyToSave, testLogger())
+
+    const reloadedState = createSessionState()
+    await ensureSessionInitialized(
+        { session: { get: async () => ({ data: { parentID: null } }) } },
+        reloadedState,
+        legacySessionId,
+        testLogger(),
+        messages,
+    )
+    assert.deepEqual(reloadedState.rawSystemPromptBreakdown, {
+        instructions: 300,
+        skills: 120,
+        skillCount: 15,
+        agentAndEnv: 180,
+    })
+    const legacyBreakdown = analyzeContextTokens(reloadedState, messages)
+    const legacyOutput = formatContextMessage(legacyBreakdown)
+    assert.match(legacyOutput, /├─ Instructions/)
+    assert.match(legacyOutput, /├─ Skills \(15\)/)
+    assert.match(legacyOutput, /└─ Agent & Env/)
+    assert.doesNotMatch(legacyOutput, /Agent prompt/)
+    assert.doesNotMatch(legacyOutput, /Env & model/)
 })

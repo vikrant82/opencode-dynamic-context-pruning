@@ -176,7 +176,10 @@ export function createCommandExecuteHandler(
             }
 
             if (subcommand === "context") {
-                await handleContextCommand(commandCtx)
+                await handleContextCommand({
+                    ...commandCtx,
+                    args: subArgs,
+                })
                 throw new Error("__DCP_CONTEXT_HANDLED__")
             }
 

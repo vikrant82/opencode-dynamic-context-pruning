@@ -1,4 +1,4 @@
-import type { SessionState, ToolParameterEntry, WithParts } from "./types"
+import type { BreakdownItem, SessionState, ToolParameterEntry, WithParts } from "./types"
 import type { Logger } from "../logger"
 import { applyPendingCompressionDurations } from "../compress/timing"
 import { loadSessionState, saveSessionState } from "./persistence"
@@ -237,25 +237,79 @@ export async function ensureSessionInitialized(
             typeof b.instructions === "number" &&
             typeof b.agentAndEnv === "number"
         ) {
+            const instructionFiles = sanitizeBreakdownItems(b.instructionFiles)
+            const skillItems = sanitizeBreakdownItems(b.skillItems)
+            const mcpInstructionItems = sanitizeBreakdownItems(b.mcpInstructionItems)
             state.rawSystemPromptBreakdown = {
                 instructions: Math.max(0, b.instructions),
+                ...(instructionFiles !== undefined ? { instructionFiles } : {}),
+                ...(typeof b.skills === "number" && Number.isFinite(b.skills)
+                    ? { skills: Math.max(0, b.skills) }
+                    : {}),
+                ...(typeof b.skillCount === "number" && Number.isFinite(b.skillCount)
+                    ? { skillCount: Math.max(0, b.skillCount) }
+                    : {}),
+                ...(skillItems !== undefined ? { skillItems } : {}),
                 agentAndEnv: Math.max(0, b.agentAndEnv),
+                ...(typeof b.agentPrompt === "number" && Number.isFinite(b.agentPrompt)
+                    ? { agentPrompt: Math.max(0, b.agentPrompt) }
+                    : {}),
+                ...(typeof b.codeMode === "number" && Number.isFinite(b.codeMode)
+                    ? { codeMode: Math.max(0, b.codeMode) }
+                    : {}),
+                ...(typeof b.mcpInstructions === "number" && Number.isFinite(b.mcpInstructions)
+                    ? { mcpInstructions: Math.max(0, b.mcpInstructions) }
+                    : {}),
+                ...(mcpInstructionItems !== undefined ? { mcpInstructionItems } : {}),
+                ...(typeof b.envAndModel === "number" && Number.isFinite(b.envAndModel)
+                    ? { envAndModel: Math.max(0, b.envAndModel) }
+                    : {}),
+                ...(typeof b.other === "number" && Number.isFinite(b.other)
+                    ? { other: Math.max(0, b.other) }
+                    : {}),
             }
         }
     }
     if (Array.isArray(persisted.rawToolSchemaGroups) && persisted.rawToolSchemaGroups.length > 0) {
-        state.rawToolSchemaGroups = persisted.rawToolSchemaGroups.filter(
-            (g) =>
-                g &&
-                typeof g.label === "string" &&
-                typeof g.tokens === "number" &&
-                Number.isFinite(g.tokens) &&
-                g.tokens >= 0,
-        )
+        state.rawToolSchemaGroups = persisted.rawToolSchemaGroups
+            .filter(
+                (g) =>
+                    g &&
+                    typeof g.label === "string" &&
+                    typeof g.tokens === "number" &&
+                    Number.isFinite(g.tokens) &&
+                    g.tokens >= 0,
+            )
+            .map((g) => {
+                const tools = sanitizeBreakdownItems(g.tools)
+                return {
+                    label: g.label,
+                    tokens: Math.max(0, g.tokens),
+                    toolCount: typeof g.toolCount === "number" ? Math.max(0, g.toolCount) : 0,
+                    ...(tools !== undefined ? { tools } : {}),
+                }
+            })
     }
 
     const applied = applyPendingCompressionDurations(state)
     if (applied > 0) {
         await saveSessionState(state, logger)
     }
+}
+
+function sanitizeBreakdownItems(items: unknown): BreakdownItem[] | undefined {
+    if (!Array.isArray(items)) return undefined
+    return items
+        .filter(
+            (item): item is BreakdownItem =>
+                Boolean(item) &&
+                typeof item.label === "string" &&
+                typeof item.tokens === "number" &&
+                Number.isFinite(item.tokens) &&
+                item.tokens >= 0,
+        )
+        .map((item) => ({
+            label: item.label,
+            tokens: Math.max(0, item.tokens),
+        }))
 }

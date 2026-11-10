@@ -53,6 +53,7 @@ import {
 import type { Logger } from "../logger"
 import {
     saveSessionState,
+    type BreakdownItem,
     type SessionState,
     type SystemPromptBreakdown,
     type ToolSchemaGroup,
@@ -86,6 +87,7 @@ export interface ContextCommandContext {
     logger: Logger
     sessionId: string
     messages: WithParts[]
+    args?: string[]
     workingDirectory?: string
     hostPermissions?: HostPermissionSnapshot
 }
@@ -126,6 +128,7 @@ export interface TokenBreakdown {
     compressed: number
     activeBlocks: ActiveCompressionBlockSummary[]
     topTools: ToolTokenSummary[]
+    loadedSkills?: BreakdownItem[]
     toolCount: number
     toolsInContextCount: number
     prunedTokens: number
@@ -176,53 +179,244 @@ const CORE_AND_PLUGIN_TOOLS = new Set([
 const SKILLS_PROMPT_REGEX =
     /(?:^|\n)((?:Skills provide specialized instructions[^\n]*\n(?:Use the skill tool[^\n]*\n)?(?:The user may also invoke[^\n]*\n)?)?<available_skills>\s*\n[\s\S]*?<\/available_skills>)/g
 
-const MCP_INSTRUCTIONS_REGEX = /<mcp_instructions>[\s\S]*?<\/mcp_instructions>/g
+const SKILL_ENTRY_REGEX = /<skill>\s*([\s\S]*?)<\/skill>/g
+
+const MCP_INSTRUCTIONS_REGEX = /(?:^|\n)(<mcp_instructions>[\s\S]*?<\/mcp_instructions>)/g
+
+const MCP_SERVER_ENTRY_REGEX = /<server\s+name=["']([^"']+)["'][^>]*>[\s\S]*?<\/server>/g
+
+const ENV_BLOCK_REGEX =
+    /(?:^|\n)((?:Today's date: [^\n]+\n+\s*)?(?:Here is some useful information about the environment[^\n]*\n)?<env>[\s\S]*?<\/env>(?:\s*<(?:directories|files)>[\s\S]*?<\/(?:directories|files)>)*)/g
+
+const DATE_LINE_REGEX = /(?:^|\n)(Today's date: [^\n]+)/g
+
+const MODEL_BLOCK_REGEX =
+    /(?:^|\n)(# Your Model\s*\n(?:\s*-\s*[^\n]+(?:\n|$))+|You are powered by the model named [^\n]+)/g
+
+const WORKTREE_NOTE_REGEX =
+    /(?:^|\n)(When you create a worktree outside the current working directory[^\n]*)/g
+
+interface SectionMarker {
+    kind: "skills" | "mcp" | "envModel"
+    text: string
+}
+
+function replaceWithMarkers(
+    input: string,
+    regex: RegExp,
+    kind: SectionMarker["kind"],
+    markers: SectionMarker[],
+): string {
+    return input.replace(regex, (fullMatch, capturedBlock: string) => {
+        const block = (capturedBlock ?? fullMatch).trim()
+        if (!block) return "\n"
+        const idx = markers.length
+        markers.push({ kind, text: block })
+        return `\n__DCP_SECTION_MARKER_${idx}__\n`
+    })
+}
+
+function formatInstructionPathLabel(rawPath: string): string {
+    const trimmed = rawPath.trim()
+    const home = homedir()
+    if (home && trimmed.startsWith(home + "/")) {
+        return `~/${trimmed.slice(home.length + 1)}`
+    }
+    return trimmed
+}
+
+export function scaleBreakdownItems(
+    items: ReadonlyArray<BreakdownItem>,
+    targetTotal: number,
+): BreakdownItem[] {
+    if (items.length === 0) return []
+    const clampedTotal = Math.max(0, Math.round(targetTotal))
+    if (clampedTotal === 0) {
+        return items.map((item) => ({ label: item.label, tokens: 0 }))
+    }
+    const rawSum = items.reduce((sum, item) => sum + Math.max(0, item.tokens), 0)
+    if (rawSum <= 0) {
+        return items.map((item, idx) => ({
+            label: item.label,
+            tokens: idx === items.length - 1 ? clampedTotal : 0,
+        }))
+    }
+    let lastPositiveIdx = items.length - 1
+    for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].tokens > 0) {
+            lastPositiveIdx = i
+            break
+        }
+    }
+    const result: BreakdownItem[] = []
+    let runningSum = 0
+    for (let i = 0; i < items.length; i++) {
+        const rawVal = Math.max(0, items[i].tokens)
+        if (rawVal <= 0) {
+            result.push({ label: items[i].label, tokens: 0 })
+        } else if (i === lastPositiveIdx) {
+            result.push({
+                label: items[i].label,
+                tokens: Math.max(0, clampedTotal - runningSum),
+            })
+        } else {
+            const scaled = Math.round((rawVal / rawSum) * clampedTotal)
+            const clamped = Math.max(0, Math.min(clampedTotal - runningSum, scaled))
+            runningSum += clamped
+            result.push({
+                label: items[i].label,
+                tokens: clamped,
+            })
+        }
+    }
+    return result
+}
 
 export function analyzeRawSystemPrompt(
     preDcpSystemParts: string[],
 ): SystemPromptBreakdown {
     const instructionChunks: string[] = []
+    const instructionTokensByFile = new Map<string, number>()
     const skillChunks: string[] = []
-    const agentEnvChunks: string[] = []
+    const skillTokensByName = new Map<string, number>()
+    const agentPromptChunks: string[] = []
+    const codeModeChunks: string[] = []
+    const mcpChunks: string[] = []
+    const mcpTokensByServer = new Map<string, number>()
+    const envModelChunks: string[] = []
+    const otherChunks: string[] = []
     let skillCount = 0
+    let seenNonAgentSection = false
 
     for (const part of preDcpSystemParts) {
         if (!part) continue
-        const withoutSkills = part.replace(SKILLS_PROMPT_REGEX, (_full, block: string) => {
-            const trimmedBlock = block.trim()
-            if (trimmedBlock) {
-                skillChunks.push(trimmedBlock)
-                skillCount += (trimmedBlock.match(/<skill>/g) ?? []).length
-            }
-            return "\n"
-        })
-        const withoutMcpAndSkills = withoutSkills.replace(
-            MCP_INSTRUCTIONS_REGEX,
-            (mcpBlock: string) => {
-                const trimmedMcp = mcpBlock.trim()
-                if (trimmedMcp) {
-                    agentEnvChunks.push(trimmedMcp)
+        const markers: SectionMarker[] = []
+        let text = part
+        text = replaceWithMarkers(text, SKILLS_PROMPT_REGEX, "skills", markers)
+        text = replaceWithMarkers(text, MCP_INSTRUCTIONS_REGEX, "mcp", markers)
+        text = replaceWithMarkers(text, ENV_BLOCK_REGEX, "envModel", markers)
+        text = replaceWithMarkers(text, DATE_LINE_REGEX, "envModel", markers)
+        text = replaceWithMarkers(text, MODEL_BLOCK_REGEX, "envModel", markers)
+        text = replaceWithMarkers(text, WORKTREE_NOTE_REGEX, "envModel", markers)
+
+        const coarseSegments = text.split(/(__DCP_SECTION_MARKER_\d+__)/g)
+        for (const coarse of coarseSegments) {
+            const markerMatch = coarse.trim().match(/^__DCP_SECTION_MARKER_(\d+)__$/)
+            if (markerMatch) {
+                const marker = markers[Number(markerMatch[1])]
+                if (!marker) continue
+                seenNonAgentSection = true
+                if (marker.kind === "skills") {
+                    skillChunks.push(marker.text)
+                    for (const match of marker.text.matchAll(SKILL_ENTRY_REGEX)) {
+                        const fullSkillXml = match[0].trim()
+                        const inner = match[1] ?? ""
+                        const nameMatch =
+                            inner.match(/<name>([\s\S]*?)<\/name>/) ??
+                            inner.match(/<id>([\s\S]*?)<\/id>/)
+                        const skillName =
+                            nameMatch?.[1]?.trim() || `skill_${skillCount + 1}`
+                        const tokens = countTokens(fullSkillXml)
+                        skillTokensByName.set(
+                            skillName,
+                            (skillTokensByName.get(skillName) ?? 0) + tokens,
+                        )
+                        skillCount += 1
+                    }
+                } else if (marker.kind === "mcp") {
+                    mcpChunks.push(marker.text)
+                    for (const match of marker.text.matchAll(MCP_SERVER_ENTRY_REGEX)) {
+                        const serverName = match[1]?.trim() || "unknown"
+                        const serverTokens = countTokens(match[0].trim())
+                        mcpTokensByServer.set(
+                            serverName,
+                            (mcpTokensByServer.get(serverName) ?? 0) + serverTokens,
+                        )
+                    }
+                } else if (marker.kind === "envModel") {
+                    envModelChunks.push(marker.text)
                 }
-                return "\n"
-            },
-        )
-        const segments = withoutMcpAndSkills.split(/(?=^Instructions from: |\nInstructions from: )/m)
-        for (const seg of segments) {
-            const trimmed = seg.trim()
-            if (!trimmed) continue
-            if (trimmed.startsWith("Instructions from: ")) {
-                instructionChunks.push(trimmed)
-            } else {
-                agentEnvChunks.push(trimmed)
+                continue
+            }
+
+            const segments = coarse.split(
+                /(?=^Instructions from: |\nInstructions from: |^# Code Mode\b|\n# Code Mode\b|^No Code Mode tools are currently available\.|\nNo Code Mode tools are currently available\.|^Project references provide additional directories|\nProject references provide additional directories|^<available_references>|\n<available_references>)/m,
+            )
+            for (const seg of segments) {
+                const trimmed = seg.trim()
+                if (!trimmed) continue
+                if (trimmed.startsWith("Instructions from: ")) {
+                    seenNonAgentSection = true
+                    instructionChunks.push(trimmed)
+                    const firstLineEnd = trimmed.indexOf("\n")
+                    const firstLine =
+                        firstLineEnd >= 0 ? trimmed.slice(0, firstLineEnd) : trimmed
+                    const rawPath =
+                        firstLine.slice("Instructions from: ".length).trim() ||
+                        "Instructions"
+                    const label = formatInstructionPathLabel(rawPath)
+                    const fileTokens = countTokens(trimmed)
+                    instructionTokensByFile.set(
+                        label,
+                        (instructionTokensByFile.get(label) ?? 0) + fileTokens,
+                    )
+                } else if (
+                    trimmed.startsWith("# Code Mode") ||
+                    trimmed.startsWith("No Code Mode tools are currently available.")
+                ) {
+                    seenNonAgentSection = true
+                    codeModeChunks.push(trimmed)
+                } else if (!seenNonAgentSection) {
+                    agentPromptChunks.push(trimmed)
+                } else {
+                    otherChunks.push(trimmed)
+                }
             }
         }
     }
 
+    const instructions =
+        instructionChunks.length > 0 ? countTokens(instructionChunks.join("\n")) : 0
+    const rawInstructionFiles = [...instructionTokensByFile.entries()]
+        .map(([label, tokens]) => ({ label, tokens }))
+        .sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
+    const instructionFiles = scaleBreakdownItems(rawInstructionFiles, instructions)
+
+    const skills = skillChunks.length > 0 ? countTokens(skillChunks.join("\n")) : 0
+    const rawSkillItems = [...skillTokensByName.entries()]
+        .map(([label, tokens]) => ({ label, tokens }))
+        .sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
+    const skillItems = scaleBreakdownItems(rawSkillItems, skills)
+
+    const agentPrompt =
+        agentPromptChunks.length > 0 ? countTokens(agentPromptChunks.join("\n")) : 0
+    const codeMode =
+        codeModeChunks.length > 0 ? countTokens(codeModeChunks.join("\n")) : 0
+    const mcpInstructions =
+        mcpChunks.length > 0 ? countTokens(mcpChunks.join("\n")) : 0
+    const rawMcpItems = [...mcpTokensByServer.entries()]
+        .map(([label, tokens]) => ({ label, tokens }))
+        .sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
+    const mcpInstructionItems = scaleBreakdownItems(rawMcpItems, mcpInstructions)
+
+    const envAndModel =
+        envModelChunks.length > 0 ? countTokens(envModelChunks.join("\n")) : 0
+    const other = otherChunks.length > 0 ? countTokens(otherChunks.join("\n")) : 0
+    const agentAndEnv = agentPrompt + codeMode + mcpInstructions + envAndModel + other
+
     return {
-        instructions: instructionChunks.length > 0 ? countTokens(instructionChunks.join("\n")) : 0,
-        skills: skillChunks.length > 0 ? countTokens(skillChunks.join("\n")) : 0,
+        instructions,
+        instructionFiles,
+        skills,
         skillCount,
-        agentAndEnv: agentEnvChunks.length > 0 ? countTokens(agentEnvChunks.join("\n")) : 0,
+        skillItems,
+        agentAndEnv,
+        agentPrompt,
+        codeMode,
+        mcpInstructions,
+        mcpInstructionItems,
+        envAndModel,
+        other,
     }
 }
 
@@ -265,6 +459,7 @@ export function groupToolSchemas(
     agentName?: string,
 ): ToolSchemaGroup[] {
     const mcpGroups = new Map<string, { tokens: number; toolCount: number }>()
+    const coreTools: BreakdownItem[] = []
     let skillTokens = 0
     let skillCount = 0
     let coreTokens = 0
@@ -295,6 +490,7 @@ export function groupToolSchemas(
 
         coreTokens += tokens
         coreCount += 1
+        coreTools.push({ label: tool.id, tokens })
     }
 
     const groups: ToolSchemaGroup[] = [...mcpGroups.entries()]
@@ -314,10 +510,12 @@ export function groupToolSchemas(
     }
 
     if (coreTokens > 0) {
+        coreTools.sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
         groups.push({
             label: "Core & plugins",
             tokens: coreTokens,
             toolCount: coreCount,
+            tools: coreTools,
         })
     }
 
@@ -403,6 +601,10 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         string,
         { count: number; inputParts: string[]; outputParts: string[]; isPeer?: boolean }
     >()
+    const loadedSkillAccumulator = new Map<
+        string,
+        { inputParts: string[]; outputParts: string[] }
+    >()
     let firstUserText = ""
     let foundFirstUser = false
     let peerMessageCount = 0
@@ -486,6 +688,33 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                             acc.outputParts.push(
                                 typeof errVal === "string" ? errVal : JSON.stringify(errVal),
                             )
+                        }
+                        if (toolName === "skill") {
+                            const skillName = extractSkillCallName(
+                                toolPart,
+                                effective,
+                                outputStr,
+                                state,
+                            )
+                            let skillAcc = loadedSkillAccumulator.get(skillName)
+                            if (!skillAcc) {
+                                skillAcc = { inputParts: [], outputParts: [] }
+                                loadedSkillAccumulator.set(skillName, skillAcc)
+                            }
+                            if (inputStr !== undefined) {
+                                skillAcc.inputParts.push(inputStr)
+                            }
+                            if (outputStr !== undefined) {
+                                skillAcc.outputParts.push(outputStr)
+                            } else if (
+                                effective.state?.status === "error" &&
+                                (effective.state as any)?.error
+                            ) {
+                                const errVal = (effective.state as any).error
+                                skillAcc.outputParts.push(
+                                    typeof errVal === "string" ? errVal : JSON.stringify(errVal),
+                                )
+                            }
                         }
                     }
                 }
@@ -624,26 +853,107 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
 
         if (breakdown.systemPrompt !== undefined && state.rawSystemPromptBreakdown) {
             const rawB = state.rawSystemPromptBreakdown
-            const rawSkills = rawB.skills ?? 0
-            const rawBSum = rawB.instructions + rawSkills + rawB.agentAndEnv
-            if (rawBSum > 0) {
-                const instructions = Math.min(
-                    breakdown.systemPrompt,
-                    Math.round((rawB.instructions / rawBSum) * breakdown.systemPrompt),
-                )
-                const skills = Math.min(
-                    Math.max(0, breakdown.systemPrompt - instructions),
-                    Math.round((rawSkills / rawBSum) * breakdown.systemPrompt),
-                )
-                const agentAndEnv = Math.max(
-                    0,
-                    breakdown.systemPrompt - instructions - skills,
-                )
-                breakdown.promptBreakdown = {
-                    instructions,
-                    ...(rawB.skills !== undefined ? { skills } : {}),
-                    ...(rawB.skillCount !== undefined ? { skillCount: rawB.skillCount } : {}),
-                    agentAndEnv,
+            const isDetailed =
+                rawB.agentPrompt !== undefined ||
+                rawB.envAndModel !== undefined ||
+                rawB.instructionFiles !== undefined ||
+                rawB.skillItems !== undefined ||
+                rawB.mcpInstructionItems !== undefined ||
+                rawB.codeMode !== undefined ||
+                rawB.mcpInstructions !== undefined ||
+                rawB.other !== undefined
+
+            if (isDetailed) {
+                const rawSkills = rawB.skills ?? 0
+                const rawAgentPrompt = rawB.agentPrompt ?? 0
+                const rawCodeMode = rawB.codeMode ?? 0
+                const rawMcpInstructions = rawB.mcpInstructions ?? 0
+                const rawEnvAndModel = rawB.envAndModel ?? 0
+                const rawOther = rawB.other ?? 0
+                const rawBSum =
+                    rawB.instructions +
+                    rawSkills +
+                    rawAgentPrompt +
+                    rawCodeMode +
+                    rawMcpInstructions +
+                    rawEnvAndModel +
+                    rawOther
+                if (rawBSum > 0) {
+                    const scaledCats = scaleBreakdownItems(
+                        [
+                            { label: "instructions", tokens: rawB.instructions },
+                            { label: "skills", tokens: rawSkills },
+                            { label: "agentPrompt", tokens: rawAgentPrompt },
+                            { label: "codeMode", tokens: rawCodeMode },
+                            { label: "mcpInstructions", tokens: rawMcpInstructions },
+                            { label: "envAndModel", tokens: rawEnvAndModel },
+                            { label: "other", tokens: rawOther },
+                        ],
+                        breakdown.systemPrompt,
+                    )
+                    const instructions = scaledCats[0].tokens
+                    const skills = scaledCats[1].tokens
+                    const agentPrompt = scaledCats[2].tokens
+                    const codeMode = scaledCats[3].tokens
+                    const mcpInstructions = scaledCats[4].tokens
+                    const envAndModel = scaledCats[5].tokens
+                    const other = scaledCats[6].tokens
+                    const agentAndEnv =
+                        agentPrompt + codeMode + mcpInstructions + envAndModel + other
+
+                    breakdown.promptBreakdown = {
+                        instructions,
+                        ...(rawB.instructionFiles !== undefined
+                            ? {
+                                  instructionFiles: scaleBreakdownItems(
+                                      rawB.instructionFiles,
+                                      instructions,
+                                  ),
+                              }
+                            : {}),
+                        ...(rawB.skills !== undefined ? { skills } : {}),
+                        ...(rawB.skillCount !== undefined ? { skillCount: rawB.skillCount } : {}),
+                        ...(rawB.skillItems !== undefined
+                            ? { skillItems: scaleBreakdownItems(rawB.skillItems, skills) }
+                            : {}),
+                        agentAndEnv,
+                        agentPrompt,
+                        codeMode,
+                        mcpInstructions,
+                        ...(rawB.mcpInstructionItems !== undefined
+                            ? {
+                                  mcpInstructionItems: scaleBreakdownItems(
+                                      rawB.mcpInstructionItems,
+                                      mcpInstructions,
+                                  ),
+                              }
+                            : {}),
+                        envAndModel,
+                        other,
+                    }
+                }
+            } else {
+                const rawSkills = rawB.skills ?? 0
+                const rawBSum = rawB.instructions + rawSkills + rawB.agentAndEnv
+                if (rawBSum > 0) {
+                    const instructions = Math.min(
+                        breakdown.systemPrompt,
+                        Math.round((rawB.instructions / rawBSum) * breakdown.systemPrompt),
+                    )
+                    const skills = Math.min(
+                        Math.max(0, breakdown.systemPrompt - instructions),
+                        Math.round((rawSkills / rawBSum) * breakdown.systemPrompt),
+                    )
+                    const agentAndEnv = Math.max(
+                        0,
+                        breakdown.systemPrompt - instructions - skills,
+                    )
+                    breakdown.promptBreakdown = {
+                        instructions,
+                        ...(rawB.skills !== undefined ? { skills } : {}),
+                        ...(rawB.skillCount !== undefined ? { skillCount: rawB.skillCount } : {}),
+                        agentAndEnv,
+                    }
                 }
             }
         }
@@ -654,26 +964,21 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
             state.rawToolSchemaGroups.length > 0 &&
             rawSchemaSum > 0
         ) {
-            const scaledGroups: ToolSchemaGroup[] = state.rawToolSchemaGroups.map((g) => ({
-                label: g.label,
-                tokens: Math.round((g.tokens / rawSchemaSum) * breakdown.toolSchemas!),
-                toolCount: g.toolCount,
-            }))
-            const currentSum = scaledGroups.reduce((sum, g) => sum + g.tokens, 0)
-            const diff = breakdown.toolSchemas - currentSum
-            if (diff !== 0 && scaledGroups.length > 0) {
-                let largestIdx = 0
-                for (let i = 1; i < scaledGroups.length; i++) {
-                    if (scaledGroups[i].tokens > scaledGroups[largestIdx].tokens) {
-                        largestIdx = i
-                    }
+            const scaledGroupItems = scaleBreakdownItems(
+                state.rawToolSchemaGroups.map((g) => ({ label: g.label, tokens: g.tokens })),
+                breakdown.toolSchemas,
+            )
+            breakdown.schemaGroups = state.rawToolSchemaGroups.map((g, idx) => {
+                const groupTokens = scaledGroupItems[idx].tokens
+                return {
+                    label: g.label,
+                    tokens: groupTokens,
+                    toolCount: g.toolCount,
+                    ...(g.tools !== undefined
+                        ? { tools: scaleBreakdownItems(g.tools, groupTokens) }
+                        : {}),
                 }
-                scaledGroups[largestIdx].tokens = Math.max(
-                    0,
-                    scaledGroups[largestIdx].tokens + diff,
-                )
-            }
-            breakdown.schemaGroups = scaledGroups
+            })
         }
     }
 
@@ -757,7 +1062,68 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
     )
     breakdown.topTools = topTools
 
+    if (loadedSkillAccumulator.size > 0) {
+        const rawLoadedSkills: BreakdownItem[] = []
+        for (const [skillName, acc] of loadedSkillAccumulator) {
+            const inputTokens = scaleTokenCount(countTokens(acc.inputParts.join("\n")), scale)
+            const outputTokens = scaleTokenCount(countTokens(acc.outputParts.join("\n")), scale)
+            rawLoadedSkills.push({
+                label: skillName,
+                tokens: inputTokens + outputTokens,
+            })
+        }
+        rawLoadedSkills.sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
+        const skillToolSummary = topTools.find((t) => t.tool === "skill")
+        const targetSkillTotal =
+            skillToolSummary?.totalTokens ??
+            rawLoadedSkills.reduce((sum, item) => sum + item.tokens, 0)
+        breakdown.loadedSkills = scaleBreakdownItems(rawLoadedSkills, targetSkillTotal)
+    }
+
     return breakdown
+}
+
+function extractSkillCallName(
+    rawPart: ToolPart,
+    effectivePart: ToolPart,
+    outputStr: string | undefined,
+    state: SessionState,
+): string {
+    const candidates: unknown[] = [
+        (rawPart.state as any)?.input,
+        (effectivePart.state as any)?.input,
+        rawPart.callID ? state.toolParameters.get(rawPart.callID)?.parameters : undefined,
+        (rawPart.state as any)?.metadata,
+        (effectivePart.state as any)?.metadata,
+    ]
+    for (const cand of candidates) {
+        if (!cand) continue
+        let obj: any = cand
+        if (typeof cand === "string") {
+            try {
+                obj = JSON.parse(cand)
+            } catch {
+                obj = undefined
+            }
+        }
+        if (obj && typeof obj === "object") {
+            const name = obj.name ?? obj.skill ?? obj.id
+            if (typeof name === "string" && name.trim()) {
+                return name.trim()
+            }
+        }
+    }
+    if (outputStr) {
+        const tagMatch = outputStr.match(/<skill_(?:content|Reference)\s+name=["']([^"']+)["']/i)
+        if (tagMatch?.[1]?.trim()) {
+            return tagMatch[1].trim()
+        }
+    }
+    const title = (rawPart.state as any)?.title ?? (effectivePart.state as any)?.title
+    if (typeof title === "string" && title.trim() && title.trim().toLowerCase() !== "skill") {
+        return title.trim()
+    }
+    return "unknown"
 }
 
 function createBar(value: number, maxValue: number, width: number, char: string = "█"): string {
@@ -772,58 +1138,199 @@ function formatCompactTokens(tokens: number): string {
     return `~${formatTokenCount(tokens, true)} tok`
 }
 
-export function formatContextMessage(breakdown: TokenBreakdown): string {
+export interface FormatContextOptions {
+    full?: boolean
+}
+
+const DEFAULT_BREAKDOWN_ROW_LIMIT = 8
+
+interface BarRow {
+    label: string
+    value: number
+    char: string
+}
+
+function appendChildRows(
+    rows: BarRow[],
+    prefix: string,
+    items: ReadonlyArray<BreakdownItem>,
+    parentValue: number,
+    full: boolean,
+): void {
+    if (items.length === 0) return
+    if (full || items.length <= DEFAULT_BREAKDOWN_ROW_LIMIT) {
+        items.forEach((item, idx) => {
+            const connector = idx === items.length - 1 ? "└─ " : "├─ "
+            rows.push({
+                label: `${prefix}${connector}${item.label}`,
+                value: item.tokens,
+                char: "▫",
+            })
+        })
+        return
+    }
+    const visible = items.slice(0, DEFAULT_BREAKDOWN_ROW_LIMIT)
+    for (const item of visible) {
+        rows.push({
+            label: `${prefix}├─ ${item.label}`,
+            value: item.tokens,
+            char: "▫",
+        })
+    }
+    const remainingCount = items.length - DEFAULT_BREAKDOWN_ROW_LIMIT
+    const visibleSum = visible.reduce((sum, item) => sum + item.tokens, 0)
+    const moreTokens = Math.max(0, parentValue - visibleSum)
+    rows.push({
+        label: `${prefix}└─ ${remainingCount} more`,
+        value: moreTokens,
+        char: "▫",
+    })
+}
+
+export function formatContextMessage(
+    breakdown: TokenBreakdown,
+    options?: FormatContextOptions | boolean,
+): string {
+    const full = typeof options === "boolean" ? options : Boolean(options?.full)
     const lines: string[] = []
     const barWidth = 30
 
     const toolsLabel = `Tools (${breakdown.toolsInContextCount})`
     const toolsDisplayTotal = breakdown.tools + breakdown.peerMessages
     const hasPeerMessages = breakdown.peerMessages > 0 || breakdown.peerMessageCount > 0
+    const hasLoadedSkills = (breakdown.loadedSkills?.length ?? 0) > 0
     const hasCompressed = breakdown.activeBlocks.length > 0 || breakdown.compressed > 0
-
-    interface BarRow {
-        label: string
-        value: number
-        char: string
-    }
 
     const rows: BarRow[] = [{ label: "System", value: breakdown.system, char: "█" }]
     if (breakdown.systemPrompt !== undefined && breakdown.toolSchemas !== undefined) {
         rows.push({ label: "  ├─ Prompt", value: breakdown.systemPrompt, char: "▪" })
         if (breakdown.promptBreakdown) {
             const pb = breakdown.promptBreakdown
-            rows.push({
-                label: "  │   ├─ Instructions",
-                value: pb.instructions,
-                char: "▫",
-            })
-            if ((pb.skills ?? 0) > 0 || (pb.skillCount ?? 0) > 0) {
-                const skillsLabel =
-                    pb.skillCount && pb.skillCount > 0
-                        ? `  │   ├─ Skills (${pb.skillCount})`
-                        : "  │   ├─ Skills"
+            const isDetailedPrompt =
+                pb.agentPrompt !== undefined ||
+                pb.envAndModel !== undefined ||
+                pb.instructionFiles !== undefined ||
+                pb.skillItems !== undefined ||
+                pb.mcpInstructionItems !== undefined ||
+                pb.codeMode !== undefined ||
+                pb.mcpInstructions !== undefined ||
+                pb.other !== undefined
+
+            if (isDetailedPrompt) {
+                const promptSections: Array<{
+                    label: string
+                    value: number
+                    children?: BreakdownItem[]
+                }> = [
+                    {
+                        label: "Instructions",
+                        value: pb.instructions,
+                        children: pb.instructionFiles,
+                    },
+                ]
+                if (
+                    (pb.skills ?? 0) > 0 ||
+                    (pb.skillCount ?? 0) > 0 ||
+                    (pb.skillItems?.length ?? 0) > 0
+                ) {
+                    const skillsLabel =
+                        pb.skillCount && pb.skillCount > 0
+                            ? `Skills (${pb.skillCount})`
+                            : "Skills"
+                    promptSections.push({
+                        label: skillsLabel,
+                        value: pb.skills ?? 0,
+                        children: pb.skillItems,
+                    })
+                }
+                promptSections.push({
+                    label: "Agent prompt",
+                    value: pb.agentPrompt ?? 0,
+                })
+                if ((pb.codeMode ?? 0) > 0) {
+                    promptSections.push({
+                        label: "Code Mode catalog",
+                        value: pb.codeMode!,
+                    })
+                }
+                if (
+                    (pb.mcpInstructions ?? 0) > 0 ||
+                    (pb.mcpInstructionItems?.length ?? 0) > 0
+                ) {
+                    promptSections.push({
+                        label: "MCP instructions",
+                        value: pb.mcpInstructions ?? 0,
+                        children: pb.mcpInstructionItems,
+                    })
+                }
+                promptSections.push({
+                    label: "Env & model",
+                    value: pb.envAndModel ?? 0,
+                })
+                if ((pb.other ?? 0) > 0) {
+                    promptSections.push({
+                        label: "Other",
+                        value: pb.other!,
+                    })
+                }
+
+                promptSections.forEach((section, idx) => {
+                    const isLastSection = idx === promptSections.length - 1
+                    const connector = isLastSection ? "  │   └─ " : "  │   ├─ "
+                    rows.push({
+                        label: `${connector}${section.label}`,
+                        value: section.value,
+                        char: "▫",
+                    })
+                    if (section.children && section.children.length > 0) {
+                        const childPrefix = isLastSection ? "  │       " : "  │   │   "
+                        appendChildRows(
+                            rows,
+                            childPrefix,
+                            section.children,
+                            section.value,
+                            full,
+                        )
+                    }
+                })
+            } else {
                 rows.push({
-                    label: skillsLabel,
-                    value: pb.skills ?? 0,
+                    label: "  │   ├─ Instructions",
+                    value: pb.instructions,
+                    char: "▫",
+                })
+                if ((pb.skills ?? 0) > 0 || (pb.skillCount ?? 0) > 0) {
+                    const skillsLabel =
+                        pb.skillCount && pb.skillCount > 0
+                            ? `  │   ├─ Skills (${pb.skillCount})`
+                            : "  │   ├─ Skills"
+                    rows.push({
+                        label: skillsLabel,
+                        value: pb.skills ?? 0,
+                        char: "▫",
+                    })
+                }
+                rows.push({
+                    label: "  │   └─ Agent & Env",
+                    value: pb.agentAndEnv,
                     char: "▫",
                 })
             }
-            rows.push({
-                label: "  │   └─ Agent & Env",
-                value: pb.agentAndEnv,
-                char: "▫",
-            })
         }
         rows.push({ label: "  └─ Schemas", value: breakdown.toolSchemas, char: "▫" })
         if (breakdown.schemaGroups && breakdown.schemaGroups.length > 0) {
             breakdown.schemaGroups.forEach((group, idx) => {
-                const connector =
-                    idx === breakdown.schemaGroups!.length - 1 ? "      └─ " : "      ├─ "
+                const isLastGroup = idx === breakdown.schemaGroups!.length - 1
+                const connector = isLastGroup ? "      └─ " : "      ├─ "
                 rows.push({
                     label: `${connector}${group.label}`,
                     value: group.tokens,
                     char: "▫",
                 })
+                if (group.tools && group.tools.length > 0) {
+                    const childPrefix = isLastGroup ? "          " : "      │   "
+                    appendChildRows(rows, childPrefix, group.tools, group.tokens, full)
+                }
             })
         }
     }
@@ -840,13 +1347,26 @@ export function formatContextMessage(breakdown: TokenBreakdown): string {
         { label: toolsLabel, value: toolsDisplayTotal, char: "░" },
         { label: "  ├─ Outputs", value: breakdown.toolOutputs, char: "▪" },
         {
-            label: hasPeerMessages ? "  ├─ Inputs" : "  └─ Inputs",
+            label: hasPeerMessages || hasLoadedSkills ? "  ├─ Inputs" : "  └─ Inputs",
             value: breakdown.toolInputs,
             char: "▫",
         },
     )
     if (hasPeerMessages) {
-        rows.push({ label: "  └─ Peer msg", value: breakdown.peerMessages, char: "▫" })
+        rows.push({
+            label: hasLoadedSkills ? "  ├─ Peer msg" : "  └─ Peer msg",
+            value: breakdown.peerMessages,
+            char: "▫",
+        })
+    }
+    if (hasLoadedSkills) {
+        const loadedSkillsTotal = breakdown.loadedSkills!.reduce((sum, s) => sum + s.tokens, 0)
+        rows.push({
+            label: `  └─ Skills (${breakdown.loadedSkills!.length})`,
+            value: loadedSkillsTotal,
+            char: "▫",
+        })
+        appendChildRows(rows, "      ", breakdown.loadedSkills!, loadedSkillsTotal, full)
     }
 
     if (hasCompressed) {
@@ -882,7 +1402,7 @@ export function formatContextMessage(breakdown: TokenBreakdown): string {
 
     if (breakdown.topTools.length > 0) {
         lines.push("Top Active Tools (in context):")
-        const displayTools = breakdown.topTools.slice(0, 10)
+        const displayTools = full ? breakdown.topTools : breakdown.topTools.slice(0, 10)
         const toolNameWidth = 26
         lines.push(
             `  ${"#".padStart(2)}  ${"Tool".padEnd(toolNameWidth)} ${"Calls".padStart(5)} ${"Total".padStart(12)} ${"Outputs".padStart(12)} ${"Inputs".padStart(12)}`,
@@ -1358,13 +1878,16 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
 }
 
 export async function handleContextCommand(ctx: ContextCommandContext): Promise<void> {
-    const { client, state, logger, sessionId, messages } = ctx
+    const { client, state, logger, sessionId, messages, args } = ctx
 
     await enrichSystemBreakdown(ctx)
 
     const breakdown = analyzeContextTokens(state, messages)
 
-    const message = formatContextMessage(breakdown)
+    const full = (args ?? []).some(
+        (arg) => arg === "--full" || arg === "-f" || arg === "full",
+    )
+    const message = formatContextMessage(breakdown, { full })
 
     const params = getCurrentParams(state, messages, logger)
     await sendIgnoredMessage(client, sessionId, message, params, logger)
