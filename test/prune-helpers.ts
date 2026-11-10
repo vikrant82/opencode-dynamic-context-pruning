@@ -4,11 +4,15 @@ import type { SessionState, ToolParameterEntry, WithParts } from "../lib/state"
 import { createSessionState } from "../lib/state"
 import { Logger } from "../lib/logger"
 
-export function buildPruneConfig(overrides?: { protectedTools?: string[] }): PluginConfig {
+export function buildPruneConfig(overrides?: {
+    protectedTools?: string[]
+    protectedSkills?: string[]
+}): PluginConfig {
     return {
         prune: {
             enabled: false,
             permission: "ask",
+            protectedSkills: overrides?.protectedSkills ?? [],
             nudge: {
                 enabled: true,
                 contextThreshold: 200000,

@@ -19,6 +19,7 @@ import type {
 import type { PluginConfig } from "../config"
 import {
     canonicalizeToolName,
+    collectProtectedSkillCallIds,
     isSelfProtectedDcpTool,
     isSubagentToolName,
     isToolNameProtected,
@@ -142,11 +143,12 @@ export function resolvePruneCandidates(
         options.skipSubagentsInputs ||
         options.skipSubagentsOutputs
     const parts = collectToolPruneParts(state, messages, options.excludeActiveTurnPeerMessages)
+    const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
     const excludedToolIds = new Set<string>()
     let globMatched = 0
     let youngestEligibleAge: number | null = null
     for (const [id, entry] of state.toolParameters) {
-        if (isSelfProtectedDcpTool(entry.tool)) continue
+        if (isSelfProtectedDcpTool(entry.tool) || protectedSkillCallIds.has(id)) continue
         if (entry.tool === PEER_MESSAGE_TOOL_NAME && !parts.has(id)) continue
         const age = state.currentTurn - entry.turn
         if (age < options.olderThan) {
@@ -757,6 +759,7 @@ export function resolveToolPruneWork(
     toolArguments: boolean,
     explicit: boolean,
     exclusions: Partial<ToolPruneExclusions> & { excludeActiveTurnPeerMessages?: boolean } = {},
+    protectedSkillCallIds?: ReadonlySet<string>,
 ) {
     return resolveToolPruneWorkWithMemo(
         state,
@@ -765,6 +768,8 @@ export function resolveToolPruneWork(
         toolArguments,
         explicit,
         exclusions,
+        undefined,
+        protectedSkillCallIds,
     )
 }
 
@@ -782,6 +787,11 @@ function resolveToolPruneWorkWithMemo(
     explicit: boolean,
     exclusions: Partial<ToolPruneExclusions> & { excludeActiveTurnPeerMessages?: boolean },
     memo?: RequestToolPruneEstimateMemo,
+    protectedSkillCallIds: ReadonlySet<string> = collectProtectedSkillCallIds(
+        state,
+        undefined,
+        messages,
+    ),
 ) {
     const scale = getTokenCalibrationScale(messages, state)
     const parts = collectToolPruneParts(
@@ -790,6 +800,7 @@ function resolveToolPruneWorkWithMemo(
         exclusions.excludeActiveTurnPeerMessages,
     )
     return candidates.flatMap((candidate) => {
+        if (protectedSkillCallIds.has(candidate.id)) return []
         const part = parts.get(candidate.id)
         if (!part || !isPrunablePart(part)) return []
         const current = currentToolPruneEffects(state, candidate.id)
@@ -981,6 +992,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
     // Reusable planning passes are synchronous and finish before any await or
     // prune-state commit; later command invocations receive a fresh map.
     const estimateMemo: RequestToolPruneEstimateMemo = new WeakMap()
+    const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
     const resolution = resolvePruneCandidates(state, config, messages, {
         ...parsed,
         olderThan: parsed.olderThan!,
@@ -997,6 +1009,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         !!parsed.toolGlobs,
         parsed,
         estimateMemo,
+        protectedSkillCallIds,
     )
     const toolCandidates: PruneCandidate[] = toolWork
     const workById = new Map(toolWork.map((item) => [item.id, item]))
@@ -1069,6 +1082,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
             !!parsed.toolGlobs,
             parsed,
             estimateMemo,
+            protectedSkillCallIds,
         )
         const totalTokens = work.reduce((sum, item) => sum + item.delta.totalTokens, 0)
         const message = formatDryRunMessage(
@@ -1195,6 +1209,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
                 !!effectiveToolGlobs,
                 parsed,
                 estimateMemo,
+                protectedSkillCallIds,
             ).map((candidate) => [candidate.id, candidate]),
         )
         const unavailable = selectedSnapshotIds.filter(
@@ -1250,6 +1265,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         !!effectiveToolGlobs,
         parsed,
         estimateMemo,
+        protectedSkillCallIds,
     )
     const candidateIds: string[] = []
     const defaultIds: string[] = []

@@ -38,6 +38,12 @@
             "properties": {
                 "enabled": { "type": "boolean", "default": false },
                 "permission": { "type": "string", "enum": ["ask", "allow", "deny"], "default": "ask" },
+                "protectedSkills": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "default": [],
+                    "description": "Skill names or glob patterns whose latest skill load is protected from pruning (e.g., \"speckit-*\"). \"dcp-pruning\" is always protected."
+                },
                 "nudge": {
                     "type": "object",
                     "additionalProperties": false,

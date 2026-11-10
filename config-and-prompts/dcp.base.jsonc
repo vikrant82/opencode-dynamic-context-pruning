@@ -19,6 +19,20 @@
 
   "protectedFilePatterns": [],
 
+  "prune": {
+    "enabled": false,
+    "permission": "ask",
+    "protectedSkills": [],
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 200000,
+      "minSavingsRatio": 0.2,
+      "growthTokens": 50000,
+      "olderThan": 1,
+      "tools": ["*"]
+    }
+  },
+
   "delegatedCompress": {
     "enabled": false,
     "permission": "ask",

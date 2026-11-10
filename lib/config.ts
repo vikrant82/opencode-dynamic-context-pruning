@@ -37,6 +37,7 @@ export interface DelegatedCompressConfig {
 export interface PruneConfig {
     enabled: boolean
     permission: Permission
+    protectedSkills: string[]
     nudge: {
         enabled: boolean
         contextThreshold: number
@@ -78,6 +79,7 @@ export const VALID_CONFIG_KEYS = new Set([
     "prune",
     "prune.enabled",
     "prune.permission",
+    "prune.protectedSkills",
     "prune.nudge",
     "prune.nudge.enabled",
     "prune.nudge.contextThreshold",
@@ -158,6 +160,18 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
                     key: "prune.permission",
                     expected: '"ask" | "allow" | "deny"',
                     actual: String(p.permission),
+                })
+            if (
+                p.protectedSkills !== undefined &&
+                (!Array.isArray(p.protectedSkills) ||
+                    !p.protectedSkills.every((v: unknown) => typeof v === "string"))
+            )
+                errors.push({
+                    key: "prune.protectedSkills",
+                    expected: "string[]",
+                    actual: Array.isArray(p.protectedSkills)
+                        ? "non-string entries"
+                        : typeof p.protectedSkills,
                 })
             if (
                 p.nudge !== undefined &&
@@ -449,6 +463,7 @@ const defaultConfig: PluginConfig = {
     prune: {
         enabled: false,
         permission: "ask",
+        protectedSkills: [],
         nudge: {
             enabled: true,
             contextThreshold: 200000,
@@ -609,6 +624,7 @@ function deepCloneConfig(config: PluginConfig): PluginConfig {
         ...config,
         prune: {
             ...config.prune,
+            protectedSkills: [...(config.prune.protectedSkills ?? [])],
             nudge: { ...config.prune.nudge, tools: [...config.prune.nudge.tools] },
         },
         delegatedCompress: {
@@ -631,6 +647,10 @@ function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConf
             : {
                   ...config.prune,
                   ...data.prune,
+                  protectedSkills:
+                      data.prune?.protectedSkills !== undefined
+                          ? [...new Set(data.prune.protectedSkills)]
+                          : config.prune.protectedSkills,
                   nudge: { ...config.prune.nudge, ...data.prune?.nudge },
               },
         delegatedCompress: validateConfigTypes({ delegatedCompress: data.delegatedCompress }).length

@@ -38,7 +38,7 @@ import {
     PRUNED_QUESTION_INPUT_REPLACEMENT,
 } from "./messages/prune"
 import { resolvePruneHostPermission, type HostPermissionSnapshot } from "./host-permissions"
-import { isSelfProtectedDcpTool } from "./protected-patterns"
+import { collectProtectedSkillCallIds, isSelfProtectedDcpTool } from "./protected-patterns"
 import type { PermissionRuleset } from "@opencode-ai/sdk/v2"
 import { commitToolPruneDelta } from "./prune-accounting"
 
@@ -147,6 +147,7 @@ function selection(
     // Resolve current status/age from the source, never from an old cache or slash preview.
     const fresh = { ...state, toolParameters: new Map() }
     syncToolCache(fresh, config, logger, messages)
+    const protectedSkillCallIds = collectProtectedSkillCallIds(fresh, config, messages)
     const candidates = resolvePruneCandidates(fresh, config, messages, {
         ...parsed,
         olderThan: parsed.olderThan!,
@@ -172,7 +173,11 @@ function selection(
             continue
         }
         for (const part of message.parts)
-            if (part.type === "tool" && !isSelfProtectedDcpTool(part.tool))
+            if (
+                part.type === "tool" &&
+                !isSelfProtectedDcpTool(part.tool) &&
+                !protectedSkillCallIds.has(part.callID)
+            )
                 parts.set(part.callID, { messageID: message.info.id, part })
     }
     const targetTools =
@@ -187,6 +192,7 @@ function selection(
             ...parsed,
             excludeActiveTurnPeerMessages: true,
         },
+        protectedSkillCallIds,
     )
     const workById = new Map(work.map((item) => [item.id, item]))
     let tools = (targetTools ? candidates : [])

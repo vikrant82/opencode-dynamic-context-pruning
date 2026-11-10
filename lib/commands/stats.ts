@@ -5,15 +5,18 @@
 
 import type { Logger } from "../logger"
 import type { SessionState, WithParts } from "../state"
+import type { PluginConfig } from "../config"
 import { sendIgnoredMessage } from "../ui/notification"
 import { formatTokenCount } from "../ui/utils"
 import { loadAllSessionStats, type AggregatedStats } from "../state/persistence"
 import { getCurrentParams } from "../token-utils"
 import { getActiveCompressionTargets } from "./compression-targets"
+import { collectProtectedSkillCallIds } from "../protected-patterns"
 
 export interface StatsCommandContext {
     client: any
     state: SessionState
+    config?: PluginConfig
     logger: Logger
     sessionId: string
     messages: WithParts[]
@@ -119,9 +122,9 @@ function formatCompressionTime(ms: number): string {
 }
 
 export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void> {
-    const { client, state, logger, sessionId, messages } = ctx
+    const { client, state, config, logger, sessionId, messages } = ctx
 
-    const report = await buildStatsReport(state, logger)
+    const report = await buildStatsReport(state, logger, config, messages)
     const message = formatStatsMessage(
         report.sessionTokens,
         report.sessionSummaryTokens,
@@ -147,7 +150,13 @@ export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void
     })
 }
 
-export async function buildStatsReport(state: SessionState, logger: Logger) {
+export async function buildStatsReport(
+    state: SessionState,
+    logger: Logger,
+    config?: PluginConfig,
+    messages: WithParts[] = [],
+) {
+    const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
     const sessionTokens = state.stats.totalPruneTokens
     const sessionSummaryTokens = Array.from(state.prune.messages.blocksById.values()).reduce(
         (total, block) => (block.active ? total + block.summaryTokens : total),
@@ -158,10 +167,11 @@ export async function buildStatsReport(state: SessionState, logger: Logger) {
         0,
     )
 
-    const prunedToolIds = new Set<string>([
-        ...state.prune.tools.keys(),
-        ...state.prune.toolArguments.keys(),
-    ])
+    const prunedToolIds = new Set<string>(
+        [...state.prune.tools.keys(), ...state.prune.toolArguments.keys()].filter(
+            (id) => !protectedSkillCallIds.has(id),
+        ),
+    )
     for (const block of state.prune.messages.blocksById.values()) {
         if (block.active) {
             for (const toolId of block.effectiveToolIds) {

@@ -3,6 +3,7 @@
   "prune": {
     "enabled": true,
     "permission": "allow",
+    "protectedSkills": [],
     "nudge": {
       "enabled": true,
       "contextThreshold": 200000,

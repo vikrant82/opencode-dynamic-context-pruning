@@ -16,7 +16,9 @@ import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { countTokens } from "../lib/token-utils"
 import { register } from "node:module"
 import { createChatMessageTransformHandler, createToolExecuteAfterHandler } from "../lib/hooks"
-import { handleUnpruneCommand } from "../lib/commands/prune"
+import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
+import { buildStatsReport } from "../lib/commands/stats"
+import { fakeClient } from "./prune-helpers"
 
 // Match the existing config integration tests: load the library's published ESM source.
 register(
@@ -1665,4 +1667,352 @@ test("reminder-stripping regex strips both legacy and updated prune reminder wor
 
     assert.equal(stripDcpToolReminders(legacyOutput), "file contents")
     assert.equal(stripDcpToolReminders(updatedOutput), "file contents")
+})
+
+test("built-in dcp-pruning skill load is protected under all, --tools *, --tools skill, and --indexes", async () => {
+    for (const inputShape of [{ id: "dcp-pruning" }, { name: "dcp-pruning" }] as const) {
+        const f = fixture()
+        ;(f.messages[1].parts as any).splice(1, 1) // remove reasoning so tool selection is isolated
+        ;(f.messages[1].parts[1] as any) = {
+            type: "tool",
+            id: "part_skill",
+            callID: "call_dcp_pruning",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { ...inputShape },
+                output: "dcp-pruning skill instructions ".repeat(120),
+                time: { start: 1, end: 2 },
+            },
+        }
+
+        for (const args of [
+            "all --tool-arguments",
+            "--tools * --tool-arguments",
+            "--tools skill --tool-arguments",
+            "--indexes 1 --tool-arguments",
+        ]) {
+            await assert.rejects(
+                f.tool.execute({ args }, f.toolCtx),
+                /No meaningful|Index out of range/,
+            )
+        }
+
+        const state = f.stateStore.get(f.id)
+        const sent: string[] = []
+        for (const slashArgs of [
+            ["all", "--tool-arguments"],
+            ["--older-than", "1", "--tools", "skill", "--tool-arguments"],
+            ["--older-than", "1", "--tools", "*", "--dry-run"],
+            ["--older-than", "1", "--indexes", "1", "--tool-arguments"],
+        ]) {
+            await handlePruneCommand({
+                client: fakeClient(sent),
+                state,
+                config: f.config,
+                logger: f.logger,
+                sessionId: f.id,
+                messages: f.messages,
+                args: slashArgs,
+                workingDirectory: "/tmp",
+            })
+        }
+        assert.equal(state.prune.tools.size, 0)
+        assert.equal(state.prune.toolArguments.size, 0)
+
+        // Even if marks were forcibly injected into state, outbound prune() preserves both output and arguments
+        state.prune.tools.set("call_dcp_pruning", 200)
+        state.prune.toolArguments.set("call_dcp_pruning", 50)
+        state.prune.explicitTools.add("call_dcp_pruning")
+        state.prune.explicitToolArguments.add("call_dcp_pruning")
+        const outbound = structuredClone(f.messages)
+        prune(state, f.logger, f.config, outbound)
+        assert.equal(
+            (outbound[1].parts[1] as any).state.output,
+            "dcp-pruning skill instructions ".repeat(120),
+        )
+        assert.deepEqual((outbound[1].parts[1] as any).state.input, inputShape)
+    }
+
+    // Also verify --indexes 1 when skill group has both dcp-pruning and an unprotected skill
+    const fIdx = fixture()
+    ;(fIdx.messages[1].parts as any).splice(
+        1,
+        2,
+        {
+            type: "tool",
+            id: "part_dcp",
+            callID: "call_dcp_pruning",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { id: "dcp-pruning" },
+                output: "dcp-pruning skill instructions ".repeat(120),
+                time: { start: 1, end: 2 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_other",
+            callID: "call_other_skill",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { id: "writing-plans" },
+                output: "writing-plans skill instructions ".repeat(120),
+                time: { start: 1, end: 2 },
+            },
+        },
+    )
+    await fIdx.tool.execute({ args: "--tools skill --indexes 1 --tool-arguments" }, fIdx.toolCtx)
+    const stateIdx = fIdx.stateStore.get(fIdx.id)
+    assert.deepEqual([...stateIdx.prune.tools.keys()], ["call_other_skill"])
+    assert.deepEqual([...stateIdx.prune.toolArguments.keys()], ["call_other_skill"])
+
+    // Unprune and verify slash /dcp prune --indexes 1 also keeps dcp-pruning protected
+    const sentIdx: string[] = []
+    await handleUnpruneCommand({
+        client: fakeClient(sentIdx),
+        state: stateIdx,
+        config: fIdx.config,
+        logger: fIdx.logger,
+        sessionId: fIdx.id,
+        messages: fIdx.messages,
+        args: ["--all"],
+    })
+    await handlePruneCommand({
+        client: fakeClient(sentIdx),
+        state: stateIdx,
+        config: fIdx.config,
+        logger: fIdx.logger,
+        sessionId: fIdx.id,
+        messages: fIdx.messages,
+        args: ["--older-than", "1", "--tools", "skill", "--tool-arguments", "--dry-run"],
+        workingDirectory: "/tmp",
+    })
+    await handlePruneCommand({
+        client: fakeClient(sentIdx),
+        state: stateIdx,
+        config: fIdx.config,
+        logger: fIdx.logger,
+        sessionId: fIdx.id,
+        messages: fIdx.messages,
+        args: ["--older-than", "1", "--indexes", "1", "--tool-arguments"],
+        workingDirectory: "/tmp",
+    })
+    assert.deepEqual([...stateIdx.prune.tools.keys()], ["call_other_skill"])
+    assert.deepEqual([...stateIdx.prune.toolArguments.keys()], ["call_other_skill"])
+})
+
+test("configured prune.protectedSkills globs protect matching skills while unlisted skills are pruned", async () => {
+    assert.deepEqual(
+        getInvalidConfigKeys({ prune: { protectedSkills: ["speckit-*", "brainstorming"] } }),
+        [],
+    )
+    assert.deepEqual(
+        validateConfigTypes({ prune: { protectedSkills: ["speckit-*", "brainstorming"] } }),
+        [],
+    )
+    assert.deepEqual(
+        validateConfigTypes({ prune: { protectedSkills: [123] } }).map((e) => e.key),
+        ["prune.protectedSkills"],
+    )
+
+    const f = fixture()
+    ;(f.config.prune as any).protectedSkills = ["speckit-*", "brainstorming"]
+    ;(f.messages[1].parts as any).splice(
+        1,
+        2,
+        {
+            type: "tool",
+            id: "part_glob",
+            callID: "call_glob",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { id: "speckit-retro" },
+                output: "speckit retro body ".repeat(80),
+                time: { start: 1, end: 2 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_exact",
+            callID: "call_exact",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { name: "brainstorming" },
+                output: "brainstorming body ".repeat(80),
+                time: { start: 1, end: 2 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_unlisted",
+            callID: "call_unlisted",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { id: "writing-plans" },
+                output: "writing plans body ".repeat(80),
+                time: { start: 1, end: 2 },
+            },
+        },
+    )
+
+    await f.tool.execute({ args: "--tools skill --tool-arguments" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual([...state.prune.tools.keys()], ["call_unlisted"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_unlisted"])
+
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.equal((outbound[1].parts[1] as any).state.output, "speckit retro body ".repeat(80))
+    assert.deepEqual((outbound[1].parts[1] as any).state.input, { id: "speckit-retro" })
+    assert.equal((outbound[1].parts[2] as any).state.output, "brainstorming body ".repeat(80))
+    assert.deepEqual((outbound[1].parts[2] as any).state.input, { name: "brainstorming" })
+    assert.equal((outbound[1].parts[3] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.deepEqual((outbound[1].parts[3] as any).state.input, {})
+})
+
+test("older duplicate loads of protected skills are pruned while the latest load of each is kept", async () => {
+    const f = fixture()
+    ;(f.config.prune as any).protectedSkills = ["speckit-*"]
+    ;(f.messages[1].parts as any).splice(
+        1,
+        2,
+        {
+            type: "tool",
+            id: "part_old_dcp",
+            callID: "call_old_dcp",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { id: "dcp-pruning" },
+                output: "older dcp-pruning load ".repeat(80),
+                time: { start: 1, end: 2 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_old_spec",
+            callID: "call_old_spec",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { name: "speckit-retro" },
+                output: "older speckit-retro load ".repeat(80),
+                time: { start: 1, end: 2 },
+            },
+        },
+        { type: "step-start" },
+        {
+            type: "tool",
+            id: "part_latest_dcp",
+            callID: "call_latest_dcp",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { id: "dcp-pruning" },
+                output: "latest dcp-pruning load ".repeat(80),
+                time: { start: 3, end: 4 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_latest_spec",
+            callID: "call_latest_spec",
+            tool: "skill",
+            state: {
+                status: "completed",
+                input: { name: "speckit-retro" },
+                output: "latest speckit-retro load ".repeat(80),
+                time: { start: 3, end: 4 },
+            },
+        },
+    )
+
+    await f.tool.execute({ args: "--tools skill --tool-arguments" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    assert.deepEqual([...state.prune.tools.keys()].sort(), ["call_old_dcp", "call_old_spec"])
+    assert.deepEqual(
+        [...state.prune.toolArguments.keys()].sort(),
+        ["call_old_dcp", "call_old_spec"],
+    )
+
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    assert.equal((outbound[1].parts[1] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.deepEqual((outbound[1].parts[1] as any).state.input, {})
+    assert.equal((outbound[1].parts[2] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.deepEqual((outbound[1].parts[2] as any).state.input, {})
+    assert.equal((outbound[1].parts[4] as any).state.output, "latest dcp-pruning load ".repeat(80))
+    assert.deepEqual((outbound[1].parts[4] as any).state.input, { id: "dcp-pruning" })
+    assert.equal(
+        (outbound[1].parts[5] as any).state.output,
+        "latest speckit-retro load ".repeat(80),
+    )
+    assert.deepEqual((outbound[1].parts[5] as any).state.input, { name: "speckit-retro" })
+})
+
+test("prune estimates, dry-run tables, opportunity reminders, and /dcp stats exclude protected skill loads", async () => {
+    const f = fixture()
+    const readPart = f.messages[1].parts[2] as any
+    const expectedReadSavings =
+        countTokens(`${readPart.state.input.giant} ${readPart.state.output}`) -
+        countTokens(`${readPart.state.input.giant} ${PRUNED_TOOL_OUTPUT_REPLACEMENT}`)
+
+    ;(f.messages[1].parts as any).push({
+        type: "tool",
+        id: "part_prot_skill",
+        callID: "call_prot_skill",
+        tool: "skill",
+        state: {
+            status: "completed",
+            input: { id: "dcp-pruning" },
+            output: "huge protected skill body ".repeat(400),
+            time: { start: 1, end: 2 },
+        },
+    })
+
+    const dryRunOut = await f.tool.execute({ args: "--tools * --dry-run" }, f.toolCtx)
+    assert.match(dryRunOut, new RegExp(`1 read \\| 1 \\| ${expectedReadSavings}`))
+    assert.doesNotMatch(dryRunOut, /\bskill\b/)
+    assert.match(
+        dryRunOut,
+        new RegExp(`Estimated net tool savings: ${expectedReadSavings} tokens`),
+    )
+
+    const state = f.stateStore.get(f.id)
+    const sent: string[] = []
+    await handlePruneCommand({
+        client: fakeClient(sent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["--older-than", "1", "--tools", "*", "--dry-run"],
+        workingDirectory: "/tmp",
+    })
+    assert.match(
+        sent.at(-1) ?? "",
+        new RegExp(`Estimated savings: ~${expectedReadSavings.toLocaleString()} tokens`),
+    )
+    assert.doesNotMatch(sent.at(-1) ?? "", /\bskill\b/)
+
+    const outboundNudge = structuredClone(f.messages)
+    await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, outboundNudge)
+    const anchorOut = (outboundNudge[1].parts[3] as any).state.output
+    assert.match(
+        anchorOut,
+        new RegExp(`Estimated net tool savings: ${expectedReadSavings} tokens`),
+    )
+    assert.doesNotMatch(anchorOut, /\d+\s+skill\s+\|/)
+
+    await f.tool.execute({ args: "--tools *" }, f.toolCtx)
+    const stats = await buildStatsReport(state, f.logger)
+    assert.equal(stats.sessionTools, 1)
+    assert.equal(stats.sessionTokens, expectedReadSavings)
 })

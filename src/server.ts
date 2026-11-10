@@ -145,6 +145,14 @@ export async function setupDcpServer(
               prune: {
                   ...baseConfig.prune,
                   ...(options.configOverride.prune ?? {}),
+                  protectedSkills: [
+                      ...(options.configOverride.prune?.protectedSkills ??
+                          baseConfig.prune.protectedSkills),
+                  ],
+                  nudge: {
+                      ...baseConfig.prune.nudge,
+                      ...(options.configOverride.prune?.nudge ?? {}),
+                  },
               },
               delegatedCompress: {
                   ...baseConfig.delegatedCompress,

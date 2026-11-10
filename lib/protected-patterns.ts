@@ -1,3 +1,5 @@
+import type { SessionState, WithParts } from "./state/types"
+
 function normalizePath(input: string): string {
     return input.replaceAll("\\\\", "/")
 }
@@ -100,9 +102,128 @@ export function isPatchToolName(toolName: string | undefined | null): boolean {
 }
 
 export const SELF_PROTECTED_DCP_TOOLS = new Set(["dcp_prune", "dcp_compress"])
+export const BUILTIN_PROTECTED_SKILLS = ["dcp-pruning"] as const
 
 export function isSelfProtectedDcpTool(toolName: string | undefined | null): boolean {
     return typeof toolName === "string" && SELF_PROTECTED_DCP_TOOLS.has(toolName)
+}
+
+export function getSkillNamesFromParameters(parameters: unknown): string[] {
+    if (typeof parameters !== "object" || parameters === null) {
+        return []
+    }
+    const params = parameters as Record<string, unknown>
+    const names: string[] = []
+    for (const key of ["id", "name"] as const) {
+        const value = params[key]
+        if (typeof value === "string" && value.trim().length > 0) {
+            const trimmed = value.trim()
+            if (!names.includes(trimmed)) {
+                names.push(trimmed)
+            }
+        }
+    }
+    return names
+}
+
+export function isSkillNameProtected(
+    skillName: string | undefined | null,
+    patterns: readonly string[] = [],
+): boolean {
+    const normalized = typeof skillName === "string" ? skillName.trim() : ""
+    if (!normalized) return false
+    const effectivePatterns = [...BUILTIN_PROTECTED_SKILLS, ...patterns]
+    for (const pattern of effectivePatterns) {
+        if (!pattern) continue
+        if (GLOB_CHARS.test(pattern)) {
+            if (matchesGlob(normalized, pattern)) return true
+        } else if (normalized === pattern) {
+            return true
+        }
+    }
+    return false
+}
+
+export function resolveProtectedSkillName(
+    primaryParameters: unknown,
+    fallbackParameters: unknown,
+    patterns: readonly string[] = [],
+): string | undefined {
+    for (const candidate of [
+        ...getSkillNamesFromParameters(primaryParameters),
+        ...getSkillNamesFromParameters(fallbackParameters),
+    ]) {
+        if (isSkillNameProtected(candidate, patterns)) {
+            return candidate
+        }
+    }
+    return undefined
+}
+
+export function collectProtectedSkillCallIds(
+    state: Pick<SessionState, "lastCompaction" | "prune" | "toolParameters">,
+    config?: { prune?: { protectedSkills?: readonly string[] } },
+    messages: WithParts[] = [],
+): Set<string> {
+    const patterns = config?.prune?.protectedSkills ?? []
+    const latestBySkill = new Map<string, string>()
+    const latestCompletedBySkill = new Set<string>()
+    const seenCallIds = new Set<string>()
+
+    for (const msg of messages) {
+        if (
+            msg?.info?.time?.created !== undefined &&
+            msg.info.time.created < state.lastCompaction
+        ) {
+            continue
+        }
+        const pruneEntry = msg?.info?.id
+            ? state.prune?.messages?.byMessageId?.get(msg.info.id)
+            : undefined
+        if (pruneEntry && pruneEntry.activeBlockIds.length > 0) {
+            continue
+        }
+        const parts = Array.isArray(msg?.parts) ? msg.parts : []
+        for (const part of parts) {
+            if (!part || part.type !== "tool" || typeof part.callID !== "string" || !part.callID) {
+                continue
+            }
+            seenCallIds.add(part.callID)
+            if (part.tool !== "skill") continue
+            const cached = state.toolParameters?.get(part.callID)
+            const status = part.state?.status ?? cached?.status
+            if (status !== "completed" && status !== "error") continue
+            const skillName = resolveProtectedSkillName(
+                part.state?.input,
+                cached?.parameters,
+                patterns,
+            )
+            if (!skillName) continue
+            if (status === "completed" || !latestCompletedBySkill.has(skillName)) {
+                latestBySkill.set(skillName, part.callID)
+                if (status === "completed") {
+                    latestCompletedBySkill.add(skillName)
+                }
+            }
+        }
+    }
+
+    if (state.toolParameters) {
+        for (const [id, entry] of state.toolParameters) {
+            if (seenCallIds.has(id) || entry.tool !== "skill") continue
+            if (entry.status !== "completed" && entry.status !== "error") continue
+            const skillName = resolveProtectedSkillName(entry.parameters, undefined, patterns)
+            if (!skillName) continue
+            if (entry.status === "completed" || !latestCompletedBySkill.has(skillName)) {
+                latestBySkill.set(skillName, id)
+                if (entry.status === "completed") {
+                    latestCompletedBySkill.add(skillName)
+                }
+            }
+        }
+    }
+
+    return new Set(latestBySkill.values())
 }
 
 export function getFilePathsFromParameters(tool: string, parameters: unknown): string[] {

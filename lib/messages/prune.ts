@@ -12,7 +12,7 @@ import {
     isAnsweredPeerMessage,
     type PeerMessageEnvelopePart,
 } from "./query"
-import { isSelfProtectedDcpTool } from "../protected-patterns"
+import { collectProtectedSkillCallIds, isSelfProtectedDcpTool } from "../protected-patterns"
 import { applyToolPruneEffects, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
 export {
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
@@ -34,7 +34,7 @@ export const prune = (
     messages: WithParts[],
 ): string[] => {
     filterCompressedRanges(state, logger, config, messages)
-    const prunedToolIds = pruneToolPayloads(state, messages)
+    const prunedToolIds = pruneToolPayloads(state, messages, config)
     pruneReasoning(state, messages)
 
     return prunedToolIds
@@ -53,8 +53,13 @@ export function pruneReasoning(state: SessionState, messages: WithParts[]): void
     }
 }
 
-const pruneToolPayloads = (state: SessionState, messages: WithParts[]): string[] => {
+const pruneToolPayloads = (
+    state: SessionState,
+    messages: WithParts[],
+    config?: PluginConfig,
+): string[] => {
     const prunedIds = new Set<string>()
+    const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
     for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
         const msg = messages[messageIndex]
         if (isMessageCompacted(state, msg)) {
@@ -85,7 +90,9 @@ const pruneToolPayloads = (state: SessionState, messages: WithParts[]): string[]
             if (part.type !== "tool") {
                 continue
             }
-            if (isSelfProtectedDcpTool(part.tool)) continue
+            if (isSelfProtectedDcpTool(part.tool) || protectedSkillCallIds.has(part.callID)) {
+                continue
+            }
             const defaultPruned = state.prune.tools.has(part.callID)
             const argumentsPruned = state.prune.toolArguments.has(part.callID)
             if (!defaultPruned && !argumentsPruned) continue
