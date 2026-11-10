@@ -276,14 +276,15 @@ test("/dcp topics lists local compressible topics and supports --llm with delega
     const localReport = sent.join("\n")
     assert.ok(localReport.includes("Mode: Local (instant)"))
     assert.ok(localReport.includes("Configured delegatedCompress.model: github-copilot/gpt-5.6-luna"))
-    assert.ok(localReport.includes("#1  m0001..m0002"))
+    assert.ok(localReport.includes("#1  (~"))
+    assert.ok(!localReport.includes("m0001"))
     assert.ok(localReport.includes("Topic: Investigate DCP session token discrepancy"))
     assert.ok(
         localReport.includes(
             'Run: dcp_compress({ args: "--rows 1 --keep \\"Investigate DCP session token discrepancy\\"" })',
         ),
     )
-    assert.ok(localReport.includes("#2  m0003..m0004"))
+    assert.ok(localReport.includes("#2  (~"))
     assert.ok(localReport.includes("Topic: Implement /dcp topics command"))
 
     // Test --llm out-of-band ephemeral session

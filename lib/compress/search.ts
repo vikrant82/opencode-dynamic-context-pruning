@@ -119,11 +119,11 @@ export function resolveBoundaryIds(
     const parsedEndId = parseBoundaryId(endId)
 
     if (parsedStartId === null) {
-        issues.push("startId is invalid. Use an injected message ID (mNNNN) or block ID (bN).")
+        issues.push("startId is invalid.")
     }
 
     if (parsedEndId === null) {
-        issues.push("endId is invalid. Use an injected message ID (mNNNN) or block ID (bN).")
+        issues.push("endId is invalid.")
     }
 
     if (issues.length > 0) {
@@ -141,13 +141,13 @@ export function resolveBoundaryIds(
 
     if (!startReference) {
         issues.push(
-            `startId ${parsedStartId.ref} is not available in the current conversation context. Choose an injected ID visible in context.`,
+            `startId ${parsedStartId.ref} is not available in the current conversation context.`,
         )
     }
 
     if (!endReference) {
         issues.push(
-            `endId ${parsedEndId.ref} is not available in the current conversation context. Choose an injected ID visible in context.`,
+            `endId ${parsedEndId.ref} is not available in the current conversation context.`,
         )
     }
 

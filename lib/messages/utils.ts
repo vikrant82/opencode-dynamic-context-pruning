@@ -7,7 +7,7 @@ import type { UserMessage } from "@opencode-ai/sdk/v2"
 
 const SUMMARY_ID_HASH_LENGTH = 16
 const DCP_PRUNE_REMINDER_BODY =
-    String.raw`DCP prune opportunity \(dry-run\)\n# tool \| calls \| estimated net tokens\n[\s\S]*?\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress\.[^\n]*A pruning opportunity does not authorize manual compression\.`
+    String.raw`DCP prune opportunity \(dry-run\)\n# tool \| calls \| estimated net tokens\n[\s\S]*?\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune[^\n]*Preserve content still needed for the active work\.[^\n]*`
 const DCP_DELEGATED_COMPRESS_REMINDER_BODY =
     String.raw`DCP delegated-compress opportunity: \d+ stale topic\(s\) \([^\n]*\)[^\n]*to summarize out-of-band\.`
 const DCP_REMINDER_BLOCK_REGEX = new RegExp(

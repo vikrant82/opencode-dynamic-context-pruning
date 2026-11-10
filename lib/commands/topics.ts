@@ -671,10 +671,10 @@ export function formatTopicsReport(options: {
     if (activeBlocks.length > 0) {
         lines.push("")
         lines.push("  Active Compressed Blocks:")
-        for (const { block, startRef, endRef } of activeBlocks) {
+        for (const { block } of activeBlocks) {
             const ref = formatBlockRef(block.blockId)
             lines.push(
-                `    [${ref}] ${startRef}..${endRef} · "${block.topic}" (saved ${formatTokenCount(block.compressedTokens)}, summary ${formatTokenCount(block.summaryTokens)})`,
+                `    [${ref}] "${block.topic}" (saved ${formatTokenCount(block.compressedTokens)}, summary ${formatTokenCount(block.summaryTokens)})`,
             )
         }
     }
@@ -693,12 +693,10 @@ export function formatTopicsReport(options: {
     lines.push("")
 
     topics.forEach((topic, idx) => {
-        const rangeLabel =
-            topic.startRef === topic.endRef ? topic.startRef : `${topic.startRef}..${topic.endRef}`
         const prunedNote =
             topic.prunedTokens > 0 ? `, ${formatTokenCount(topic.prunedTokens)} already pruned` : ""
         lines.push(
-            `  #${idx + 1}  ${rangeLabel}  (~${formatTokenCount(topic.remainingTokens)} remaining, ${topic.messageCount} msgs / ${topic.turnCount} turn${topic.turnCount === 1 ? "" : "s"}${prunedNote})`,
+            `  #${idx + 1}  (~${formatTokenCount(topic.remainingTokens)} remaining, ${topic.messageCount} msgs / ${topic.turnCount} turn${topic.turnCount === 1 ? "" : "s"}${prunedNote})`,
         )
         lines.push(`      Topic: ${topic.title}`)
         if (topic.summary) {

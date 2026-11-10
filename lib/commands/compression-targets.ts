@@ -6,75 +6,28 @@ export interface CompressionTarget {
     topic: string
     compressedTokens: number
     durationMs: number
-    grouped: boolean
     blocks: CompressionBlock[]
 }
 
-function byBlockId(a: CompressionBlock, b: CompressionBlock): number {
-    return a.blockId - b.blockId
-}
-
-function buildTarget(blocks: CompressionBlock[]): CompressionTarget {
-    const ordered = [...blocks].sort(byBlockId)
-    const first = ordered[0]
-    if (!first) {
-        throw new Error("Cannot build compression target from empty block list.")
-    }
-
-    const grouped = first.mode === "message"
+function buildTarget(block: CompressionBlock): CompressionTarget {
     return {
-        displayId: first.blockId,
-        runId: first.runId,
-        topic: grouped ? first.batchTopic || first.topic : first.topic,
-        compressedTokens: ordered.reduce((total, block) => total + block.compressedTokens, 0),
-        durationMs: ordered.reduce((total, block) => Math.max(total, block.durationMs), 0),
-        grouped,
-        blocks: ordered,
+        displayId: block.blockId,
+        runId: block.runId,
+        topic: block.topic,
+        compressedTokens: block.compressedTokens,
+        durationMs: block.durationMs,
+        blocks: [block],
     }
-}
-
-function groupMessageBlocks(blocks: CompressionBlock[]): CompressionTarget[] {
-    const grouped = new Map<number, CompressionBlock[]>()
-
-    for (const block of blocks) {
-        const existing = grouped.get(block.runId)
-        if (existing) {
-            existing.push(block)
-            continue
-        }
-        grouped.set(block.runId, [block])
-    }
-
-    return Array.from(grouped.values()).map(buildTarget)
-}
-
-function splitTargets(blocks: CompressionBlock[]): CompressionTarget[] {
-    const messageBlocks: CompressionBlock[] = []
-    const singleBlocks: CompressionBlock[] = []
-
-    for (const block of blocks) {
-        if (block.mode === "message") {
-            messageBlocks.push(block)
-        } else {
-            singleBlocks.push(block)
-        }
-    }
-
-    const targets = [
-        ...singleBlocks.map((block) => buildTarget([block])),
-        ...groupMessageBlocks(messageBlocks),
-    ]
-    return targets.sort((a, b) => a.displayId - b.displayId)
 }
 
 export function getActiveCompressionTargets(
     messagesState: PruneMessagesState,
 ): CompressionTarget[] {
-    const activeBlocks = Array.from(messagesState.activeBlockIds)
+    return Array.from(messagesState.activeBlockIds)
         .map((blockId) => messagesState.blocksById.get(blockId))
         .filter((block): block is CompressionBlock => !!block && block.active)
-
-    return splitTargets(activeBlocks)
+        .map(buildTarget)
+        .sort((a, b) => a.displayId - b.displayId)
 }
 
 export function resolveCompressionTarget(
@@ -86,16 +39,5 @@ export function resolveCompressionTarget(
         return null
     }
 
-    if (block.mode !== "message") {
-        return buildTarget([block])
-    }
-
-    const blocks = Array.from(messagesState.blocksById.values()).filter(
-        (candidate) => candidate.mode === "message" && candidate.runId === block.runId,
-    )
-    if (blocks.length === 0) {
-        return null
-    }
-
-    return buildTarget(blocks)
+    return buildTarget(block)
 }

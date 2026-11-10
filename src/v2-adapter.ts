@@ -2065,7 +2065,7 @@ function isTargetModelEndpointCompatible(
 
 /**
  * Rewrites `input.request` model for tagged same-provider `generate` requests when
- * `compression.model` (`config.compress.model`) specifies a different model on the same provider.
+ * `delegatedCompress.model` (`config.delegatedCompress.model`) specifies a different model on the same provider.
  * Matches `@opencode/plugin@2.1.4` `SessionHttpRequest` single-object hook signature.
  */
 export async function handleSideGenerateHttpRequest(
@@ -2137,7 +2137,7 @@ export async function handleSideGenerateHttpRequest(
             timestamp: Date.now(),
         })
         logger?.warn(
-            "Cross-provider compression.model is unsupported in v2 plugin without host credentials; keeping active provider model",
+            "Cross-provider delegatedCompress.model is unsupported in v2 plugin without host credentials; keeping active provider model",
             {
                 requested: `${targetProviderID}/${cleanTargetModelID}`,
                 active: `${input.model.providerID}/${input.model.id}`,
@@ -2178,7 +2178,7 @@ export async function handleSideGenerateHttpRequest(
         input.request = new Request(input.request, {
             body: JSON.stringify(parsedBody),
         })
-        logger?.info("Rewrote same-provider compression.model on generate http.request", {
+        logger?.info("Rewrote same-provider delegatedCompress.model on generate http.request", {
             sessionID: input.sessionID,
             providerID: targetProviderID,
             fromModel: input.model.id,
@@ -2467,7 +2467,7 @@ export function createV2CompatClient(
                             timestamp: Date.now(),
                         })
                         throw new Error(
-                            `Cross-provider compression.model (${body.model.providerID}/${body.model.modelID}) is not supported in v2 without host provider credentials (active provider: ${activeProvider})`,
+                            `Cross-provider delegatedCompress.model (${body.model.providerID}/${body.model.modelID}) is not supported in v2 without host provider credentials (active provider: ${activeProvider})`,
                         )
                     }
 

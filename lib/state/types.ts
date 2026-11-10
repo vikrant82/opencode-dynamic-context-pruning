@@ -49,7 +49,7 @@ export interface PrunedMessageEntry {
     activeBlockIds: number[]
 }
 
-export type CompressionMode = "range" | "message"
+export type CompressionMode = "range"
 
 export interface CompressionBlock {
     blockId: number

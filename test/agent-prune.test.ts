@@ -11,6 +11,7 @@ import {
 } from "../lib/state"
 import { resetOnCompaction } from "../lib/state/utils"
 import { prune, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
+import { stripDcpToolReminders } from "../lib/messages/utils"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { countTokens } from "../lib/token-utils"
 import { register } from "node:module"
@@ -1078,7 +1079,7 @@ test("config prune.permission allow respects explicit ask and deny overrides and
     })
     assert.match(allowTool.description, /Configured prune permission: allow\./)
     assert.match(allowTool.description, /Follow the dcp-pruning skill\./)
-    assert.match(allowTool.description, /A pruning opportunity is for dcp_prune, not compress/)
+    assert.doesNotMatch(allowTool.description, /not compress|manual compression|<compress triggered manually>/)
     await nudgeAllowF.tool.execute({ args: "--dry-run" }, nudgeAllowF.toolCtx)
     const outboundAllow = structuredClone(nudgeAllowF.messages)
     await appendPruneNudge(
@@ -1090,13 +1091,13 @@ test("config prune.permission allow respects explicit ask and deny overrides and
     )
     assert.equal(outboundAllow.length, 4)
     const allowNudgeText = (outboundAllow[1].parts[2] as any).state.output
-    assert.match(allowNudgeText, /load the dcp-pruning skill and use dcp_prune, not compress/)
+    assert.match(allowNudgeText, /load the dcp-pruning skill and use dcp_prune\. Use args/)
     assert.match(
         allowNudgeText,
         /Autonomous pruning is enabled\. Decide whether this substantial batch is no longer needed, then execute without asking the human for a separate go-ahead\./,
     )
     assert.doesNotMatch(allowNudgeText, /Native approval is required/)
-    assert.doesNotMatch(allowNudgeText, /<compress triggered manually>/)
+    assert.doesNotMatch(allowNudgeText, /not compress|manual compression|<compress triggered manually>/)
 
     // When config is allow and session rule overrides to ask, nudge retains native approval guidance
     const nudgeAskOverrideF = fixture()
@@ -1114,13 +1115,13 @@ test("config prune.permission allow respects explicit ask and deny overrides and
     )
     assert.equal(outboundAskOverride.length, 4)
     const askNudgeText = (outboundAskOverride[1].parts[2] as any).state.output
-    assert.match(askNudgeText, /load the dcp-pruning skill and use dcp_prune, not compress/)
+    assert.match(askNudgeText, /load the dcp-pruning skill and use dcp_prune\. Use args/)
     assert.match(
         askNudgeText,
         /Native approval is required before pruning; this opportunity does not grant approval\./,
     )
     assert.doesNotMatch(askNudgeText, /Autonomous pruning is enabled/)
-    assert.doesNotMatch(askNudgeText, /<compress triggered manually>/)
+    assert.doesNotMatch(askNudgeText, /not compress|manual compression|<compress triggered manually>/)
 
     const nudgeDenyF = fixture()
     nudgeDenyF.config.prune.permission = "allow"
@@ -1654,4 +1655,14 @@ test("compaction while awaiting approval invalidates the entire frozen proposal"
     )
     assert.equal(f.stateStore.get(f.id).prune.tools.size, 0)
     assert.deepEqual(f.stateStore.get(f.id).prune.batches, [])
+})
+
+test("reminder-stripping regex strips both legacy and updated prune reminder wording from tool outputs", () => {
+    const legacyOutput =
+        'file contents\n\nDCP prune opportunity (dry-run)\n# tool | calls | estimated net tokens\n1 read | 2 | 500\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune, not compress. Use args "--older-than 1 --tools * --reasoning" for all matching tool groups plus eligible reasoning. Preserve content still needed for the active work. A pruning opportunity does not authorize manual compression.'
+    const updatedOutput =
+        'file contents\n\nDCP prune opportunity (dry-run)\n# tool | calls | estimated net tokens\n1 read | 2 | 500\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune. Use args "--older-than 1 --tools * --reasoning" for all matching tool groups plus eligible reasoning. Preserve content still needed for the active work.'
+
+    assert.equal(stripDcpToolReminders(legacyOutput), "file contents")
+    assert.equal(stripDcpToolReminders(updatedOutput), "file contents")
 })

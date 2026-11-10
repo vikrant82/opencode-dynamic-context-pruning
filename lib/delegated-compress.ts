@@ -982,7 +982,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
     const minOlderThan = Math.max(1, ctx.config.delegatedCompress?.protectRecentTurns ?? 2)
     return tool({
         description:
-            `Delegated out-of-band conversation compression (primary session only). Summarizes selected older topic rows or turns via an ephemeral side model without injecting message IDs into the main prompt or requiring manual mode. Configured permission: ${ctx.config.delegatedCompress?.permission ?? "ask"}. ` +
+            `Delegated out-of-band conversation compression (primary session only). Summarizes selected older topic rows or turns via an ephemeral side model. Configured permission: ${ctx.config.delegatedCompress?.permission ?? "ask"}. ` +
             `Args grammar (single string): ` +
             `(1) "topics [--llm]" — list compressible topic rows (#N title — msgs, ~tokens, last active K turns ago, top tools, top files) excluding the ${minOlderThan} most recent turn(s), and save the listing for --rows selection; ` +
             `(2) "--rows 1,3,5-6 --keep \\"<what to preserve>\\" [--dry-run]" — summarize rows from the latest topics listing (fails closed if listing is missing or messages changed; adjacent rows merge into one range); ` +

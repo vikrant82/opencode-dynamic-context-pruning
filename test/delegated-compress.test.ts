@@ -1172,7 +1172,7 @@ test("calibrated model (scale != 1): topics row token sum == dry-run == applied 
     const commandReport = topicsCommandSent.join("\n")
     assert.ok(
         commandReport.includes(
-            `#1  m0001..m0002  (~${formatTokenCount(defaultScaledTopics[0]!.remainingTokens)} remaining`,
+            `#1  (~${formatTokenCount(defaultScaledTopics[0]!.remainingTokens)} remaining`,
         ),
     )
 

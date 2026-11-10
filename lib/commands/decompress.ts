@@ -103,9 +103,6 @@ function formatDecompressMessage(
     const lines: string[] = []
 
     lines.push(`Restored compression ${target.displayId}.`)
-    if (target.runId !== target.displayId || target.grouped) {
-        lines.push(`Tool call label: Compression #${target.runId}.`)
-    }
     if (reactivatedBlockIds.length > 0) {
         const refs = reactivatedBlockIds.map((id) => String(id)).join(", ")
         lines.push(`Also restored nested compression(s): ${refs}.`)
@@ -137,10 +134,7 @@ function formatAvailableBlocksMessage(availableTargets: CompressionTarget[]): st
     const entries = availableTargets.map((target) => {
         const topic = target.topic.replace(/\s+/g, " ").trim() || "(no topic)"
         const label = `${target.displayId} (${formatTokenCount(target.compressedTokens)})`
-        const details = target.grouped
-            ? `Compression #${target.runId} - ${target.blocks.length} messages`
-            : `Compression #${target.runId}`
-        return { label, topic: `${details} - ${topic}` }
+        return { label, topic: `Compression #${target.runId} - ${topic}` }
     })
 
     const labelWidth = Math.max(...entries.map((entry) => entry.label.length)) + 4

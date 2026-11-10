@@ -42,8 +42,6 @@ export function formatHelpMessage(_state: SessionState, _config: PluginConfig): 
     lines.push("│                              DCP Commands                               │")
     lines.push("╰─────────────────────────────────────────────────────────────────────────╯")
     lines.push("")
-    lines.push("  Open the command palette for DCP modal commands.")
-    lines.push("")
     for (const [cmd, desc] of COMMANDS) {
         lines.push(`  ${cmd.padEnd(colWidth)}${desc}`)
     }

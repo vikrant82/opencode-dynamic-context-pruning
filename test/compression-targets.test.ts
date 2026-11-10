@@ -4,14 +4,9 @@ import { getActiveCompressionTargets } from "../lib/commands/compression-targets
 import { handleDecompressCommand } from "../lib/commands/decompress"
 import { applyCompressionState } from "../lib/compress/state"
 import { createSessionState, type CompressionBlock, type WithParts } from "../lib/state"
-import { buildPruneConfig, fakeClient, testLogger } from "./prune-helpers"
+import { fakeClient, testLogger } from "./prune-helpers"
 
-function buildBlock(
-    blockId: number,
-    runId: number,
-    mode: "range" | "message",
-    durationMs: number,
-): CompressionBlock {
+function buildBlock(blockId: number, runId: number, durationMs: number): CompressionBlock {
     return {
         blockId,
         runId,
@@ -20,9 +15,9 @@ function buildBlock(
         compressedTokens: 10,
         summaryTokens: 5,
         durationMs,
-        mode,
+        mode: "range",
         topic: `topic-${blockId}`,
-        batchTopic: mode === "message" ? `batch-${runId}` : `topic-${blockId}`,
+        batchTopic: `topic-${blockId}`,
         startId: `m${blockId}`,
         endId: `m${blockId}`,
         anchorMessageId: `msg-${blockId}`,
@@ -39,11 +34,11 @@ function buildBlock(
     }
 }
 
-test("active compression targets count a grouped message run once", () => {
+test("active compression targets list active range blocks in blockId order", () => {
     const state = createSessionState()
-    const first = buildBlock(1, 10, "message", 225)
-    const second = buildBlock(2, 10, "message", 225)
-    const third = buildBlock(3, 11, "range", 80)
+    const first = buildBlock(1, 10, 120)
+    const second = buildBlock(2, 10, 105)
+    const third = buildBlock(3, 11, 80)
 
     state.prune.messages.blocksById.set(1, first)
     state.prune.messages.blocksById.set(2, second)
@@ -55,15 +50,19 @@ test("active compression targets count a grouped message run once", () => {
     const targets = getActiveCompressionTargets(state.prune.messages)
     const totalDurationMs = targets.reduce((total, target) => total + target.durationMs, 0)
 
-    assert.equal(targets.length, 2)
+    assert.equal(targets.length, 3)
+    assert.deepEqual(
+        targets.map((target) => target.displayId),
+        [1, 2, 3],
+    )
     assert.equal(totalDurationMs, 305)
 })
 
-test("inactive grouped message runs no longer contribute compression time", () => {
+test("inactive range blocks no longer contribute compression time", () => {
     const state = createSessionState()
-    const first = buildBlock(1, 10, "message", 225)
-    const second = buildBlock(2, 10, "message", 225)
-    const third = buildBlock(3, 11, "range", 80)
+    const first = buildBlock(1, 10, 225)
+    const second = buildBlock(2, 10, 225)
+    const third = buildBlock(3, 11, 80)
 
     first.active = false
     second.active = false
