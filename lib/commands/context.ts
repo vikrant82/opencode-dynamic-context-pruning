@@ -804,6 +804,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
     breakdown.peerMessageCount = peerMessageCount
 
     const scale = getTokenCalibrationScale(messages, state)
+    breakdown.prunedTokens = scaleTokenCount(state.stats.totalPruneTokens, scale)
     const firstUserTokens = scaleTokenCount(countTokens(firstUserText), scale)
     breakdown.user = scaleTokenCount(countTokens(userTextParts.join("\n")), scale)
     breakdown.peerMessages =

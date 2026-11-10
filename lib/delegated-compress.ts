@@ -60,7 +60,6 @@ import {
     applyCompressionState,
     wrapCompressedSummary,
 } from "./compress/state"
-import { applyPendingCompressionDurations } from "./compress/timing"
 import { sendCompressNotification, type CompressionNotificationEntry } from "./ui/notification"
 import type { BoundaryReference, SearchContext, SelectionResolution } from "./compress/types"
 
@@ -990,6 +989,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
             `--keep "<hint>" is mandatory for all compress actions.`,
         args: { args: tool.schema.string() },
         async execute({ args }, toolCtx) {
+            const callStartedAt = Date.now()
             if (
                 !ctx.config.delegatedCompress?.enabled ||
                 ctx.config.delegatedCompress.permission === "deny"
@@ -1401,10 +1401,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
 
                 if (preparedSuccesses.length > 0) {
                     const runId = allocateRunId(state)
-                    const callId =
-                        typeof (toolCtx as unknown as { callID?: unknown }).callID === "string"
-                            ? (toolCtx as unknown as { callID: string }).callID
-                            : undefined
                     const compressMessageId = currentSearchContext.rawMessagesById.has(
                         toolCtx.messageID,
                     )
@@ -1414,6 +1410,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         preparedSuccesses.length === 1
                             ? preparedSuccesses[0]!.plan.topic
                             : `Delegated Compress (${preparedSuccesses.length} ranges)`
+                    const callDurationMs = Math.max(1, Date.now() - callStartedAt)
 
                     for (const item of preparedSuccesses) {
                         const blockId = allocateBlockId(state)
@@ -1430,7 +1427,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                                 mode: "range",
                                 runId,
                                 compressMessageId,
-                                compressCallId: callId,
                                 summaryTokens,
                             },
                             item.selection,
@@ -1439,6 +1435,10 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                             storedSummary,
                             item.consumedBlockIds,
                         )
+                        const createdBlock = state.prune.messages.blocksById.get(blockId)
+                        if (createdBlock) {
+                            createdBlock.durationMs = callDurationMs
+                        }
 
                         const saved = Math.max(0, applied.compressedTokens - summaryTokens)
                         totalSavedTokens += saved
@@ -1458,7 +1458,6 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         compaction: state.lastCompaction,
                         awaitingReportAfter: reportedPrompt(state, currentMessages)?.key ?? "",
                     }
-                    applyPendingCompressionDurations(state)
                     await saveSessionState(state, ctx.logger)
 
                     const currentParams = getCurrentParams(state, currentMessages, ctx.logger)

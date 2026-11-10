@@ -173,12 +173,23 @@ export function getSessionStatsSnapshot(state: SessionState): SessionStatsSnapsh
     const netTokensSaved =
         knownToolTokens + Math.max(0, grossTokensSaved - knownToolTokens - summaryTokens)
 
+    const prunedToolIds = new Set<string>([
+        ...state.prune.tools.keys(),
+        ...state.prune.toolArguments.keys(),
+    ])
+    for (const block of state.prune.messages.blocksById.values()) {
+        if (block.active) {
+            for (const toolId of block.effectiveToolIds) {
+                prunedToolIds.add(toolId)
+            }
+        }
+    }
+
     return {
         turn: state.currentTurn,
         activeBlocks: state.prune.messages.activeBlockIds.size,
         compressedMessages,
-        toolsPruned: new Set([...state.prune.tools.keys(), ...state.prune.toolArguments.keys()])
-            .size,
+        toolsPruned: prunedToolIds.size,
         grossTokensSaved,
         summaryTokens,
         netTokensSaved,

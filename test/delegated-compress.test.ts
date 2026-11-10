@@ -21,8 +21,15 @@ import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { createChatMessageTransformHandler } from "../lib/hooks"
 import { handleDecompressCommand } from "../lib/commands/decompress"
 import { buildLocalTopics, handleCompressTopicsCommand } from "../lib/commands/topics"
+import { analyzeContextTokens, formatContextMessage } from "../lib/commands/context"
+import { buildStatsReport } from "../lib/commands/stats"
 import { getTokenCalibrationScale, scaleTokenCount } from "../lib/token-utils"
 import { formatTokenCount } from "../lib/ui/utils"
+import {
+    COMPRESS_TOAST_DURATION_MS,
+    sendCompressNotification,
+    sendUnifiedNotification,
+} from "../lib/ui/notification"
 
 register(
     `data:text/javascript,${encodeURIComponent(`
@@ -173,6 +180,12 @@ function buildDelegatedFixture() {
         model: { providerID: string; modelID: string }
         text: string
     }> = []
+    const toasts: Array<{
+        title?: string
+        message: string
+        variant?: string
+        duration?: number
+    }> = []
     let sessionPermissions: any[] = []
     let parentSessionID: string | undefined = undefined
     let sideHandler: (req: {
@@ -185,6 +198,11 @@ function buildDelegatedFixture() {
 
     let tempSeq = 0
     const client = {
+        tui: {
+            showToast: async (req: any) => {
+                toasts.push(req?.body ?? req)
+            },
+        },
         session: {
             messages: async () => ({ data: structuredClone(messages) }),
             get: async () => ({
@@ -253,6 +271,7 @@ function buildDelegatedFixture() {
         createdSessions,
         deletedSessions,
         sidePrompts,
+        toasts,
         get messages() {
             return messages
         },
@@ -1324,4 +1343,298 @@ test("m1: persisted DCP prune and delegated-compress reminders in tool output ar
     assert.doesNotMatch(capturedPrompt, /DCP prune opportunity \(dry-run\)/)
     assert.doesNotMatch(capturedPrompt, /DCP pruning opportunity:/)
     assert.doesNotMatch(capturedPrompt, /DCP delegated-compress opportunity:/)
+})
+
+test("compression toast shows per-call headline, per-block lines on multi-range calls, compressed tools in Session stats, nonzero wall-clock duration, 12s toast duration, and /dcp context scales Pruned and Compressed on the same basis", async () => {
+    const f = buildDelegatedFixture()
+    f.config.pruneNotification = "minimal"
+    f.config.pruneNotificationType = "toast"
+    f.config.delegatedCompress.showCompression = true
+
+    // 6 turns on claude-sonnet-4-5 (calibration scale = 1.5); turns 1..4 are compressible, turns 5..6 protected
+    f.messages = [
+        ...makeTurnMessages(f.id, 1, {
+            userText: "Investigate auth login failure in token flow",
+            assistantText: "Checked src/auth.ts and found expired JWT skew.",
+            toolName: "read",
+            filePath: "src/auth.ts",
+        }),
+        ...makeTurnMessages(f.id, 2, {
+            userText: "Fix Stripe billing webhook retry loop",
+            assistantText: "Updated webhook handler in src/billing.ts.",
+            toolName: "bash",
+            filePath: "src/billing.ts",
+        }),
+        ...makeTurnMessages(f.id, 3, {
+            userText: "Add composite index to database migrations table",
+            assistantText: "Added composite index in src/db.ts.",
+            toolName: "grep",
+            filePath: "src/db.ts",
+        }),
+        ...makeTurnMessages(f.id, 4, {
+            userText: "Audit Redis cache eviction policy and TTL bounds",
+            assistantText: "Verified Redis eviction settings in src/cache.ts.",
+            toolName: "glob",
+            filePath: "src/cache.ts",
+        }),
+        ...makeTurnMessages(f.id, 5, {
+            userText: "Update button padding in UI",
+            assistantText: "Adjusted button padding in src/ui.tsx.",
+            toolName: "edit",
+            filePath: "src/ui.tsx",
+        }),
+        ...makeTurnMessages(f.id, 6, {
+            userText: "Run final checks on UI",
+            assistantText: "Running checks now.",
+            inputTokens: 120000,
+        }),
+    ]
+    ;(f.messages[1]!.info as any).tokens = {
+        input: 5000,
+        output: 120,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+    }
+    const ctx6 = { ...f.toolCtx, messageID: "a_6" }
+
+    // Call 1: single-range compression of row #1 -> b1
+    await f.tool.execute({ args: "topics" }, ctx6)
+    f.setSideHandler(async () => {
+        await new Promise((r) => setTimeout(r, 15))
+        return "Summary b1: auth JWT clock skew fixed in src/auth.ts."
+    })
+    await f.tool.execute({ args: '--rows 1 --keep "preserve auth skew"' }, ctx6)
+
+    assert.equal(f.toasts.length, 1)
+    const toast1 = f.toasts[0]!
+    const state = f.stateStore.get(f.id)!
+    const b1 = state.prune.messages.blocksById.get(1)!
+    assert.ok(b1.durationMs >= 10, `expected nonzero wall-clock duration on b1, got ${b1.durationMs}`)
+    assert.equal(toast1.duration, COMPRESS_TOAST_DURATION_MS)
+    assert.equal(toast1.duration, 12000)
+
+    const b1Net = b1.compressedTokens - b1.summaryTokens
+    assert.match(
+        toast1.message,
+        new RegExp(
+            `^▣ DCP \\| compressed 1 range: -${formatTokenCount(b1.compressedTokens, true)} → \\+${formatTokenCount(b1.summaryTokens, true)} \\(net -${formatTokenCount(b1Net, true)}\\) — Compression #1`,
+        ),
+    )
+    // Single-range call does not emit per-block breakdown lines
+    assert.doesNotMatch(toast1.message, /\n    b1 /)
+    assert.match(toast1.message, /2 messages, 1 tools \| \d+(?:\.\d+)?(?:ms|s)/)
+    assert.doesNotMatch(toast1.message, /\| 0ms/)
+    assert.match(toast1.message, /1 tools pruned out of 5 cached/)
+    // Minimal mode skips showCompression summary text
+    assert.doesNotMatch(toast1.message, /Summary \(~/)
+
+    // Call 2: two-range compression of non-adjacent rows #1 (turn 2) and #3 (turn 4) -> b2 and b3
+    await f.tool.execute({ args: "topics" }, ctx6)
+    f.setSideHandler(async ({ callIndex }) => {
+        await new Promise((r) => setTimeout(r, 15))
+        return `Summary for call 2 range #${callIndex + 1}: preserved key details.`
+    })
+    await f.tool.execute(
+        { args: '--rows 1,3 --keep "preserve billing webhook and redis eviction"' },
+        ctx6,
+    )
+
+    assert.equal(f.toasts.length, 2)
+    const toast2 = f.toasts[1]!
+    const b2 = state.prune.messages.blocksById.get(2)!
+    const b3 = state.prune.messages.blocksById.get(3)!
+    assert.ok(b2.durationMs >= 10)
+    assert.equal(b2.durationMs, b3.durationMs)
+    assert.equal(toast2.duration, 12000)
+
+    const call2Compressed = b2.compressedTokens + b3.compressedTokens
+    const call2Summary = b2.summaryTokens + b3.summaryTokens
+    const call2Net = call2Compressed - call2Summary
+    const cumulativeGross = b1.compressedTokens + call2Compressed
+    const cumulativeSummary = b1.summaryTokens + call2Summary
+    const cumulativeNet = cumulativeGross - cumulativeSummary
+
+    // Headline shows ONLY Call 2's 2 ranges, not cumulative session totals
+    assert.match(
+        toast2.message,
+        new RegExp(
+            `^▣ DCP \\| compressed 2 ranges: -${formatTokenCount(call2Compressed, true)} → \\+${formatTokenCount(call2Summary, true)} \\(net -${formatTokenCount(call2Net, true)}\\) — Compression #2`,
+        ),
+    )
+    // Per-block lines appear directly under the batch total line
+    assert.match(
+        toast2.message,
+        new RegExp(
+            `This compression:\\n    -${formatTokenCount(call2Compressed, true)} removed → \\+${formatTokenCount(call2Summary, true)} summary = net -${formatTokenCount(call2Net, true)} \\(\\d+% reduction\\)\\n    b2 ${formatTokenCount(b2.compressedTokens, true)} → ${formatTokenCount(b2.summaryTokens, true)}\\n    b3 ${formatTokenCount(b3.compressedTokens, true)} → ${formatTokenCount(b3.summaryTokens, true)}\\n    4 messages, 2 tools \\| ${b2.durationMs}ms`,
+        ),
+    )
+    // Session block carries cumulative totals across b1, b2, b3 including all 3 compressed tools
+    assert.match(toast2.message, /3 compression blocks \| 6 messages compressed/)
+    assert.match(toast2.message, /3 tools pruned out of 5 cached/)
+    assert.match(
+        toast2.message,
+        new RegExp(
+            `Mixed reduction estimate: ~${formatTokenCount(cumulativeGross, true)} — ~${formatTokenCount(cumulativeSummary, true)} summaries = net ~${formatTokenCount(cumulativeNet, true)}`,
+        ),
+    )
+
+    // Verify /dcp context scales both Pruned and Compressed by calibration scale (1.5x), while /dcp stats stays unscaled
+    const scale = getTokenCalibrationScale(f.messages, state)
+    assert.equal(scale, 1.5)
+    const breakdown = analyzeContextTokens(state, f.messages)
+    const expectedScaledCompressed =
+        scaleTokenCount(b1.summaryTokens, scale) +
+        scaleTokenCount(b2.summaryTokens, scale) +
+        scaleTokenCount(b3.summaryTokens, scale)
+    const expectedScaledPruned = scaleTokenCount(cumulativeGross, scale)
+    assert.equal(breakdown.compressed, expectedScaledCompressed)
+    assert.equal(breakdown.prunedTokens, expectedScaledPruned)
+
+    const contextMsg = formatContextMessage(breakdown)
+    assert.match(
+        contextMsg,
+        new RegExp(
+            `Compressed:\\s+3 summaries in context \\(b1, b2, b3: ~${formatTokenCount(expectedScaledCompressed)} replacing 6 messages\\)`,
+        ),
+    )
+    assert.match(
+        contextMsg,
+        new RegExp(`Pruned:\\s+3 tools, 6 messages \\(~${formatTokenCount(expectedScaledPruned)}\\)`),
+    )
+
+    const statsReport = await buildStatsReport(state, f.logger, f.config, f.messages)
+    assert.equal(statsReport.sessionTokens, cumulativeGross)
+    assert.equal(statsReport.sessionSummaryTokens, cumulativeSummary)
+    assert.equal(statsReport.sessionTools, 3)
+
+    // Also verify exact b2+b3 session reproduction toast text and that prune toasts remain 5000ms
+    const reproToasts: Array<{ title?: string; message: string; duration?: number }> = []
+    const reproClient = {
+        tui: {
+            showToast: async (req: any) => {
+                reproToasts.push(req?.body ?? req)
+            },
+        },
+    }
+    state.prune.tools.set("call_4", 100)
+    await sendUnifiedNotification(
+        reproClient,
+        f.logger,
+        f.config,
+        state,
+        f.id,
+        ["call_4"],
+        state.toolParameters,
+        "completion",
+        {},
+        "/tmp",
+    )
+    assert.equal(reproToasts[0]?.duration, 5000)
+
+    // Exact reproduction of ses_e438c21c0ffeqzjtTHX3NYsnmN Call 2 (b1 active from Run #1; b2+b3 in Run #2)
+    const reproState = f.stateStore.get(f.id)!
+    reproState.currentTurn = 12
+    reproState.prune.tools.clear()
+    reproState.prune.toolArguments.clear()
+    reproState.toolParameters.clear()
+    for (let i = 1; i <= 71; i++) {
+        reproState.toolParameters.set(`t_${i}`, {
+            tool: "read",
+            parameters: {},
+            status: "completed",
+            turn: 1,
+            tokenCount: 100,
+        })
+    }
+    reproState.prune.messages.byMessageId.clear()
+    reproState.prune.messages.blocksById.clear()
+    reproState.prune.messages.activeBlockIds.clear()
+
+    const addReproBlock = (
+        blockId: number,
+        runId: number,
+        compressedTokens: number,
+        summaryTokens: number,
+        msgCount: number,
+        toolCount: number,
+        durationMs: number,
+    ) => {
+        const msgIds = Array.from({ length: msgCount }, (_, i) => `m_${blockId}_${i + 1}`)
+        const toolIds = Array.from({ length: toolCount }, (_, i) => `tool_${blockId}_${i + 1}`)
+        for (const mId of msgIds) {
+            reproState.prune.messages.byMessageId.set(mId, {
+                tokenCount: 100,
+                allBlockIds: [blockId],
+                activeBlockIds: [blockId],
+            })
+        }
+        reproState.prune.messages.blocksById.set(blockId, {
+            blockId,
+            runId,
+            active: true,
+            deactivatedByUser: false,
+            compressedTokens,
+            summaryTokens,
+            durationMs,
+            mode: "range",
+            topic: `topic_${blockId}`,
+            batchTopic: runId === 2 ? "Delegated Compress (2 ranges)" : `topic_${blockId}`,
+            startId: "m0001",
+            endId: "m0010",
+            anchorMessageId: msgIds[0]!,
+            compressMessageId: `c_${runId}`,
+            includedBlockIds: [],
+            consumedBlockIds: [],
+            parentBlockIds: [],
+            directMessageIds: msgIds,
+            directToolIds: toolIds,
+            effectiveMessageIds: msgIds,
+            effectiveToolIds: toolIds,
+            createdAt: blockId,
+            summary: `summary ${blockId}`,
+        })
+        reproState.prune.messages.activeBlockIds.add(blockId)
+    }
+
+    addReproBlock(1, 1, 20951, 857, 33, 25, 900)
+    addReproBlock(2, 2, 30474, 1018, 55, 28, 1200)
+    addReproBlock(3, 2, 10095, 671, 17, 8, 1200)
+    reproState.stats.totalPruneTokens = 20951 + 30474 + 10095
+    reproState.stats.pruneTokenCounter = 0
+    reproState.prune.pendingToolTokens = 0
+
+    reproToasts.length = 0
+    await sendCompressNotification(
+        reproClient,
+        f.logger,
+        f.config,
+        reproState,
+        f.id,
+        [
+            { blockId: 2, runId: 2, summary: "s2", summaryTokens: 1018 },
+            { blockId: 3, runId: 2, summary: "s3", summaryTokens: 671 },
+        ],
+        "Delegated Compress (2 ranges)",
+        [],
+        {},
+    )
+    assert.equal(reproToasts.length, 1)
+    assert.equal(reproToasts[0]!.duration, 12000)
+    assert.equal(
+        reproToasts[0]!.message,
+        [
+            "▣ DCP | compressed 2 ranges: -40.6K → +1.7K (net -38.9K) — Compression #2",
+            "",
+            "  This compression:",
+            "    -40.6K removed → +1.7K summary = net -38.9K (96% reduction)",
+            "    b2 30.5K → 1K",
+            "    b3 10.1K → 671",
+            "    72 messages, 36 tools | 1.2s",
+            "",
+            "  Session (turn 12):",
+            "    3 compression blocks | 105 messages compressed",
+            "    61 tools pruned out of 71 cached",
+            "    Mixed reduction estimate: ~61.5K — ~2.5K summaries = net ~59K",
+        ].join("\n"),
+    )
 })

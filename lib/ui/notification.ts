@@ -10,7 +10,8 @@ import {
 } from "./utils"
 import { ToolParameterEntry } from "../state"
 import { PluginConfig } from "../config"
-import { getActiveSummaryTokenUsage } from "../state/utils"
+
+export const COMPRESS_TOAST_DURATION_MS = 12000
 
 export type PruneReason = "completion" | "noise" | "extraction"
 export const PRUNE_REASON_LABELS: Record<PruneReason, string> = {
@@ -178,18 +179,6 @@ function getCompressionLabel(entries: CompressionNotificationEntry[]): string {
     return `Compression #${runId}`
 }
 
-function formatCompressionMetrics(removedTokens: number, summaryTokens: number): string {
-    const metrics = [
-        removedTokens < 0
-            ? `+${formatTokenCount(-removedTokens, true)} payload growth`
-            : `-${formatTokenCount(removedTokens, true)} removed`,
-    ]
-    if (summaryTokens > 0) {
-        metrics.push(`+${formatTokenCount(summaryTokens, true)} summary`)
-    }
-    return metrics.join(", ")
-}
-
 export async function sendCompressNotification(
     client: any,
     logger: Logger,
@@ -262,27 +251,45 @@ export async function sendCompressNotification(
               "(unknown topic)")
             : "(unknown topic)")
 
-    const totalActiveSummaryTkns = getActiveSummaryTokenUsage(state)
-    const totalGross =
-        state.stats.totalPruneTokens + state.stats.pruneTokenCounter - state.prune.pendingToolTokens
-    const notificationHeader = `▣ DCP | ${formatCompressionMetrics(totalGross, totalActiveSummaryTkns)} (estimated mixed reduction)`
+    const netTokens = Math.max(0, compressedTokens - summaryTokens)
+    const reductionPct = compressedTokens > 0 ? Math.round((netTokens / compressedTokens) * 100) : 0
+    const rangeLabel = `${entries.length} range${entries.length === 1 ? "" : "s"}`
+    const notificationHeader = `▣ DCP | compressed ${rangeLabel}: -${formatTokenCount(compressedTokens, true)} → +${formatTokenCount(summaryTokens, true)} (net -${formatTokenCount(netTokens, true)})`
+
+    const perBlockLines =
+        entries.length > 1
+            ? entries
+                  .map((entry) => {
+                      const block = state.prune.messages.blocksById.get(entry.blockId)
+                      const blockCompressed = block?.compressedTokens ?? 0
+                      return `    b${entry.blockId} ${formatTokenCount(blockCompressed, true)} → ${formatTokenCount(entry.summaryTokens, true)}`
+                  })
+                  .join("\n")
+            : ""
 
     const sessionStats = getSessionStatsSnapshot(state)
 
-    const totalDurationMs = entries.reduce((total, entry) => {
-        const block = state.prune.messages.blocksById.get(entry.blockId)
-        return total + (block?.durationMs ?? 0)
-    }, 0)
+    const uniqueDurations = new Set(
+        entries.map((entry) => state.prune.messages.blocksById.get(entry.blockId)?.durationMs ?? 0),
+    )
+    const singleRun = new Set(entries.map((entry) => entry.runId)).size <= 1
+    const totalDurationMs =
+        singleRun && uniqueDurations.size === 1
+            ? ([...uniqueDurations][0] ?? 0)
+            : entries.reduce((total, entry) => {
+                  const block = state.prune.messages.blocksById.get(entry.blockId)
+                  return total + (block?.durationMs ?? 0)
+              }, 0)
     const durationStr =
         totalDurationMs >= 1000 ? `${(totalDurationMs / 1000).toFixed(1)}s` : `${totalDurationMs}ms`
-
-    const netTokens = Math.max(0, compressedTokens - summaryTokens)
-    const reductionPct = compressedTokens > 0 ? Math.round((netTokens / compressedTokens) * 100) : 0
 
     if (config.pruneNotification === "minimal") {
         message = `${notificationHeader} — ${compressionLabel}`
         message += `\n\n  This compression:`
         message += `\n    -${formatTokenCount(compressedTokens, true)} removed → +${formatTokenCount(summaryTokens, true)} summary = net -${formatTokenCount(netTokens, true)} (${reductionPct}% reduction)`
+        if (perBlockLines) {
+            message += `\n${perBlockLines}`
+        }
         message += `\n    ${newlyCompressedMessageIds.length} messages`
         if (newlyCompressedToolIds.length > 0) {
             message += `, ${newlyCompressedToolIds.length} tools`
@@ -308,6 +315,9 @@ export async function sendCompressNotification(
         message += `\n▣ ${compressionLabel} — "${topic}"`
         message += `\n\n  This compression:`
         message += `\n    -${formatTokenCount(compressedTokens, true)} removed → +${formatTokenCount(summaryTokens, true)} summary = net -${formatTokenCount(netTokens, true)} (${reductionPct}% reduction)`
+        if (perBlockLines) {
+            message += `\n${perBlockLines}`
+        }
         message += `\n    ${newlyCompressedMessageIds.length} messages`
         if (newlyCompressedToolIds.length > 0) {
             message += `, ${newlyCompressedToolIds.length} tools`
@@ -338,7 +348,7 @@ export async function sendCompressNotification(
                 title: "DCP: Compress Notification",
                 message: toastMessage,
                 variant: "info",
-                duration: 5000,
+                duration: COMPRESS_TOAST_DURATION_MS,
             },
         })
         return true
