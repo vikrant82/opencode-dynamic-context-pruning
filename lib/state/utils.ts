@@ -304,6 +304,7 @@ export function getActiveSummaryTokenUsage(state: SessionState): number {
  * estimates. Callers serialize access to this session; no persistence or I/O.
  */
 export function resetOnCompaction(state: SessionState): void {
+    state.inFlightCompress = undefined
     // The pending counter survives compaction; its signed contribution does too.
     state.prune.pendingDefaultToolIds.clear()
     state.prune.pendingArgumentToolIds.clear()
@@ -320,6 +321,7 @@ export function resetOnCompaction(state: SessionState): void {
     state.prune.explicitToolArguments = new Set<string>()
     state.prune.notifiedToolIds = new Set<string>()
     state.prune.notifiedArgumentIds = new Set<string>()
+    state.prune.strippedReminderCallIds = new Set<string>()
     state.prune.batches = []
     state.prune.preview = null
     state.messageIds = {

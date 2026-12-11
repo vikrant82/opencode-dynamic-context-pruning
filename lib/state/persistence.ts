@@ -46,6 +46,7 @@ export interface PersistedPrune {
     explicitToolArguments?: string[]
     notifiedToolIds?: string[]
     notifiedArgumentIds?: string[]
+    strippedReminderCallIds?: string[]
     batches?: ManualPruneBatch[]
     preview?: PrunePreview | null
 }
@@ -137,6 +138,7 @@ export async function saveSessionState(
                 explicitToolArguments: Array.from(sessionState.prune.explicitToolArguments),
                 notifiedToolIds: Array.from(sessionState.prune.notifiedToolIds),
                 notifiedArgumentIds: Array.from(sessionState.prune.notifiedArgumentIds),
+                strippedReminderCallIds: Array.from(sessionState.prune.strippedReminderCallIds),
                 batches: sessionState.prune.batches,
                 preview: sessionState.prune.preview,
             },
@@ -239,6 +241,7 @@ function normalizeComponentState(state: PersistedSessionState): void {
     state.prune.notifiedArgumentIds = validIds(state.prune.notifiedArgumentIds).filter((id) =>
         Object.hasOwn(state.prune.toolArguments!, id),
     )
+    state.prune.strippedReminderCallIds = validIds(state.prune.strippedReminderCallIds)
     const pendingValid = versioned && isFiniteEstimate(state.prune.pendingToolTokens)
     state.prune.pendingToolTokens = pendingValid ? state.prune.pendingToolTokens : 0
     state.prune.pendingDefaultToolIds = pendingValid
@@ -260,8 +263,20 @@ function normalizeComponentState(state: PersistedSessionState): void {
                       defaultEstTokens,
                       argumentEstTokens,
                       accountingVersion,
+                      reasoningCount,
+                      reasoningTokens,
                       ...base
                   } = batch
+                  const sanitizedReasoning = {
+                      ...(typeof reasoningCount === "number" &&
+                      Number.isInteger(reasoningCount) &&
+                      reasoningCount >= 0
+                          ? { reasoningCount }
+                          : {}),
+                      ...(isFiniteEstimate(reasoningTokens) && reasoningTokens >= 0
+                          ? { reasoningTokens }
+                          : {}),
+                  }
                   const idsValid =
                       argumentToolIds === undefined ||
                       (Array.isArray(argumentToolIds) &&
@@ -272,9 +287,10 @@ function normalizeComponentState(state: PersistedSessionState): void {
                       (defaultEstTokens !== undefined && !isFiniteEstimate(defaultEstTokens)) ||
                       (argumentEstTokens !== undefined && !isFiniteEstimate(argumentEstTokens))
                   )
-                      return base
+                      return { ...base, ...sanitizedReasoning }
                   return {
                       ...base,
+                      ...sanitizedReasoning,
                       accountingVersion,
                       ...(argumentToolIds === undefined ? {} : { argumentToolIds }),
                       ...(defaultEstTokens === undefined ? {} : { defaultEstTokens }),

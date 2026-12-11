@@ -7,6 +7,8 @@ import { Logger } from "../lib/logger"
 export function buildPruneConfig(overrides?: {
     protectedTools?: string[]
     protectedSkills?: string[]
+    protectedFilePatterns?: string[]
+    ignoreInstructionPatterns?: string[]
 }): PluginConfig {
     return {
         prune: {
@@ -25,6 +27,7 @@ export function buildPruneConfig(overrides?: {
         delegatedCompress: {
             enabled: false,
             permission: "ask",
+            llmTopics: true,
             showCompression: false,
             summaryBudget: 0,
             concurrency: 3,
@@ -50,7 +53,8 @@ export function buildPruneConfig(overrides?: {
             enabled: false,
             turns: 4,
         },
-        protectedFilePatterns: [],
+        protectedFilePatterns: overrides?.protectedFilePatterns ?? [],
+        ignoreInstructionPatterns: overrides?.ignoreInstructionPatterns ?? [],
     }
 }
 

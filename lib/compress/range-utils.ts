@@ -171,8 +171,10 @@ export function appendMissingBlockSummaries(
     }
 }
 
-function restoreSummary(summary: string): string {
-    const headerMatch = summary.match(/^\s*\[Compressed conversation(?: section)?(?: b\d+)?\]/i)
+export function restoreSummary(summary: string): string {
+    const headerMatch = summary.match(
+        /^\s*\[Compressed conversation(?: section)?(?: b\d+| \(b\d+(?: — [^\r\n\]]*)?\))?\](?: \(b\d+(?: — [^\r\n]*)?\))?(?=\r?\n|$)/i,
+    )
     if (!headerMatch) {
         return summary
     }

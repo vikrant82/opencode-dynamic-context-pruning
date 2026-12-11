@@ -5,12 +5,19 @@ import type { ToolPruneEffects } from "../lib/state/types"
 import {
     applyToolPruneEffects,
     estimateToolPruneDelta,
+    formatPrunedPatchContentArg,
+    isFileMutationStubToolName,
+    isPrunedPatchContentArg,
+    stubPatchContent,
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
     PRUNED_QUESTION_INPUT_REPLACEMENT,
     PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
 } from "../lib/messages/tool-pruning"
-import { countTokens } from "../lib/token-utils"
-import { prune } from "../lib/messages/prune"
+import { getFilePathsFromParameters } from "../lib/protected-patterns"
+import { analyzeContextTokens } from "../lib/commands/context"
+import { countTokens, isPartMutatedOrCompacted } from "../lib/token-utils"
+import { prune, pruneToolPayloads } from "../lib/messages/prune"
+import { appendReminderToToolPart, DCP_REMINDER_MARKER } from "../lib/messages/utils"
 import { takeUnnotifiedPrunedToolIds } from "../lib/state/utils"
 import { buildState, buildPruneConfig, testLogger } from "./prune-helpers"
 
@@ -212,4 +219,167 @@ test("argument-only outbound upgrades notify once without replay accounting", ()
     assert.equal(state.stats.totalPruneTokens, 0)
     assert.equal(state.stats.pruneTokenCounter, 0)
     assert.deepEqual(source.state.input, { input: "keep" })
+})
+
+test("applied reminder marks strip only the DCP suffix unless output pruning replaces the whole result", () => {
+    const state = buildState(10)
+    const reminder =
+        "DCP context opportunity (prompt: 120 tokens):\nPrunable tool outputs: ~10 tokens.\n" +
+        "Subagent context is near budget (120/100 tokens): call dcp_prune NOW as your next tool call using explicit --tools from above (do NOT pass --dry-run, and do NOT run another heavy tool first). Do not call dcp_prune again on later turns or resumes unless a new DCP reminder appears."
+    const original = "Useful tool output that must remain."
+    const part = {
+        type: "tool",
+        id: "part-reminder",
+        callID: "call-reminder",
+        tool: "read",
+        state: { status: "completed", input: {}, output: original },
+    } as any
+    assert.equal(appendReminderToToolPart(part, reminder), true)
+    assert.equal(part.state.output.includes(DCP_REMINDER_MARKER), true)
+    state.prune.strippedReminderCallIds.add("call-reminder")
+    const messages = [{ info: { id: "assistant-reminder", role: "assistant" }, parts: [part] }] as any
+    pruneToolPayloads(state, messages, buildPruneConfig())
+    assert.equal(part.state.output, original)
+
+    const replaced = {
+        ...part,
+        callID: "call-fully-pruned",
+        state: { ...part.state, output: `${original}\n\n${DCP_REMINDER_MARKER}${reminder}` },
+    }
+    state.prune.strippedReminderCallIds.add("call-fully-pruned")
+    state.prune.tools.set("call-fully-pruned", 50)
+    pruneToolPayloads(state, [{ info: { id: "assistant-replaced", role: "assistant" }, parts: [replaced] } as any], buildPruneConfig())
+    assert.equal(replaced.state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+})
+
+test("patch and apply_patch stub bulky hunks while preserving file headers, paths, default output pruning, and idempotency", () => {
+    assert.equal(isFileMutationStubToolName("patch"), true)
+    assert.equal(isFileMutationStubToolName("apply_patch"), true)
+    assert.equal(isFileMutationStubToolName("write"), true)
+    assert.equal(isFileMutationStubToolName("edit"), true)
+    assert.equal(isFileMutationStubToolName("bash"), false)
+
+    const patchBody = [
+        "*** Begin Patch",
+        "*** Update File: src/old-name.ts",
+        "*** Move to: src/new-name.ts",
+        "@@",
+        "-const legacy = " + "'x'".repeat(120),
+        "+const modern = " + "'y'".repeat(120),
+        "*** Add File: src/added.ts",
+        "+export const created = true",
+        "*** Delete File: src/obsolete.ts",
+        "*** End Patch",
+    ].join("\n")
+    const expectedStub = [
+        "*** Update File: src/old-name.ts",
+        "*** Move to: src/new-name.ts",
+        "*** Add File: src/added.ts",
+        "*** Delete File: src/obsolete.ts",
+        formatPrunedPatchContentArg(patchBody.length),
+    ].join("\n")
+
+    assert.equal(stubPatchContent(patchBody), expectedStub)
+    assert.equal(stubPatchContent(expectedStub), expectedStub)
+    assert.equal(isPrunedPatchContentArg(expectedStub), true)
+    assert.equal(isPrunedPatchContentArg(formatPrunedPatchContentArg(500)), true)
+    assert.equal(isPrunedPatchContentArg("arbitrary prefix\n[pruned patch content: 500 chars]"), false)
+
+    // Short (<= 160 chars) and header-heavy patches (where stub >= original length) never grow
+    const shortPatch = "*** Update File: src/a.ts\n@@\n-a\n+b\n"
+    assert.ok(shortPatch.length <= 160)
+    assert.equal(stubPatchContent(shortPatch), shortPatch)
+    const headerHeavyPatch = [
+        "*** Update File: src/path/one/very-long-filename.ts",
+        "*** Update File: src/path/two/very-long-filename.ts",
+        "*** Update File: src/path/three/very-long-filename.ts",
+        "@@",
+        "-a",
+        "+b",
+    ].join("\n")
+    assert.ok(headerHeavyPatch.length > 160)
+    assert.equal(stubPatchContent(headerHeavyPatch), headerHeavyPatch)
+
+    for (const toolName of ["patch", "apply_patch"] as const) {
+        const key = toolName === "patch" ? "patchText" : "patch"
+        const source = part({ [key]: patchBody, extraNote: "drop on args prune" }, toolName)
+        ;(source.state as any).output = "Applied patch cleanly " + "ok ".repeat(40)
+
+        // Default completed pruning still prunes patch output without explicitDefault (not in protectedTool)
+        const defaultOnly = structuredClone(source)
+        applyToolPruneEffects(defaultOnly, defaults)
+        assert.equal((defaultOnly.state as any).output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+        assert.deepEqual(defaultOnly.state.input, source.state.input)
+
+        // Argument pruning stubs patch hunks, preserves headers, drops extraneous keys, and preserves file-path extraction
+        const argsPruned = structuredClone(source)
+        applyToolPruneEffects(argsPruned, { ...none, argumentsPruned: true })
+        assert.deepEqual(argsPruned.state.input, { [key]: expectedStub })
+        assert.deepEqual(getFilePathsFromParameters(toolName, argsPruned.state.input), [
+            "src/old-name.ts",
+            "src/new-name.ts",
+            "src/added.ts",
+            "src/obsolete.ts",
+        ])
+
+        // Error default scrub stubs patch content and replaces extraneous string fields
+        const errored = part(
+            { [key]: patchBody, extraNote: "scrubbed on error" },
+            toolName,
+            "error",
+        )
+        applyToolPruneEffects(errored, defaults)
+        assert.deepEqual(errored.state.input, {
+            [key]: expectedStub,
+            extraNote: PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
+        })
+    }
+})
+
+test("context token accounting keeps retained patch headers as active input and omits headerless patch stubs", () => {
+    const withHeadersBody = "*** Update File: src/kept.ts\n@@\n+" + "line\n".repeat(80)
+    const headerlessBody = "@@\n+" + "raw_hunk_without_file_header\n".repeat(20)
+
+    const stateWithHeaders = buildState(5)
+    const partWithHeaders = part({ patchText: withHeadersBody }, "patch")
+    partWithHeaders.callID = "call_patch_headers"
+    stateWithHeaders.prune.tools.set("call_patch_headers", 50)
+    stateWithHeaders.prune.toolArguments.set("call_patch_headers", 100)
+    const breakdownWithHeaders = analyzeContextTokens(stateWithHeaders, [
+        {
+            info: { id: "m1", sessionID: "s", role: "assistant", time: { created: 1 } },
+            parts: [partWithHeaders],
+        } as any,
+    ])
+    assert.equal(breakdownWithHeaders.toolsInContextCount, 1)
+    const patchSummary = breakdownWithHeaders.topTools.find((t) => t.tool === "patch")
+    assert.equal(
+        patchSummary?.inputTokens,
+        countTokens(JSON.stringify({ patchText: "*** Update File: src/kept.ts" })),
+    )
+
+    const stateHeaderless = buildState(5)
+    const partHeaderless = part({ patchText: headerlessBody }, "apply_patch")
+    partHeaderless.callID = "call_patch_headerless"
+    stateHeaderless.prune.tools.set("call_patch_headerless", 50)
+    stateHeaderless.prune.toolArguments.set("call_patch_headerless", 100)
+    const breakdownHeaderless = analyzeContextTokens(stateHeaderless, [
+        {
+            info: { id: "m1", sessionID: "s", role: "assistant", time: { created: 1 } },
+            parts: [partHeaderless],
+        } as any,
+    ])
+    assert.equal(breakdownHeaderless.toolsInContextCount, 0)
+    assert.equal(
+        breakdownHeaderless.topTools.some((t) => t.tool === "apply_patch"),
+        false,
+    )
+
+    // isPartMutatedOrCompacted detects both header-preserving and standalone stubPatchContent parts
+    const rawPatchPart = part({ patchText: withHeadersBody }, "patch")
+    assert.equal(isPartMutatedOrCompacted(rawPatchPart), false)
+    const stubbedHeaderPart = part({ patchText: stubPatchContent(withHeadersBody) }, "patch")
+    assert.equal(isPartMutatedOrCompacted(stubbedHeaderPart), true)
+    const stubbedHeaderlessPart = part({ patch: stubPatchContent(headerlessBody) }, "apply_patch")
+    assert.equal(isPartMutatedOrCompacted(stubbedHeaderlessPart), true)
 })

@@ -11,12 +11,17 @@ import {
 } from "../lib/state"
 import { resetOnCompaction } from "../lib/state/utils"
 import { prune, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../lib/messages/prune"
-import { stripDcpToolReminders } from "../lib/messages/utils"
+import {
+    appendReminderToToolPart,
+    DCP_REMINDER_MARKER,
+    stripDcpToolReminders,
+} from "../lib/messages/utils"
 import { buildPruneConfig, testLogger } from "./prune-helpers"
 import { countTokens } from "../lib/token-utils"
 import { register } from "node:module"
 import { createChatMessageTransformHandler, createToolExecuteAfterHandler } from "../lib/hooks"
-import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
+import { appendUnifiedDcpNudge } from "../lib/unified-nudge"
+import { handlePruneCommand, handleUnpruneCommand, parsePruneArgs } from "../lib/commands/prune"
 import { handleStatsCommand } from "../lib/commands/stats"
 import { fakeClient } from "./prune-helpers"
 
@@ -32,7 +37,8 @@ export async function load(url, context, next) {
     return next(url, context)
 }`)}`,
 )
-const { validateConfigTypes, getInvalidConfigKeys } = await import("../lib/config")
+const { validateConfigTypes, getInvalidConfigKeys, resolveSubagentPruneConfig } =
+    await import("../lib/config")
 
 let sequence = 0
 function fixture() {
@@ -134,6 +140,82 @@ function fixture() {
         set messages(v) {
             messages = v
         },
+    }
+}
+
+function buildRowScopedMessages(sessionID: string): WithParts[] {
+    const messages: WithParts[] = []
+    for (let row = 1; row <= 5; row++) {
+        messages.push({
+            info: {
+                id: `u${row}`,
+                sessionID,
+                role: "user",
+                time: { created: row * 10 },
+            },
+            parts: [
+                { type: "text", id: `ut${row}`, text: `Question for row ${row}` },
+                ...(row === 2
+                    ? [{ type: "text", id: "peer_row2", text: "[Peer message · pair row2]\nPeer findings" }]
+                    : []),
+            ],
+        } as any)
+        messages.push({
+            info: {
+                id: `a${row}`,
+                sessionID,
+                role: "assistant",
+                time: { created: row * 10 + 1 },
+            },
+            parts: [
+                { type: "step-start", id: `step${row}` },
+                { type: "reasoning", id: `r${row}`, text: `Reasoning for row ${row}` },
+                {
+                    type: "tool",
+                    id: `p${row}`,
+                    callID: `c${row}`,
+                    tool: row === 2 ? "shell" : "grep",
+                    state: {
+                        status: "completed",
+                        input: { command: `inspect row ${row}` },
+                        output: `output for row ${row} `.repeat(100),
+                        time: { start: row * 10 + 2, end: row * 10 + 3 },
+                    },
+                },
+                { type: "step-finish", id: `finish${row}`, tokens: { reasoning: 20 } },
+            ],
+        } as any)
+    }
+    messages.push({
+        info: { id: "u6", sessionID, role: "user", time: { created: 61 } },
+        parts: [{ type: "text", id: "ut6", text: "Continue after the final listed turn" }],
+    } as any)
+    messages.push({
+        info: { id: "a6", sessionID, role: "assistant", time: { created: 62 } },
+        parts: [{ type: "step-start", id: "step6" }],
+    } as any)
+    return messages
+}
+
+function attachMockListing(state: ReturnType<typeof createSessionState>, compaction: number): void {
+    state.delegatedCompressListing = {
+        id: "listing_test",
+        createdAt: Date.now(),
+        compaction,
+        rows: [1, 2, 3, 4].map((row) => ({
+            row,
+            title: `Row ${row}`,
+            messageIds: [`u${row}`, `a${row}`],
+            startMessageId: `u${row}`,
+            endMessageId: `a${row}`,
+            messageCount: 2,
+            turnCount: 1,
+            remainingTokens: 1000,
+            lastActiveTurnsAgo: 5 - row,
+            topTools: [],
+            topFiles: [],
+            fingerprints: {},
+        })),
     }
 }
 
@@ -347,11 +429,28 @@ test("agent output skip without arguments rejects no-op tools but can select rea
     assert.deepEqual(state.prune.batches, [])
     assert.equal(state.stats.totalPruneTokens, 0)
     await f.tool.execute({ args: "--tools * --skip-tool-outputs --reasoning" }, f.toolCtx)
+    const reasoningBatch = f.stateStore.get(f.id).prune.batches.at(-1) as any
     assert.deepEqual([...state.prune.reasoning.keys()], ["reason1"])
     assert.equal(state.prune.tools.size, 0)
     assert.equal(state.prune.toolArguments.size, 0)
-    assert.deepEqual(state.prune.batches, [])
+    assert.equal(state.prune.batches.length, 1)
+    assert.deepEqual(reasoningBatch.toolIds, [])
+    assert.equal(reasoningBatch.reasoningCount, 1)
+    assert.ok(reasoningBatch.reasoningTokens > 0)
     assert.equal(state.stats.totalPruneTokens, 0)
+    const unpruneNotice: string[] = []
+    await handleUnpruneCommand({
+        client: fakeClient(unpruneNotice),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: [],
+    })
+    assert.match(unpruneNotice.join("\n"), /No manual prunes to revert/)
+    assert.equal(state.prune.batches.length, 1)
+    assert.equal(state.prune.reasoning.has("reason1"), true)
 })
 
 test("agent parser rejects the unapproved positive output flag", async () => {
@@ -468,6 +567,7 @@ test("agent arguments-only approval rejects changed retained output rather than 
 
 test("agent approval and commit counts omit skipped tasks and preserve frozen ordinary IDs", async () => {
     const f = fixture()
+    ;(f.messages[1].parts[2] as any).tool = "webfetch"
     f.messages[1].parts.push({
         type: "tool",
         id: "worker-part",
@@ -498,7 +598,7 @@ test("agent approval and commit counts omit skipped tasks and preserve frozen or
     const state = f.stateStore.get(f.id)
     assert.deepEqual(
         approval.metadata.selection.map(({ tool, count }: any) => [tool, count]),
-        [["read", 1]],
+        [["webfetch", 1]],
     )
     assert.equal(approval.metadata.savings, state.prune.batches[0].estTokens)
     assert.deepEqual(state.prune.batches[0].toolIds, ["call1"])
@@ -512,6 +612,7 @@ test("agent approval and commit counts omit skipped tasks and preserve frozen or
 
 test("aborted argument-only approval commits no component marks", async () => {
     const f = fixture()
+    ;(f.messages[1].parts[2] as any).tool = "webfetch"
     const controller = new AbortController()
     await assert.rejects(
         f.tool.execute(
@@ -562,7 +663,7 @@ test("agent rank preserves original output weights for flagged pruning and argum
         ...structuredClone(f.messages[1].parts[2] as any),
         id: "output-heavy-part",
         callID: "output-heavy",
-        tool: "bash",
+        tool: "webfetch",
         state: {
             status: "completed",
             input: { flag: true },
@@ -574,7 +675,7 @@ test("agent rank preserves original output weights for flagged pruning and argum
     const expected =
         countTokens('{"flag":true} ' + "other output ".repeat(1000)) -
         countTokens("{} " + PRUNED_TOOL_OUTPUT_REPLACEMENT)
-    assert.match(preview, new RegExp(`1 bash \\| 1 \\| ${expected}(?:\\n|$)`))
+    assert.match(preview, new RegExp(`1 webfetch \\| 1 \\| ${expected}(?:\\n|$)`))
     await f.tool.execute({ args: "--top-1 --tool-arguments" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
     assert.deepEqual([...state.prune.tools.keys()], ["output-heavy"])
@@ -611,6 +712,7 @@ test("agent default preview rows exclude retained large arguments", async () => 
 test("agent all requires explicit argument opt-in and records signed component totals", async () => {
     const f = fixture()
     const source = f.messages[1].parts[2] as any
+    source.tool = "webfetch"
     source.state.output = "small"
     const input = JSON.stringify(source.state.input)
     const expectedDefault =
@@ -652,6 +754,7 @@ test("agent argument dry-run leaves both component ledgers and counters untouche
 
 test("agent argument changes during approval fail closed without partial component marks", async () => {
     const f = fixture()
+    ;(f.messages[1].parts[2] as any).tool = "webfetch"
     await assert.rejects(
         f.tool.execute(
             { args: "--tool-arguments" },
@@ -673,11 +776,12 @@ test("agent argument changes during approval fail closed without partial compone
 
 test("agent argument upgrade records only newly owned arguments and remains idempotent", async () => {
     const f = fixture()
+    ;(f.messages[1].parts[2] as any).tool = "webfetch"
     await f.tool.execute({ args: "all" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
     const defaultTotal = state.stats.totalPruneTokens
     assert.equal(state.prune.toolArguments.size, 0)
-    await f.tool.execute({ args: "--tools read --tool-arguments" }, f.toolCtx)
+    await f.tool.execute({ args: "--tools webfetch --tool-arguments" }, f.toolCtx)
     assert.deepEqual(state.prune.batches[1].toolIds, [])
     assert.deepEqual(state.prune.batches[1].argumentToolIds, ["call1"])
     assert.equal(state.prune.batches[1].defaultEstTokens, 0)
@@ -689,7 +793,7 @@ test("agent argument upgrade records only newly owned arguments and remains idem
     assert.deepEqual(outboundTool.state.input, {})
     assert.deepEqual((f.messages[1].parts[2] as any).state.input, { giant: "input ".repeat(5000) })
     await assert.rejects(
-        f.tool.execute({ args: "--tools read --tool-arguments" }, f.toolCtx),
+        f.tool.execute({ args: "--tools webfetch --tool-arguments" }, f.toolCtx),
         /No meaningful/,
     )
     assert.equal(state.prune.batches.length, 2)
@@ -957,12 +1061,15 @@ test("config prune.permission allow mutates state with host allow while calling 
     assert.equal(asks[0].permission, "dcp_prune")
     assert.equal(f.stateStore.get(f.id).prune.tools.has("call1"), true)
 
-    // Subagent rejection still enforced in allow mode
+    // Subagent prune-only execution succeeds in allow mode and persists pruned tool state
     const subF = fixture()
     subF.config.prune.permission = "allow"
     ;(subF.hostPermissions.global as any).dcp_prune = "allow"
     subF.client.session.get = async () => ({ data: { parentID: "parent" } }) as any
-    await assert.rejects(subF.tool.execute({ args: "" }, subF.toolCtx), /subagent pruning disabled/)
+    const subResult = await subF.tool.execute({ args: "" }, subF.toolCtx)
+    assert.match(subResult, /Pruned 1 tool outputs/)
+    assert.equal(subF.stateStore.get(subF.id).isSubAgent, true)
+    assert.equal(subF.stateStore.get(subF.id).prune.tools.has("call1"), true)
 
     // Frozen target hash drift during toolCtx.ask still aborts commit in allow mode
     const driftF = fixture()
@@ -1080,7 +1187,10 @@ test("config prune.permission allow respects explicit ask and deny overrides and
         hostPermissions: nudgeAllowF.hostPermissions,
     })
     assert.match(allowTool.description, /Configured prune permission: allow\./)
-    assert.match(allowTool.description, /Follow the dcp-pruning skill\./)
+    assert.match(allowTool.description, /Primary follows dcp-pruning/)
+    assert.match(allowTool.description, /subagents act on reminders \(no dcp-pruning\/--dry-run\)/)
+    assert.match(allowTool.description, /Prune shell,grep first; keep active read\/serena_find_symbol/)
+    assert.ok(allowTool.description.length <= 800, `dcp_prune description too long: ${allowTool.description.length}`)
     assert.doesNotMatch(allowTool.description, /not compress|manual compression|<compress triggered manually>/)
     await nudgeAllowF.tool.execute({ args: "--dry-run" }, nudgeAllowF.toolCtx)
     const outboundAllow = structuredClone(nudgeAllowF.messages)
@@ -1421,6 +1531,7 @@ test("outbound hook suppresses nudges for effective session allow", async () => 
 test("error savings count only replaced string inputs and preserve error text", async () => {
     const f = fixture()
     const part = f.messages[1].parts[2] as any
+    part.tool = "webfetch"
     part.state = {
         status: "error",
         input: { a: "errorinput ".repeat(200), keep: 42 },
@@ -1447,7 +1558,7 @@ test("reported invalid latest totals fall back to last valid report", () => {
     assert.equal(reportedPrompt(createSessionState(), f.messages)?.tokens, 140)
 })
 
-test("subagents cannot preview or execute pruning or receive nudges", async () => {
+test("subagents can preview and execute dcp_prune while legacy appendPruneNudge remains primary-only", async () => {
     const f = fixture()
     await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
@@ -1459,14 +1570,15 @@ test("subagents cannot preview or execute pruning or receive nudges", async () =
             asks += 1
         },
     }
-    await assert.rejects(f.tool.execute({ args: "--dry-run" }, subagentToolCtx), /subagent/)
-    await assert.rejects(f.tool.execute({ args: "" }, subagentToolCtx), /subagent/)
+    const preview = await f.tool.execute({ args: "--dry-run" }, subagentToolCtx)
+    assert.match(preview, /DCP prune opportunity \(dry-run\)/)
+    const applied = await f.tool.execute({ args: "" }, subagentToolCtx)
+    assert.match(applied, /Pruned 1 tool outputs/)
+    assert.equal(asks, 1)
+    assert.equal(state.prune.tools.has("call1"), true)
     const outbound = structuredClone(f.messages)
     await appendPruneNudge(state, f.config, f.logger, f.hostPermissions, outbound)
     assert.equal(outbound.length, 4)
-    assert.equal(asks, 0)
-    assert.equal(state.prune.tools.size, 0)
-    assert.equal(state.pruneEpisode, undefined)
 })
 
 test("tool.execute.after appends opportunity inside completed tool result, skips errored tool parts without consuming episode, and context transform preserves persisted output without delivering nudges", async () => {
@@ -1492,7 +1604,7 @@ test("tool.execute.after appends opportunity inside completed tool result, skips
     // 1. Context transform alone does not deliver a reminder
     const preAfter = { messages: structuredClone(f.messages) }
     await transformHandler({}, preAfter)
-    assert.doesNotMatch((preAfter.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
+    assert.doesNotMatch((preAfter.messages[1].parts[2] as any).state.output, /DCP context opportunity/)
 
     // 2. An errored tool part in session messages is ignored by tool.execute.after without consuming the episode
     f.messages[3].parts.push({
@@ -1515,14 +1627,14 @@ test("tool.execute.after appends opportunity inside completed tool result, skips
     // 3. Completed tool call receives the reminder in output.output
     const completedOut = { output: "output ".repeat(200) }
     await afterHandler({ tool: "read", sessionID: f.id, callID: "call1" }, completedOut)
-    assert.match(completedOut.output, /DCP prune opportunity/)
+    assert.match(completedOut.output, /DCP context opportunity \(prompt: 140 tokens(?:; session: [^)]+)?\)/)
     ;(f.messages[1].parts[2] as any).state.output = completedOut.output
 
     // 4. Subsequent context transforms preserve the persisted reminder in call1
     const postAfter = { messages: structuredClone(f.messages) }
     await transformHandler({}, postAfter)
     assert.equal(postAfter.messages.length, 4)
-    assert.match((postAfter.messages[1].parts[2] as any).state.output, /DCP prune opportunity/)
+    assert.match((postAfter.messages[1].parts[2] as any).state.output, /DCP context opportunity/)
     assert.equal(f.stateStore.get(f.id).prune.tools.size, 0)
 })
 
@@ -1767,7 +1879,7 @@ test("built-in dcp-pruning skill load is protected under all, --tools *, --tools
     await fIdx.tool.execute({ args: "--tools skill --indexes 1 --tool-arguments" }, fIdx.toolCtx)
     const stateIdx = fIdx.stateStore.get(fIdx.id)
     assert.deepEqual([...stateIdx.prune.tools.keys()], ["call_other_skill"])
-    assert.deepEqual([...stateIdx.prune.toolArguments.keys()], ["call_other_skill"])
+    assert.deepEqual([...stateIdx.prune.toolArguments.keys()], [])
 
     // Unprune and verify slash /dcp prune --indexes 1 also keeps dcp-pruning protected
     const sentIdx: string[] = []
@@ -1801,7 +1913,7 @@ test("built-in dcp-pruning skill load is protected under all, --tools *, --tools
         workingDirectory: "/tmp",
     })
     assert.deepEqual([...stateIdx.prune.tools.keys()], ["call_other_skill"])
-    assert.deepEqual([...stateIdx.prune.toolArguments.keys()], ["call_other_skill"])
+    assert.deepEqual([...stateIdx.prune.toolArguments.keys()], [])
 })
 
 test("configured prune.protectedSkills globs protect matching skills while unlisted skills are pruned", async () => {
@@ -1864,7 +1976,7 @@ test("configured prune.protectedSkills globs protect matching skills while unlis
     await f.tool.execute({ args: "--tools skill --tool-arguments" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
     assert.deepEqual([...state.prune.tools.keys()], ["call_unlisted"])
-    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_unlisted"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], [])
 
     const outbound = structuredClone(f.messages)
     prune(state, f.logger, f.config, outbound)
@@ -1873,7 +1985,7 @@ test("configured prune.protectedSkills globs protect matching skills while unlis
     assert.equal((outbound[1].parts[2] as any).state.output, "brainstorming body ".repeat(80))
     assert.deepEqual((outbound[1].parts[2] as any).state.input, { name: "brainstorming" })
     assert.equal((outbound[1].parts[3] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
-    assert.deepEqual((outbound[1].parts[3] as any).state.input, {})
+    assert.deepEqual((outbound[1].parts[3] as any).state.input, { id: "writing-plans" })
 })
 
 test("older duplicate loads of protected skills are pruned while the latest load of each is kept", async () => {
@@ -1936,17 +2048,14 @@ test("older duplicate loads of protected skills are pruned while the latest load
     await f.tool.execute({ args: "--tools skill --tool-arguments" }, f.toolCtx)
     const state = f.stateStore.get(f.id)
     assert.deepEqual([...state.prune.tools.keys()].sort(), ["call_old_dcp", "call_old_spec"])
-    assert.deepEqual(
-        [...state.prune.toolArguments.keys()].sort(),
-        ["call_old_dcp", "call_old_spec"],
-    )
+    assert.deepEqual([...state.prune.toolArguments.keys()], [])
 
     const outbound = structuredClone(f.messages)
     prune(state, f.logger, f.config, outbound)
     assert.equal((outbound[1].parts[1] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
-    assert.deepEqual((outbound[1].parts[1] as any).state.input, {})
+    assert.deepEqual((outbound[1].parts[1] as any).state.input, { id: "dcp-pruning" })
     assert.equal((outbound[1].parts[2] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
-    assert.deepEqual((outbound[1].parts[2] as any).state.input, {})
+    assert.deepEqual((outbound[1].parts[2] as any).state.input, { name: "speckit-retro" })
     assert.equal((outbound[1].parts[4] as any).state.output, "latest dcp-pruning load ".repeat(80))
     assert.deepEqual((outbound[1].parts[4] as any).state.input, { id: "dcp-pruning" })
     assert.equal(
@@ -2110,7 +2219,7 @@ test("compressed older protected skill load does not steal protection from the l
         workingDirectory: "/tmp",
     })
     assert.deepEqual([...state.prune.tools.keys()], ["call_active_read"])
-    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_active_read"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], [])
 
     await handleUnpruneCommand({
         client: fakeClient(sent),
@@ -2124,7 +2233,7 @@ test("compressed older protected skill load does not steal protection from the l
 
     await f.tool.execute({ args: "all --tool-arguments" }, f.toolCtx)
     assert.deepEqual([...state.prune.tools.keys()], ["call_active_read"])
-    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_active_read"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], [])
 
     // Even if marks were present for active protected loads, outbound prune() after filterCompressedRanges keeps them
     state.prune.tools.set("call_active_dcp", 200)
@@ -2135,7 +2244,7 @@ test("compressed older protected skill load does not steal protection from the l
     prune(state, f.logger, f.config, outbound)
     const activeMsg = outbound.find((m) => m.info.id === "assistant_active")!
     assert.equal((activeMsg.parts[1] as any).state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
-    assert.deepEqual((activeMsg.parts[1] as any).state.input, {})
+    assert.deepEqual((activeMsg.parts[1] as any).state.input, { filePath: "/tmp/file.txt" })
     assert.equal((activeMsg.parts[2] as any).state.output, "active dcp-pruning load ".repeat(80))
     assert.deepEqual((activeMsg.parts[2] as any).state.input, { id: "dcp-pruning" })
     assert.equal((activeMsg.parts[3] as any).state.output, "active speckit-retro load ".repeat(80))
@@ -2255,14 +2364,15 @@ test("reasoning target mutation or removal during approval fails closed without 
 
 test("slash prune or unprune changing target prune state during approval fails closed without partial marks", async () => {
     const unpruneF = fixture()
-    await unpruneF.tool.execute({ args: "--tools read" }, unpruneF.toolCtx)
+    ;(unpruneF.messages[1].parts[2] as any).tool = "webfetch"
+    await unpruneF.tool.execute({ args: "--tools webfetch" }, unpruneF.toolCtx)
     const state1 = unpruneF.stateStore.get(unpruneF.id)
     assert.equal(state1.prune.tools.has("call1"), true)
     assert.equal(state1.prune.toolArguments.has("call1"), false)
 
     await assert.rejects(
         unpruneF.tool.execute(
-            { args: "--tools read --tool-arguments" },
+            { args: "--tools webfetch --tool-arguments" },
             {
                 ...unpruneF.toolCtx,
                 ask: async () => {
@@ -2285,9 +2395,10 @@ test("slash prune or unprune changing target prune state during approval fails c
     assert.equal(state1.prune.batches.length, 0)
 
     const pruneF = fixture()
+    ;(pruneF.messages[1].parts[2] as any).tool = "webfetch"
     await assert.rejects(
         pruneF.tool.execute(
-            { args: "--tools read --tool-arguments" },
+            { args: "--tools webfetch --tool-arguments" },
             {
                 ...pruneF.toolCtx,
                 ask: async () => {
@@ -2298,7 +2409,7 @@ test("slash prune or unprune changing target prune state during approval fails c
                         logger: pruneF.logger,
                         sessionId: pruneF.id,
                         messages: pruneF.messages,
-                        args: ["--older-than", "1", "--tools", "read"],
+                        args: ["--older-than", "1", "--tools", "webfetch"],
                         workingDirectory: "/tmp",
                     })
                 },
@@ -2367,4 +2478,1062 @@ test("tool transitioning from running to completed recomputes cached tokenCount 
     assert.deepEqual([...state.prune.tools.keys()], ["call1"])
 })
 
+test("obsolete Tier 1 auto-reasoning config is rejected while subagent budgets remain supported", () => {
+    assert.deepEqual(
+        getInvalidConfigKeys({ prune: { subagentReasoningThreshold: 240000 } }),
+        ["prune.subagentReasoningThreshold"],
+    )
+    assert.deepEqual(
+        getInvalidConfigKeys({ prune: { subagent: { reasoning: { thresholdRatio: 0.8 } } } }),
+        ["prune.subagent.reasoning", "prune.subagent.reasoning.thresholdRatio"],
+    )
+    assert.equal(
+        resolveSubagentPruneConfig({
+            ...buildPruneConfig(),
+            prune: {
+                ...buildPruneConfig().prune,
+                subagent: { ...buildPruneConfig().prune.subagent!, contextBudget: 123000 },
+            },
+        }).budget,
+        123000,
+    )
+})
 
+function buildSubagentMessages(
+    sessionID: string,
+    promptTokens: number,
+    options?: { agent?: string; priorReasoningTokens?: number },
+): WithParts[] {
+    const agent = options?.agent ?? "implementer"
+    const priorReasoningTokens = options?.priorReasoningTokens ?? 40000
+    return [
+        {
+            info: {
+                id: "sub_u1",
+                sessionID,
+                role: "user",
+                agent,
+                time: { created: 10 },
+            },
+            parts: [{ type: "text", id: "sub_ut1", text: "Inspect module A" }],
+        } as any,
+        {
+            info: {
+                id: "sub_a1",
+                sessionID,
+                role: "assistant",
+                time: { created: 20 },
+            },
+            parts: [
+                { type: "step-start" },
+                { type: "reasoning", id: "r_sub_old", text: "deep prior reasoning ".repeat(120) },
+                {
+                    type: "tool",
+                    id: "sub_p1",
+                    callID: "sub_call_1",
+                    tool: "read",
+                    state: {
+                        status: "completed",
+                        input: { filePath: "src/module-a.ts", note: "preserve arg ".repeat(50) },
+                        output: "module A source ".repeat(100),
+                        time: { start: 20, end: 21 },
+                    },
+                },
+                {
+                    type: "step-finish",
+                    id: "sub_sf1",
+                    tokens: {
+                        input: 50000,
+                        output: 200,
+                        reasoning: priorReasoningTokens,
+                        cache: { read: 0, write: 0 },
+                    },
+                },
+            ],
+        } as any,
+        {
+            info: {
+                id: "sub_u2",
+                sessionID,
+                role: "user",
+                agent,
+                time: { created: 30 },
+            },
+            parts: [{ type: "text", id: "sub_ut2", text: "Follow up on module B" }],
+        } as any,
+        {
+            info: {
+                id: "sub_a2",
+                sessionID,
+                role: "assistant",
+                time: { created: 40 },
+                tokens: {
+                    input: promptTokens,
+                    output: 100,
+                    reasoning: 300,
+                    cache: { read: 0, write: 0 },
+                },
+            },
+            parts: [
+                { type: "step-start" },
+                {
+                    type: "reasoning",
+                    id: "r_sub_active",
+                    text: "active turn reasoning must stay",
+                },
+                {
+                    type: "tool",
+                    id: "sub_p2",
+                    callID: "sub_call_2",
+                    tool: "grep",
+                    state: {
+                        status: "completed",
+                        input: { pattern: "moduleB" },
+                        output: "grep match ".repeat(80),
+                        time: { start: 40, end: 41 },
+                    },
+                },
+            ],
+        } as any,
+    ]
+}
+
+test("subagent transforms preserve reasoning until explicitly selected for pruning", async () => {
+    const sessionID = `ses_subagent_explicit_reasoning_${process.pid}_${++sequence}`
+    const config = buildPruneConfig()
+    config.prune.enabled = true
+    const logger = testLogger()
+    const store = new SessionStateStore()
+    const client = {
+        session: {
+            get: async () => ({ data: { id: sessionID, parentID: "ses_parent" } }),
+            messages: async () => ({ data: [] }),
+        },
+        tui: { showToast: async () => {} },
+    }
+    const transform = createChatMessageTransformHandler(
+        client,
+        store,
+        logger,
+        config,
+        { global: {}, agents: {} },
+        "/workspace",
+    )
+    const messages = buildSubagentMessages(sessionID, 300000)
+    await transform({}, { messages })
+    const state = store.get(sessionID)
+    assert.equal(state.prune.reasoning.size, 0)
+    assert.equal(messages[1]!.parts.some((part: any) => part.type === "reasoning"), true)
+
+    state.prune.reasoning.set("r_sub_old", 40000)
+    const explicit = buildSubagentMessages(sessionID, 300000)
+    await transform({}, { messages: explicit })
+    assert.equal(
+        explicit[1]!.parts.some((part: any) => part.type === "reasoning" && part.id === "r_sub_old"),
+        false,
+    )
+    assert.equal(
+        explicit[3]!.parts.some((part: any) => part.type === "reasoning" && part.id === "r_sub_active"),
+        true,
+    )
+})
+
+test("parsePruneArgs validates --rows numbers, ranges, case-insensitive unlisted/tail, and rejects invalid tokens", () => {
+    assert.deepEqual(parsePruneArgs(["--older-than", "1", "--rows", "2"]).rowsSpec, {
+        rows: [2],
+        includeTail: false,
+    })
+    assert.deepEqual(parsePruneArgs(["--older-than", "1", "--rows", "4,2-3,TAIL"]).rowsSpec, {
+        rows: [2, 3, 4],
+        includeTail: true,
+    })
+    assert.deepEqual(parsePruneArgs(["--older-than", "1", "--rows", "4,2-3,UNLISTED,TAIL"]).rowsSpec, {
+        rows: [2, 3, 4],
+        includeTail: true,
+        includeUnlisted: true,
+    })
+    assert.deepEqual(parsePruneArgs(["--older-than", "1", "--rows", "unlisted"]).rowsSpec, {
+        rows: [],
+        includeTail: false,
+        includeUnlisted: true,
+    })
+    assert.deepEqual(parsePruneArgs(["--older-than", "1", "--rows", "tail"]).rowsSpec, {
+        rows: [],
+        includeTail: true,
+    })
+    for (const invalid of ["", "0", "4-2", "foo", "2,", ",2", "1,,3"]) {
+        const parsed = parsePruneArgs(["--older-than", "1", "--rows", invalid])
+        assert.ok(parsed.error, `Expected error for --rows "${invalid}"`)
+    }
+    assert.ok(parsePruneArgs(["--older-than", "1", "--rows"]).error)
+})
+
+test("dcp_prune and /dcp prune --rows scope tool, peer_message, and reasoning pruning to selected rows and tail", async () => {
+    const f = fixture()
+    f.messages = buildRowScopedMessages(f.id)
+
+    // Missing listing fails with actionable guidance
+    await assert.rejects(
+        f.tool.execute({ args: "--rows 2 --tools shell" }, f.toolCtx),
+        /No active topics listing found for --rows/,
+    )
+
+    const state = f.stateStore.get(f.id)
+    // Stale compaction fails closed
+    attachMockListing(state, 999)
+    await assert.rejects(
+        f.tool.execute({ args: "--rows 2 --tools shell" }, f.toolCtx),
+        /No active topics listing found for --rows/,
+    )
+
+    // Valid listing, out-of-range row fails clearly
+    attachMockListing(state, state.lastCompaction)
+    await assert.rejects(
+        f.tool.execute({ args: "--rows 5 --tools grep" }, f.toolCtx),
+        /Row #5 is out of range \(listing has 4 row\(s\)\)\./,
+    )
+
+    // --rows 2 prunes ONLY row 2's shell, peer_message, and reasoning
+    await f.tool.execute(
+        { args: "--rows 2 --tools shell,peer_message --reasoning" },
+        f.toolCtx,
+    )
+    assert.deepEqual([...state.prune.tools.keys()].sort(), ["c2", "peer_row2"])
+    assert.deepEqual([...state.prune.reasoning.keys()], ["r2"])
+
+    // /dcp prune --rows 3,tail --tools grep --reasoning prunes row 3 + tail (turn 5), sparing row 4!
+    const sent: string[] = []
+    await handlePruneCommand({
+        client: fakeClient(sent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: ["--older-than", "1", "--rows", "3,tail", "--tools", "grep", "--reasoning"],
+        workingDirectory: "/tmp",
+    })
+    assert.deepEqual([...state.prune.tools.keys()].sort(), ["c2", "c3", "c5", "peer_row2"])
+    assert.deepEqual([...state.prune.reasoning.keys()].sort(), ["r2", "r3", "r5"])
+    assert.equal(state.prune.tools.has("c1"), false)
+    assert.equal(state.prune.tools.has("c4"), false)
+    assert.equal(state.prune.reasoning.has("r1"), false)
+    assert.equal(state.prune.reasoning.has("r4"), false)
+})
+
+test("dcp_prune supports ';'-separated multi-clause selectors across rows and merges same-row output + argument clauses into one unprunable batch", async () => {
+    const f = fixture()
+    f.messages = buildRowScopedMessages(f.id)
+    const writeContent = "bulky_write_body ".repeat(250)
+    const writeOutput = "wrote src/row2.ts with diagnostics ".repeat(80)
+    // Add a extra shell in row 4 and grep + write in row 2 to verify per-row per-clause scoping
+    ;(f.messages[3]!.parts as any[]).push(
+        {
+            type: "tool",
+            id: "p2_grep",
+            callID: "c2_grep",
+            tool: "grep",
+            state: {
+                status: "completed",
+                input: { pattern: "keep_row2_grep" },
+                output: "row2_grep_keep ".repeat(150),
+                time: { start: 21, end: 22 },
+            },
+        },
+        {
+            type: "tool",
+            id: "p2_write",
+            callID: "c2_write",
+            tool: "write",
+            state: {
+                status: "completed",
+                input: { path: "src/row2.ts", content: writeContent },
+                output: writeOutput,
+                time: { start: 22, end: 23 },
+            },
+        },
+    )
+    ;(f.messages[7]!.parts as any[]).push({
+        type: "tool",
+        id: "p4_shell",
+        callID: "c4_shell",
+        tool: "shell",
+        state: {
+            status: "completed",
+            input: { command: "keep_row4_shell" },
+            output: "row4_shell_keep ".repeat(150),
+            time: { start: 41, end: 42 },
+        },
+    })
+
+    // Initialize state and attach 4-row listing (turn 5 is tail)
+    await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    attachMockListing(state, state.lastCompaction)
+
+    // Empty clauses around ';' fail clearly
+    await assert.rejects(f.tool.execute({ args: "--tools shell ;" }, f.toolCtx), /Empty clause/)
+    await assert.rejects(f.tool.execute({ args: "; --tools shell" }, f.toolCtx), /Empty clause/)
+
+    // Any clause with --dry-run treats the entire call as dry-run
+    const dryText = await f.tool.execute(
+        { args: "--rows 2 --tools shell ; --rows 4,tail --tools grep --dry-run" },
+        f.toolCtx,
+    )
+    assert.match(dryText, /DCP prune opportunity \(dry-run\)/)
+    assert.equal(state.prune.tools.size, 0)
+
+    // 1. Multi-clause across different rows: row 2 shell + row 4 & tail grep
+    await f.tool.execute(
+        { args: "--rows 2 --tools shell ; --rows 4,tail --tools grep" },
+        f.toolCtx,
+    )
+    assert.deepEqual([...state.prune.tools.keys()].sort(), ["c2", "c4", "c5"])
+    assert.equal(state.prune.tools.has("c2_grep"), false)
+    assert.equal(state.prune.tools.has("c4_shell"), false)
+    assert.equal(state.prune.batches.length, 1)
+
+    // 2. Overlapping clauses on the SAME tool call in row 2: output + arguments-only
+    await f.tool.execute(
+        {
+            args: "--rows 2 --tools write ; --rows 2 --tools write --tool-arguments --skip-tool-outputs",
+        },
+        f.toolCtx,
+    )
+    assert.equal(state.prune.tools.has("c2_write"), true)
+    assert.equal(state.prune.toolArguments.has("c2_write"), true)
+    assert.equal(state.prune.batches.length, 2)
+    assert.deepEqual(state.prune.batches[1]!.toolIds, ["c2_write"])
+    assert.deepEqual(state.prune.batches[1]!.argumentToolIds, ["c2_write"])
+
+    const prunedOutbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, prunedOutbound)
+    const prunedWrite = (prunedOutbound[3]!.parts as any[]).find((p) => p.callID === "c2_write")
+    assert.equal(prunedWrite.state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.equal(
+        prunedWrite.state.input.content,
+        `[pruned file content: ${writeContent.length} chars]`,
+    )
+    assert.equal(prunedWrite.state.input.path, "src/row2.ts")
+
+    // Single /dcp unprune reverts BOTH output and arguments of that merged batch
+    const unpruneSent: string[] = []
+    await handleUnpruneCommand({
+        client: fakeClient(unpruneSent),
+        state,
+        config: f.config,
+        logger: f.logger,
+        sessionId: f.id,
+        messages: f.messages,
+        args: [],
+    })
+    assert.equal(state.prune.tools.has("c2_write"), false)
+    assert.equal(state.prune.toolArguments.has("c2_write"), false)
+    const restoredOutbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, restoredOutbound)
+    const restoredWrite = (restoredOutbound[3]!.parts as any[]).find((p) => p.callID === "c2_write")
+    assert.equal(restoredWrite.state.output, writeOutput)
+    assert.equal(restoredWrite.state.input.content, writeContent)
+})
+
+test("parallel dcp_prune calls serialize sequentially under autonomous allow while ask still rejects overlapping pending approvals", async () => {
+    const f = fixture()
+    f.config.prune.permission = "allow"
+    ;(f.hostPermissions.global as any).dcp_prune = "allow"
+    const writeContent = "parallel_write_content ".repeat(250)
+    ;(f.messages[1]!.parts as any[]).push(
+        {
+            type: "tool",
+            id: "part_bash",
+            callID: "call_bash",
+            tool: "bash",
+            state: {
+                status: "completed",
+                input: { command: "ls -la" },
+                output: "bash_output ".repeat(200),
+                time: { start: 2, end: 3 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_write",
+            callID: "call_write",
+            tool: "write",
+            state: {
+                status: "completed",
+                input: { path: "src/parallel.ts", content: writeContent },
+                output: "wrote file ".repeat(120),
+                time: { start: 3, end: 4 },
+            },
+        },
+    )
+
+    // Emit three parallel autonomous dcp_prune calls in the same turn (including sequential upgrade on write!)
+    const [res1, res2, res3] = await Promise.all([
+        f.tool.execute({ args: "--tools read,write" }, f.toolCtx),
+        f.tool.execute({ args: "--tools bash" }, f.toolCtx),
+        f.tool.execute(
+            { args: "--tools write --tool-arguments --skip-tool-outputs" },
+            f.toolCtx,
+        ),
+    ])
+    assert.match(res1, /Pruned 2 tool outputs/)
+    assert.match(res2, /Pruned 1 tool outputs/)
+    assert.match(res3, /Pruned 1 tool outputs/)
+
+    const state = f.stateStore.get(f.id)
+    assert.equal(state.pruneEpisode?.pending, undefined)
+    assert.deepEqual([...state.prune.tools.keys()].sort(), ["call1", "call_bash", "call_write"])
+    assert.deepEqual([...state.prune.toolArguments.keys()], ["call_write"])
+    assert.equal(state.prune.batches.length, 3)
+
+    // When host permissions narrow config "allow" down to effective "ask", overlapping calls STILL reject immediately
+    const askFixture = fixture()
+    askFixture.config.prune.permission = "allow"
+    ;(askFixture.hostPermissions.global as any).dcp_prune = "ask"
+    let markAsked!: () => void
+    let releaseAsk!: () => void
+    const askedPromise = new Promise<void>((resolve) => {
+        markAsked = resolve
+    })
+    const holdAskPromise = new Promise<void>((resolve) => {
+        releaseAsk = resolve
+    })
+    const firstAsk = askFixture.tool.execute(
+        { args: "--tools read" },
+        {
+            ...askFixture.toolCtx,
+            ask: async () => {
+                markAsked()
+                await holdAskPromise
+            },
+        },
+    )
+    await askedPromise
+    await assert.rejects(
+        askFixture.tool.execute({ args: "--tools read" }, askFixture.toolCtx),
+        /A prune approval is already pending/,
+    )
+    releaseAsk()
+    await firstAsk
+})
+
+test("/dcp prune preview records rowsSpec and listingId so global previews and row-scoped applies never cross-contaminate", async () => {
+    // 1. Global /dcp prune --dry-run followed by /dcp prune all --rows 2 prunes ONLY row 2
+    {
+        const f = fixture()
+        f.messages = buildRowScopedMessages(f.id)
+        await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+        const state = f.stateStore.get(f.id)
+        attachMockListing(state, state.lastCompaction)
+        const sent: string[] = []
+
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["--older-than", "1", "--tools", "*", "--dry-run"],
+            workingDirectory: "/tmp",
+        })
+        assert.equal(state.prune.preview?.rowsSpec, undefined)
+
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["all", "--rows", "2"],
+            workingDirectory: "/tmp",
+        })
+        assert.deepEqual([...state.prune.tools.keys()].sort(), ["c2", "peer_row2"])
+        assert.deepEqual([...state.prune.reasoning.keys()], ["r2"])
+        assert.equal(state.prune.tools.has("c1"), false)
+        assert.equal(state.prune.tools.has("c3"), false)
+        assert.equal(state.prune.tools.has("c4"), false)
+    }
+
+    // 2. --rows 2 --dry-run followed by --indexes 1 without --rows OR after listingId changes rejects cleanly
+    {
+        const f = fixture()
+        f.messages = buildRowScopedMessages(f.id)
+        await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+        const state = f.stateStore.get(f.id)
+        attachMockListing(state, state.lastCompaction)
+        const sent: string[] = []
+
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["--older-than", "1", "--rows", "2", "--dry-run"],
+            workingDirectory: "/tmp",
+        })
+        assert.deepEqual(state.prune.preview?.rowsSpec, { rows: [2], includeTail: false })
+        assert.equal(state.prune.preview?.listingId, "listing_test")
+
+        // Omitting --rows on --indexes 1 must reject rather than applying row 2 preview as global
+        sent.length = 0
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["--older-than", "1", "--indexes", "1"],
+            workingDirectory: "/tmp",
+        })
+        assert.match(sent.join("\n"), /Prune preview does not match .*--rows/)
+        assert.equal(state.prune.tools.size, 0)
+
+        // Matching --rows 2 + same listingId succeeds on --indexes 1
+        sent.length = 0
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["--older-than", "1", "--rows", "2", "--indexes", "1"],
+            workingDirectory: "/tmp",
+        })
+        assert.equal(state.prune.tools.size, 1)
+
+        // Changing listingId invalidates an earlier --rows preview
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["--older-than", "1", "--rows", "3", "--dry-run"],
+            workingDirectory: "/tmp",
+        })
+        state.delegatedCompressListing = {
+            ...state.delegatedCompressListing!,
+            id: "listing_test_regenerated",
+        }
+        sent.length = 0
+        await handlePruneCommand({
+            client: fakeClient(sent),
+            state,
+            config: f.config,
+            logger: f.logger,
+            sessionId: f.id,
+            messages: f.messages,
+            args: ["--older-than", "1", "--rows", "3", "--indexes", "1"],
+            workingDirectory: "/tmp",
+        })
+        assert.match(sent.join("\n"), /Prune preview does not match .*--rows/)
+        assert.equal(state.prune.tools.has("c3"), false)
+    }
+})
+
+test("applied dcp_prune renders applied receipt with pre-prune baseline prompt and removed reasoning instead of dry-run labels", async () => {
+    const f = fixture()
+    f.config.prune.permission = "allow"
+    ;(f.hostPermissions.global as any).dcp_prune = "allow"
+
+    const dryOut = await f.tool.execute({ args: "--tools read --reasoning --dry-run" }, f.toolCtx)
+    assert.match(dryOut, /DCP prune opportunity \(dry-run\)/)
+    assert.match(dryOut, /Last reported prompt: 140 tokens/)
+    assert.match(dryOut, /Reasoning potential separately:/)
+
+    const appliedOut = await f.tool.execute({ args: "--tools read --reasoning" }, f.toolCtx)
+    assert.match(appliedOut, /DCP prune summary \(applied\)/)
+    assert.doesNotMatch(appliedOut, /DCP prune opportunity \(dry-run\)/)
+    assert.doesNotMatch(appliedOut, /Last reported prompt:/)
+    assert.match(
+        appliedOut,
+        /Pre-prune baseline prompt: 140 tokens \(this prune and any parallel dcp_compress reduce the outbound prompt starting on the next request\)/,
+    )
+    assert.match(appliedOut, /Reasoning removed separately: 1 part\(s\), ~\d+ tokens/)
+})
+
+test("prune.subagent config validates dynamic budgets and resolves the single 90% nudge threshold", () => {
+    const valid = {
+        prune: {
+            subagent: {
+                contextBudget: 300000,
+                agentContextBudgets: { "small-context-worker": 100000, disabled: 0 },
+                nudge: {
+                    enabled: true,
+                    thresholdRatio: 0.9,
+                    minSavingsRatio: 0.2,
+                    growthRatio: 0.15,
+                    olderThan: 0,
+                    tools: ["*"],
+                },
+            },
+        },
+    }
+    assert.deepEqual(getInvalidConfigKeys(valid), [])
+    assert.deepEqual(validateConfigTypes(valid), [])
+
+    assert.deepEqual(
+        validateConfigTypes({
+            prune: {
+                subagent: {
+                    contextBudget: -1,
+                    agentContextBudgets: { bad: -5 },
+                    nudge: {
+                        enabled: "yes",
+                        thresholdRatio: 2,
+                        minSavingsRatio: -1,
+                        growthRatio: 1.1,
+                        olderThan: -1,
+                        tools: [42],
+                    },
+                },
+            },
+        }).map((e) => e.key),
+        [
+            "prune.subagent.contextBudget",
+            "prune.subagent.agentContextBudgets.bad",
+            "prune.subagent.nudge.enabled",
+            "prune.subagent.nudge.thresholdRatio",
+            "prune.subagent.nudge.minSavingsRatio",
+            "prune.subagent.nudge.growthRatio",
+            "prune.subagent.nudge.olderThan",
+            "prune.subagent.nudge.tools",
+        ],
+    )
+
+    const config = buildPruneConfig()
+    config.prune.subagent = {
+        contextBudget: 300000,
+        agentContextBudgets: { "small-context-worker": 100000, disabled: 0 },
+        nudge: {
+            enabled: true,
+            thresholdRatio: 0.9,
+            minSavingsRatio: 0.2,
+            growthRatio: 0.15,
+            olderThan: 1,
+            tools: ["*"],
+        },
+    }
+
+    const defaultResolved = resolveSubagentPruneConfig(config, "implementer")
+    assert.equal(defaultResolved.budget, 300000)
+    assert.equal(defaultResolved.nudge.enabled, true)
+    assert.equal(defaultResolved.nudge.contextThreshold, 270000)
+    assert.equal(defaultResolved.nudge.minSavingsRatio, 0.2)
+    assert.equal(defaultResolved.nudge.growthTokens, 45000)
+
+    const smallResolved = resolveSubagentPruneConfig(config, "small-context-worker")
+    assert.equal(smallResolved.budget, 100000)
+    assert.equal(smallResolved.nudge.contextThreshold, 90000)
+    assert.equal(smallResolved.nudge.growthTokens, 15000)
+
+    const disabledResolved = resolveSubagentPruneConfig(config, "disabled")
+    assert.equal(disabledResolved.budget, 0)
+    assert.equal(disabledResolved.nudge.enabled, false)
+})
+
+function buildSubagentTwoTierMessages(
+    sessionID: string,
+    promptTokens: number,
+    options: {
+        agent?: string
+        oldToolOutputWords: number
+        reportMessageId?: string
+        priorReasoningTokens?: number
+    },
+): WithParts[] {
+    const oldOutput = "output ".repeat(options.oldToolOutputWords)
+    const priorReasoningText =
+        options.priorReasoningTokens && options.priorReasoningTokens > 0
+            ? "reason ".repeat(options.priorReasoningTokens)
+            : undefined
+    return [
+        {
+            info: {
+                id: "m_sub_u1",
+                sessionID,
+                role: "user",
+                agent: options.agent ?? "implementer",
+                time: { created: 100 },
+            },
+            parts: [{ type: "text", id: "p_sub_u1", text: "Inspect module A" }],
+        } as any,
+        {
+            info: {
+                id: "m_sub_a1",
+                sessionID,
+                role: "assistant",
+                time: { created: 200 },
+                tokens: { input: 20000, output: 500, cache: { read: 0, write: 0 } },
+            },
+            parts: [
+                { type: "step-start" },
+                ...(priorReasoningText
+                    ? [{ type: "reasoning", id: "r_sub_tier1", text: priorReasoningText }]
+                    : []),
+                {
+                    type: "tool",
+                    id: "p_sub_t1",
+                    callID: "call_sub_old",
+                    tool: "read",
+                    state: {
+                        status: "completed",
+                        input: { filePath: "/workspace/a.ts" },
+                        output: oldOutput,
+                        time: { start: 201, end: 202 },
+                    },
+                },
+            ],
+        } as any,
+        {
+            info: {
+                id: "m_sub_u2",
+                sessionID,
+                role: "user",
+                agent: options.agent ?? "implementer",
+                time: { created: 300 },
+            },
+            parts: [{ type: "text", id: "p_sub_u2", text: "Continue inspecting" }],
+        } as any,
+        {
+            info: {
+                id: options.reportMessageId ?? "m_sub_a2",
+                sessionID,
+                role: "assistant",
+                time: { created: 400 },
+                tokens: { input: promptTokens, output: 500, cache: { read: 0, write: 0 } },
+            },
+            parts: [
+                { type: "step-start" },
+                {
+                    type: "tool",
+                    id: "p_sub_t2",
+                    callID: "call_sub_latest",
+                    tool: "grep",
+                    state: {
+                        status: "completed",
+                        input: { pattern: "foo" },
+                        output: "match line 1",
+                        time: { start: 401, end: 402 },
+                    },
+                },
+            ],
+        } as any,
+    ]
+}
+
+test("single-tier subagent prune nudge fires at >= 90% with >= 20% savings and scales per-agent budgets", async () => {
+    const runScenario = async (agent: string, budget: number) => {
+        const sessionID = `ses_sub_tier2_${agent}_${process.pid}_${++sequence}`
+        const config = buildPruneConfig()
+        config.prune.enabled = true
+        config.prune.permission = "allow"
+        config.prune.subagent = {
+            contextBudget: 300000,
+            agentContextBudgets: { "small-context-worker": 100000 },
+            nudge: {
+                enabled: true,
+                thresholdRatio: 0.9,
+                minSavingsRatio: 0.2,
+                growthRatio: 0.15,
+                olderThan: 1,
+                tools: ["*"],
+            },
+        }
+        // Enable delegatedCompress + llmTopics globally to prove subagents forcefully disable both
+        config.delegatedCompress.enabled = true
+        config.delegatedCompress.permission = "allow"
+        config.delegatedCompress.llmTopics = true
+        config.delegatedCompress.nudge.enabled = true
+
+        const threshold = Math.round(budget * 0.9)
+        const growth = Math.round(budget * 0.15)
+        // "output " is ~1 token per repetition, so 30% of threshold gives >= 20% reclaimable savings
+        const oldToolOutputWords = Math.round(threshold * 0.3)
+
+        let llmCalls = 0
+        let currentMessages: WithParts[] = []
+        const client = {
+            session: {
+                get: async () => ({
+                    data: { id: sessionID, parentID: "ses_parent", permission: [] },
+                }),
+                messages: async () => ({ data: currentMessages }),
+                create: async () => {
+                    llmCalls += 1
+                    throw new Error("subagent must never invoke side-LLM topic clustering")
+                },
+                prompt: async () => {
+                    llmCalls += 1
+                    throw new Error("subagent must never invoke side-LLM topic clustering")
+                },
+            },
+        }
+        const store = new SessionStateStore()
+        const logger = testLogger()
+        const host = { global: { dcp_prune: "allow" as const }, agents: {} }
+        const afterHook = createToolExecuteAfterHandler(
+            client,
+            store,
+            logger,
+            config,
+            host,
+            "/workspace",
+        )
+
+        // 1. Below 90% threshold (threshold - 1): no nudge
+        currentMessages = buildSubagentTwoTierMessages(sessionID, threshold - 1, {
+            agent,
+            oldToolOutputWords,
+            reportMessageId: "m_sub_below",
+        })
+        const belowOut = { output: "match line 1" }
+        await afterHook(
+            { tool: "grep", sessionID, callID: "call_sub_latest", agent },
+            belowOut,
+        )
+        assert.equal(belowOut.output, "match line 1")
+
+        // 2. At >= 90% threshold with < 20% reclaimable savings: no nudge
+        currentMessages = buildSubagentTwoTierMessages(sessionID, threshold, {
+            agent,
+            oldToolOutputWords: Math.round(threshold * 0.05),
+            reportMessageId: "m_sub_low_savings",
+        })
+        const lowSavingsOut = { output: "match line 1" }
+        await afterHook(
+            { tool: "grep", sessionID, callID: "call_sub_latest", agent },
+            lowSavingsOut,
+        )
+        assert.equal(lowSavingsOut.output, "match line 1")
+
+        // 3. At exact 90% threshold with >= 20% reclaimable savings: prune-only nudge fires
+        currentMessages = buildSubagentTwoTierMessages(sessionID, threshold, {
+            agent,
+            oldToolOutputWords,
+            reportMessageId: "m_sub_at_90",
+        })
+        const atOut = { output: "match line 1" }
+        await afterHook(
+            { tool: "grep", sessionID, callID: "call_sub_latest", agent },
+            atOut,
+        )
+        assert.match(atOut.output, /DCP context opportunity/)
+        assert.match(atOut.output, /Prunable tool outputs:/)
+        assert.match(atOut.output, /dcp_prune args/)
+        assert.match(atOut.output, /Subagent context is near budget/)
+        assert.match(atOut.output, /call dcp_prune NOW as your next tool call/)
+        assert.match(atOut.output, /Prune noisy transient outputs first/)
+        assert.doesNotMatch(atOut.output, /--rows/)
+        assert.doesNotMatch(atOut.output, /dcp_compress/)
+        assert.doesNotMatch(atOut.output, /Compressible topic rows/)
+        assert.equal(llmCalls, 0)
+
+        // 4. Growth < 15% of budget (threshold + growth - 1): suppressed
+        currentMessages = buildSubagentTwoTierMessages(sessionID, threshold + growth - 1, {
+            agent,
+            oldToolOutputWords: Math.round((threshold + growth) * 0.35),
+            reportMessageId: "m_sub_below_growth",
+        })
+        const belowGrowthOut = { output: "match line 1" }
+        await afterHook(
+            { tool: "grep", sessionID, callID: "call_sub_latest", agent },
+            belowGrowthOut,
+        )
+        assert.equal(belowGrowthOut.output, "match line 1")
+
+        // 5. Growth == 15% of budget (threshold + growth): re-nudge fires
+        currentMessages = buildSubagentTwoTierMessages(sessionID, threshold + growth, {
+            agent,
+            oldToolOutputWords: Math.round((threshold + growth) * 0.35),
+            reportMessageId: "m_sub_at_growth",
+        })
+        const atGrowthOut = { output: "match line 1" }
+        await afterHook(
+            { tool: "grep", sessionID, callID: "call_sub_latest", agent },
+            atGrowthOut,
+        )
+        assert.match(atGrowthOut.output, /DCP context opportunity/)
+        assert.doesNotMatch(atGrowthOut.output, /--rows/)
+        assert.equal(llmCalls, 0)
+    }
+
+    await runScenario("implementer", 300000)
+    await runScenario("small-context-worker", 100000)
+})
+
+test("subagent dcp_prune records explicit reasoning per batch and outbound applies both prune marks", async () => {
+    const sessionID = `ses_sub_e2e_${process.pid}_${++sequence}`
+    const config = buildPruneConfig()
+    config.prune.enabled = true
+    config.prune.permission = "allow"
+    config.prune.subagent = {
+        contextBudget: 300000,
+        agentContextBudgets: { "small-context-worker": 100000 },
+        nudge: {
+            enabled: true,
+            thresholdRatio: 0.9,
+            minSavingsRatio: 0.2,
+            growthRatio: 0.15,
+            olderThan: 1,
+            tools: ["*"],
+        },
+    }
+    const messages = buildSubagentTwoTierMessages(sessionID, 80000, {
+        agent: "small-context-worker",
+        oldToolOutputWords: 2000,
+        priorReasoningTokens: 13000,
+    })
+    const remindedOutput = messages[1]!.parts.find(
+        (part: any) => part.type === "tool" && part.callID === "call_sub_old",
+    ) as any
+    assert.equal(
+        appendReminderToToolPart(
+            remindedOutput,
+            "DCP context opportunity (prompt: 80000 tokens):\nPrunable tool outputs: ~2000 tokens.\n" +
+                "Subagent context is near budget (80000/100000 tokens): call dcp_prune NOW as your next tool call.",
+        ),
+        true,
+    )
+    assert.ok(remindedOutput.state.output.includes(DCP_REMINDER_MARKER))
+    const store = new SessionStateStore()
+    const logger = testLogger()
+    const hostPermissions = { global: { dcp_prune: "allow" as const }, agents: {} }
+    const client = {
+        session: {
+            get: async () => ({
+                data: { id: sessionID, parentID: "ses_parent", permission: [] },
+            }),
+            messages: async () => ({ data: messages }),
+        },
+    }
+    const pruneTool = createAgentPruneTool({
+        client,
+        stateStore: store,
+        logger,
+        config,
+        hostPermissions,
+    })
+    await pruneTool.execute(
+        { args: "--older-than 1 --tools read --reasoning --dry-run" },
+        {
+            sessionID,
+            messageID: "m_sub_a2",
+            agent: "small-context-worker",
+            directory: "/workspace",
+            worktree: "/workspace",
+            abort: new AbortController().signal,
+            metadata: () => {},
+            ask: async () => {},
+        },
+    )
+    assert.equal(store.get(sessionID).prune.strippedReminderCallIds.size, 0)
+    const result = await pruneTool.execute(
+        { args: "--older-than 1 --tools read --reasoning" },
+        {
+            sessionID,
+            messageID: "m_sub_a2",
+            agent: "small-context-worker",
+            directory: "/workspace",
+            worktree: "/workspace",
+            abort: new AbortController().signal,
+            metadata: () => {},
+            ask: async () => {},
+        },
+    )
+    assert.match(result, /Pruned 1 tool outputs/)
+    assert.equal(store.get(sessionID).prune.tools.has("call_sub_old"), true)
+    assert.equal(store.get(sessionID).prune.strippedReminderCallIds.has("call_sub_old"), true)
+    assert.equal(store.get(sessionID).prune.batches.at(-1)?.reasoningCount, 1)
+    assert.ok((store.get(sessionID).prune.batches.at(-1)?.reasoningTokens ?? 0) > 0)
+
+    // Reload from disk in a fresh store and run transform:
+    // - pruneToolPayloads replaces call_sub_old output
+    // - Explicitly selected reasoning remains stripped in the fresh outbound copy
+    const reloadedStore = new SessionStateStore()
+    const transform = createChatMessageTransformHandler(
+        client,
+        reloadedStore,
+        logger,
+        config,
+        hostPermissions,
+        "/workspace",
+    )
+    const outbound = structuredClone(messages)
+    await transform({}, { messages: outbound })
+    const oldToolPart = outbound[1]!.parts.find((p: any) => p.callID === "call_sub_old") as any
+    assert.equal(oldToolPart.state.output, PRUNED_TOOL_OUTPUT_REPLACEMENT)
+    assert.equal(
+        outbound[1]!.parts.some((p: any) => p.type === "reasoning" && p.id === "r_sub_tier1"),
+        false,
+    )
+    assert.ok(reloadedStore.get(sessionID).pruneEpisode?.appliedHistoryIds?.length)
+})
+
+test("root prune-only nudge (delegatedCompress disabled) omits --rows and multi-clause row examples", async () => {
+    const f = fixture()
+    f.config.prune.permission = "allow"
+    f.config.delegatedCompress.enabled = false
+    f.config.delegatedCompress.nudge.enabled = false
+    ;(f.hostPermissions.global as any).dcp_prune = "allow"
+    await f.tool.execute({ args: "--dry-run" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)
+    const outbound = structuredClone(f.messages)
+    const delivered = await appendUnifiedDcpNudge({
+        client: f.client,
+        state,
+        config: f.config,
+        logger: f.logger,
+        host: f.hostPermissions,
+        messages: outbound,
+        workingDirectory: "/workspace",
+    })
+    assert.equal(delivered, true)
+    const toolPart = outbound[1]!.parts.find((p: any) => p.callID === "call1") as any
+    assert.match(toolPart.state.output, /DCP context opportunity/)
+    assert.match(toolPart.state.output, /Prunable tool outputs:/)
+    assert.doesNotMatch(toolPart.state.output, /--rows/)
+    assert.doesNotMatch(toolPart.state.output, /dcp_compress/)
+})
+
+test("dcp_prune rejects all-no-op --skip-tool-outputs clauses and warns on partial no-op clauses without blocking valid clauses", async () => {
+    const f = fixture()
+    const shellPart = structuredClone(f.messages[1].parts[2] as any)
+    shellPart.tool = "shell"
+    shellPart.callID = "call_shell"
+    shellPart.id = "part_shell"
+    f.messages[1].parts.push(shellPart)
+
+    // Tool schema documents that --skip-tool-outputs is used with --tool-arguments/--reasoning
+    assert.match(f.tool.description, /--skip-tool-outputs \(with --tool-arguments\/--reasoning\)/)
+
+    // 1. All-no-op call throws an actionable error without mutating state
+    await assert.rejects(
+        () => f.tool.execute({ args: "--older-than 1 --tools read --skip-tool-outputs" }, f.toolCtx),
+        /No meaningful eligible selection: no-op dcp_prune clause.*--skip-tool-outputs/,
+    )
+    assert.equal(f.stateStore.get(f.id).prune.tools.size, 0)
+
+    // 2. Partial multi-clause call applies valid shell clause and appends explicit warning for no-op read clause
+    const dryRun = await f.tool.execute(
+        { args: "--older-than 1 --tools shell ; --older-than 1 --tools read --skip-tool-outputs --dry-run" },
+        f.toolCtx,
+    )
+    assert.match(dryRun, /Warning: ignored no-op clause\(s\) \(--older-than 1 --tools read --skip-tool-outputs --dry-run\)/)
+
+    const applied = await f.tool.execute(
+        { args: "--older-than 1 --tools shell ; --older-than 1 --tools read --skip-tool-outputs" },
+        f.toolCtx,
+    )
+    assert.match(applied, /Pruned 1 tool outputs/)
+    assert.match(applied, /Warning: ignored no-op clause\(s\) \(--older-than 1 --tools read --skip-tool-outputs\)/)
+    assert.deepEqual([...f.stateStore.get(f.id).prune.tools.keys()], ["call_shell"])
+})

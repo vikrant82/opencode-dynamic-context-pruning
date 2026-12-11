@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/vikrant82/opencode-dynamic-context-pruning/v2/dcp.schema.json",
+  "prune": {
+    "enabled": true,
+    "permission": "allow",
+    // Latest load of each listed skill is never pruned ("dcp-pruning" is also built in).
+    "protectedSkills": [
+      "dcp-pruning"
+    ],
+    "subagent": {
+      "contextBudget": 300000,
+      "agentContextBudgets": {
+        "small-context-worker": 100000,
+        "reviewer": 240000
+      },
+      "nudge": {
+        "enabled": true,
+        "thresholdRatio": 0.9,
+        "minSavingsRatio": 0.2,
+        "growthRatio": 0.1,
+        "olderThan": 2,
+        "tools": ["*"]
+      }
+    },
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 260000,
+      "minSavingsRatio": 0.2,
+      "growthTokens": 50000,
+      "olderThan": 1,
+      "tools": ["*"]
+    }
+  },
+  // Optional globs (with ! negation) for template/fixture instruction files to omit from context.
+  "ignoreInstructionPatterns": [
+    "**/template/**/AGENTS.md",
+    "**/*-template/**/AGENTS.md",
+    "**/fixtures/**/AGENTS.md",
+    "**/testdata/**/AGENTS.md"
+  ],
+  "delegatedCompress": {
+    "enabled": true,
+    "permission": "allow",
+    // Optional same-provider side model override for LLM topic clustering and range summaries.
+    "model": "github-copilot/gpt-5-mini",
+    "llmTopics": true,
+    // Soft character ceiling per summary block (~5,000 tokens); scales proportionally for smaller ranges.
+    "summaryBudget": 20000,
+    "showCompression": true,
+    "concurrency": 4,
+    "protectRecentTurns": 2,
+    "maxRangeTokens": 60000,
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 260000,
+      "staleTurns": 6,
+      "minStaleTokens": 25000,
+      "growthTokens": 50000
+    }
+  }
+}

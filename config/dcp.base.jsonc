@@ -1,0 +1,69 @@
+{
+  "$schema": "https://raw.githubusercontent.com/vikrant82/opencode-dynamic-context-pruning/v2/dcp.schema.json",
+
+  // Cache-aware DCP (OpenCode 2.1.4 v2-only): nothing mutates the outbound prompt
+  // automatically. Cleanup is deliberate via dcp_opportunity / dcp_prune / dcp_compress
+  // (prompted by tool-result reminders) or /dcp commands.
+  "enabled": true,
+  "debug": false,
+
+  "pruneNotification": "minimal",
+  "pruneNotificationType": "toast",
+
+  "commands": {
+    "enabled": true,
+    "protectedTools": []
+  },
+
+  "turnProtection": {
+    "enabled": false,
+    "turns": 4
+  },
+
+  "protectedFilePatterns": [],
+  "ignoreInstructionPatterns": [],
+
+  "prune": {
+    "enabled": false,
+    "permission": "ask",
+    "protectedSkills": [],
+    "subagent": {
+      "contextBudget": 300000,
+      "agentContextBudgets": {},
+      "nudge": {
+        "enabled": true,
+        "thresholdRatio": 0.9,
+        "minSavingsRatio": 0.2,
+        "growthRatio": 0.15,
+        "olderThan": 2,
+        "tools": ["*"]
+      }
+    },
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 200000,
+      "minSavingsRatio": 0.2,
+      "growthTokens": 50000,
+      "olderThan": 1,
+      "tools": ["*"]
+    }
+  },
+
+  "delegatedCompress": {
+    "enabled": false,
+    "permission": "ask",
+    "llmTopics": true,
+    "showCompression": true,
+    "summaryBudget": 20000,
+    "concurrency": 4,
+    "protectRecentTurns": 2,
+    "maxRangeTokens": 60000,
+    "nudge": {
+      "enabled": true,
+      "contextThreshold": 200000,
+      "staleTurns": 6,
+      "minStaleTokens": 25000,
+      "growthTokens": 50000
+    }
+  }
+}

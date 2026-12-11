@@ -90,11 +90,11 @@ test("whole-argument modifier defaults off and all requires explicit opt-in", as
     assert.equal(parsePruneArgs(["--older-than", "1"]).toolArguments, false)
     assert.equal(parsePruneArgs(["--older-than", "1", "--tool-arguments"]).toolArguments, true)
     const plain = makeCtx(["all"])
-    addTool(plain.ctx.state, "call", "bash", { turn: 1, parameters: { nested: [1, false] } })
+    addTool(plain.ctx.state, "call", "webfetch", { turn: 1, parameters: { nested: [1, false] } })
     await handlePruneCommand(plain.ctx)
     assert.equal(plain.ctx.state.prune.toolArguments.size, 0)
     const opted = makeCtx(["all", "--tool-arguments"])
-    addTool(opted.ctx.state, "call", "bash", { turn: 1, parameters: { nested: [1, false] } })
+    addTool(opted.ctx.state, "call", "webfetch", { turn: 1, parameters: { nested: [1, false] } })
     await handlePruneCommand(opted.ctx)
     assert.deepEqual([...opted.ctx.state.prune.toolArguments.keys()], ["call"])
     assert.deepEqual(opted.ctx.state.prune.batches[0].argumentToolIds, ["call"])
@@ -291,13 +291,13 @@ test("omitting preview skips cannot expand indexed apply beyond the saved ordina
         tokenCount: 900,
         parameters: { prompt: "brief" },
     })
-    addTool(ctx.state, "saved", "bash", {
+    addTool(ctx.state, "saved", "webfetch", {
         turn: 1,
         tokenCount: 100,
         parameters: { command: "saved" },
     })
     await handlePruneCommand(ctx)
-    assert.deepEqual(ctx.state.prune.preview?.groups, [{ tool: "bash", ids: ["saved"] }])
+    assert.deepEqual(ctx.state.prune.preview?.groups, [{ tool: "webfetch", ids: ["saved"] }])
     ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments"]
     await handlePruneCommand(ctx)
     assert.deepEqual(ctx.state.prune.batches[0].toolIds, ["saved"])
@@ -386,7 +386,7 @@ for (const stale of [
 
 test("argument upgrade and latest undo preserve earlier default marks and savings", async () => {
     const { ctx, sent } = makeCtx(["--older-than", "1"])
-    addTool(ctx.state, "call", "bash", {
+    addTool(ctx.state, "call", "webfetch", {
         turn: 1,
         parameters: { nested: ["large ".repeat(100), false] },
     })
@@ -430,13 +430,13 @@ test("argument upgrade and latest undo preserve earlier default marks and saving
 
 test("argument preview never authorizes indexed apply or expands its saved IDs", async () => {
     const { ctx } = makeCtx(["--older-than", "1"])
-    addTool(ctx.state, "saved", "bash", { turn: 1, parameters: { value: "keep" } })
+    addTool(ctx.state, "saved", "webfetch", { turn: 1, parameters: { value: "keep" } })
     await handlePruneCommand(ctx)
     ctx.args = ["--older-than", "1", "--tool-arguments", "--dry-run"]
     await handlePruneCommand(ctx)
     assert.equal(ctx.state.prune.preview?.toolArguments, true)
     assert.equal(ctx.state.prune.toolArguments.size, 0)
-    addTool(ctx.state, "new", "bash", { turn: 1, tokenCount: 9999, parameters: { value: "keep" } })
+    addTool(ctx.state, "new", "webfetch", { turn: 1, tokenCount: 9999, parameters: { value: "keep" } })
     ctx.args = ["--older-than", "1", "--indexes", "1"]
     await handlePruneCommand(ctx)
     assert.equal(ctx.state.prune.toolArguments.size, 0)
@@ -474,7 +474,7 @@ test("default preview reports only net removed content while rank uses cached we
 test("a later manual preview estimates the updated source part, not a prior request's result", async () => {
     const { ctx, sent } = makeCtx(["--older-than", "1", "--tool-arguments", "--dry-run"])
     const initialInput = { text: "initial" }
-    addTool(ctx.state, "call", "bash", { turn: 1, parameters: initialInput })
+    addTool(ctx.state, "call", "webfetch", { turn: 1, parameters: initialInput })
     const part = ctx.messages[0].parts[0] as any
     const estimateArguments = (input: unknown) =>
         countTokens(JSON.stringify(input) + " " + PRUNED_TOOL_OUTPUT_REPLACEMENT) -
@@ -505,11 +505,11 @@ test("argument modifier alone preserves protections and completed/error status r
     const { ctx } = makeCtx(["--older-than", "1", "--tool-arguments"], {
         protectedTools: ["skill"],
     })
-    addTool(ctx.state, "ordinary", "bash", {
+    addTool(ctx.state, "ordinary", "webfetch", {
         turn: 1,
         parameters: { nested: [1, false, { text: "data" }] },
     })
-    addTool(ctx.state, "failed", "read", {
+    addTool(ctx.state, "failed", "lsp", {
         turn: 1,
         status: "error",
         parameters: { count: 3, flag: false },
@@ -587,7 +587,7 @@ test("argument dry-run and invalid flagged options never commit components or co
 
 test("semantic zero argument upgrades remain reversible without recharging default marks", async () => {
     const { ctx } = makeCtx(["--older-than", "1", "--tool-arguments"])
-    addTool(ctx.state, "call", "bash", { turn: 1 })
+    addTool(ctx.state, "call", "webfetch", { turn: 1 })
     ;(ctx.messages[0].parts[0] as any).state.input = null
     ctx.state.prune.tools.set("call", 12)
     ctx.state.prune.notifiedToolIds.add("call")
@@ -614,11 +614,11 @@ test("restart preserves argument preview IDs and an upgrade undo over a legacy d
         "--older-than",
         "1",
         "--tools",
-        "bash",
+        "webfetch",
         "--tool-arguments",
         "--dry-run",
     ])
-    addTool(ctx.state, "legacy", "bash", { turn: 1, parameters: { nested: [false, 4] } })
+    addTool(ctx.state, "legacy", "webfetch", { turn: 1, parameters: { nested: [false, 4] } })
     ctx.state.prune.tools.set("legacy", 55)
     ctx.state.prune.explicitTools.add("legacy")
     ctx.state.prune.notifiedToolIds.add("legacy")
@@ -634,7 +634,7 @@ test("restart preserves argument preview IDs and an upgrade undo over a legacy d
         ctx.messages,
     )
     assert.equal(restarted.prune.preview?.toolArguments, true)
-    assert.deepEqual(restarted.prune.preview?.groups, [{ tool: "bash", ids: ["legacy"] }])
+    assert.deepEqual(restarted.prune.preview?.groups, [{ tool: "webfetch", ids: ["legacy"] }])
     restarted.currentTurn = 200
     const applyCtx = {
         ...ctx,
@@ -662,9 +662,9 @@ test("restart preserves argument preview IDs and an upgrade undo over a legacy d
 
 test("indexed apply can opt in after a default preview without selecting later calls", async () => {
     const { ctx } = makeCtx(["--older-than", "1", "--dry-run"])
-    addTool(ctx.state, "saved", "bash", { turn: 1, parameters: { text: "remove" } })
+    addTool(ctx.state, "saved", "webfetch", { turn: 1, parameters: { text: "remove" } })
     await handlePruneCommand(ctx)
-    addTool(ctx.state, "later", "bash", { turn: 1, tokenCount: 9999, parameters: { text: "keep" } })
+    addTool(ctx.state, "later", "webfetch", { turn: 1, tokenCount: 9999, parameters: { text: "keep" } })
     ctx.args = ["--older-than", "1", "--indexes", "1", "--tool-arguments"]
     await handlePruneCommand(ctx)
     assert.deepEqual([...ctx.state.prune.tools.keys()], ["saved"])

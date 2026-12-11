@@ -426,7 +426,7 @@ test("two-step telescopic additivity of estimateToolPruneDelta with non-integer 
     const scale = 1.5459
     const part = makeCompletedToolPart(
         "call_tele",
-        "bash",
+        "webfetch",
         {
             command: "git log --stat -n 25",
             description: "Inspect recent commits and file churn across the repository",
@@ -462,7 +462,7 @@ test("two-step telescopic additivity of estimateToolPruneDelta with non-integer 
 
     // End-to-end handlePruneCommand + handleUnpruneCommand round-trip on a calibrated claude-opus-5.5 session
     const state = buildState(200)
-    addTool(state, "call_tele", "bash", { turn: 1 })
+    addTool(state, "call_tele", "webfetch", { turn: 1 })
 
     const u1 = makeUserMessage("u1", "Run git log", "claude-opus-5.5", 100)
     const a1 = makeAssistantMessage(

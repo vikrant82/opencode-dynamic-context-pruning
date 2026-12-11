@@ -118,6 +118,57 @@ test("reasoning requires a real user boundary and remains intact without one", (
     }
 })
 
+test("non-Anthropic subagent reasoning can be selected mid-round only after its step completes", () => {
+    const state = buildState(3)
+    state.isSubAgent = true
+    const old = message("old-model-step", "assistant", [
+        { type: "step-start" },
+        { type: "reasoning", id: "r_completed", text: "completed reasoning" },
+        { type: "step-finish", tokens: { reasoning: 18 } },
+    ])
+    ;(old.info as any).providerID = "OpenAI"
+    ;(old.info as any).modelID = "GPT-4o"
+    const current = message("current-model-step", "assistant", [
+        { type: "step-start" },
+        { type: "reasoning", id: "r_current", text: "still in progress" },
+    ])
+    ;(current.info as any).model = { providerID: "google", modelID: "gemini-2.5-pro" }
+
+    assert.deepEqual(resolveReasoningCandidates(state, [old, current], 1), [
+        { id: "r_completed", tokenCount: 18, providerReported: true },
+    ])
+    assert.deepEqual(resolveReasoningCandidates(state, [old, current], 0), [
+        { id: "r_completed", tokenCount: 18, providerReported: true },
+    ])
+    state.prune.reasoning.set("r_completed", 18)
+    const outbound = [old, current].map((msg) => ({
+        ...msg,
+        parts: msg.parts.map((part) => ({ ...part })),
+    }))
+    pruneReasoning(state, outbound)
+    assert.equal(outbound[0].parts.some((part: any) => part.id === "r_completed"), false)
+    assert.equal(outbound[1].parts.some((part: any) => part.id === "r_current"), true)
+})
+
+test("Anthropic subagent reasoning retains the user boundary for open tool-use turns", () => {
+    const state = buildState(3)
+    state.isSubAgent = true
+    const priorUser = message("anthropic-user", "user", [{ type: "text", text: "continue" }])
+    const active = message("anthropic-active", "assistant", [
+        { type: "step-start" },
+        { type: "reasoning", id: "r_signed", text: "signed thinking" },
+        { type: "tool", callID: "call-tool", tool: "dcp_prune", state: { status: "running" } },
+    ])
+    ;(active.info as any).providerID = "AnThRoPiC"
+    ;(active.info as any).modelID = "cLaUdE-3-7-sonnet"
+    state.prune.reasoning.set("r_signed", 20)
+
+    assert.deepEqual(resolveReasoningCandidates(state, [priorUser, active], 1), [])
+    const outbound = [priorUser, { ...active, parts: active.parts.map((part) => ({ ...part })) }]
+    pruneReasoning(state, outbound)
+    assert.equal(outbound[1].parts.some((part: any) => part.id === "r_signed"), true)
+})
+
 test("reasoning-only commit is persisted and fresh outbound copies lose only selected reasoning", async () => {
     const state = buildState(10)
     activeSessionId = state.sessionId!

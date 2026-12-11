@@ -98,7 +98,15 @@ export interface ManualPruneBatch {
     argumentToolIds?: string[]
     defaultEstTokens?: number
     argumentEstTokens?: number
+    reasoningCount?: number
+    reasoningTokens?: number
     accountingVersion?: 2
+}
+
+export interface PruneRowsSpec {
+    rows: number[]
+    includeTail: boolean
+    includeUnlisted?: boolean
 }
 
 export interface PrunePreviewGroup {
@@ -109,6 +117,8 @@ export interface PrunePreviewGroup {
 export interface PrunePreview {
     olderThan: number
     toolGlobs?: string[]
+    rowsSpec?: PruneRowsSpec
+    listingId?: string
     groups: PrunePreviewGroup[]
     /** Informational only: an apply request must explicitly opt in again. */
     toolArguments?: boolean
@@ -123,6 +133,7 @@ export interface Prune {
     toolArguments: Map<string, number>
     netToolIds: Set<string>
     reasoning: Map<string, number>
+    strippedReminderCallIds: Set<string>
     messages: PruneMessagesState
     explicitTools: Set<string>
     explicitToolArguments: Set<string>
@@ -151,7 +162,10 @@ export interface SystemPromptBreakdown {
     skillItems?: BreakdownItem[]
     agentAndEnv: number
     agentPrompt?: number
+    agentName?: string
+    agentPromptPath?: string
     codeMode?: number
+    codeModeItems?: BreakdownItem[]
     mcpInstructions?: number
     mcpInstructionItems?: BreakdownItem[]
     envAndModel?: number
@@ -185,13 +199,20 @@ export interface DelegatedCompressListing {
     id: string
     createdAt: number
     compaction: number
+    clusteredByLlm?: boolean
     rows: DelegatedCompressListingRow[]
 }
 
 export interface SessionState {
+    inFlightCompress?: {
+        initPromise?: Promise<void>
+        messageIds: Set<string>
+        toolIds: Set<string>
+    }
     pruneEpisode?: {
         baseline?: number
         notifiedReportKey?: string
+        notifiedUserMessageId?: string
         awaitingReportAfter?: string
         appliedHistoryIds?: string[]
         pending?: string
@@ -200,6 +221,7 @@ export interface SessionState {
     delegatedCompressEpisode?: {
         baseline?: number
         notifiedReportKey?: string
+        notifiedUserMessageId?: string
         awaitingReportAfter?: string
         appliedHistoryIds?: string[]
         pending?: string

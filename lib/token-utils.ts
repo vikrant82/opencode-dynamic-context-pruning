@@ -1,5 +1,5 @@
 import { SessionState, WithParts } from "./state"
-import { AssistantMessage, UserMessage } from "@opencode-ai/sdk/v2"
+import { AssistantMessage } from "@opencode-ai/sdk/v2"
 import { Logger } from "./logger"
 import * as _anthropicTokenizer from "@anthropic-ai/tokenizer"
 const anthropicCountTokens = (_anthropicTokenizer.countTokens ??
@@ -8,7 +8,17 @@ const anthropicGetTokenizer = (_anthropicTokenizer.getTokenizer ??
     (_anthropicTokenizer as any).default?.getTokenizer) as
     | typeof _anthropicTokenizer.getTokenizer
     | undefined
-import { getLastUserMessage, isIgnoredUserMessage } from "./messages/query"
+import {
+    getLastUserMessage,
+    isIgnoredUserMessage,
+    isSyntheticInjectedUserMessage,
+    resolveSessionAgent,
+} from "./messages/query"
+import {
+    isPrunedFileContentArg,
+    isPrunedPatchContentArg,
+    isPrunedPeerMessageArg,
+} from "./messages/tool-pruning"
 
 let sharedTokenizer: ReturnType<typeof _anthropicTokenizer.getTokenizer> | null = null
 const MAX_TEXT_TOKEN_CACHE_SIZE = 16384
@@ -88,21 +98,50 @@ export function getCurrentParams(
     agent: string | undefined
     variant: string | undefined
 } {
-    const userMsg = getLastUserMessage(messages)
-    if (!userMsg) {
+    let sourceMessage: WithParts | null = null
+    let sessionModel: { providerID?: string; modelID?: string } | undefined
+    let sessionVariant: string | undefined
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i]!
+        if (msg.info.role === "user" && isIgnoredUserMessage(msg)) continue
+        const info = msg.info as any
+        if (info.v2SessionModel && typeof info.v2SessionModel === "object") {
+            sourceMessage = msg
+            sessionModel = info.v2SessionModel
+            sessionVariant = info.v2SessionVariant
+            break
+        }
+        if (msg.info.role === "assistant" && msg.info.summary === true) continue
+        if (msg.info.role !== "assistant" && msg.info.role !== "user") continue
+        if (msg.info.role === "user" && isSyntheticInjectedUserMessage(msg)) continue
+        sourceMessage = msg
+        break
+    }
+    sourceMessage ??= getLastUserMessage(messages)
+    if (!sourceMessage) {
         logger.debug("No user message found when determining current params")
         return {
             providerId: undefined,
             modelId: undefined,
-            agent: undefined,
+            agent: resolveSessionAgent(messages),
             variant: undefined,
         }
     }
-    const userInfo = userMsg.info as UserMessage
-    const agent: string = userInfo.agent
-    const providerId: string | undefined = userInfo.model?.providerID
-    const modelId: string | undefined = userInfo.model?.modelID
-    const variant: string | undefined = userInfo.model?.variant
+    const info = sourceMessage.info as any
+    const agent = resolveSessionAgent(messages)
+    const providerId: string | undefined = sessionModel
+        ? sessionModel.providerID
+        : sourceMessage.info.role === "assistant"
+          ? info.providerID
+          : info.model?.providerID
+    const modelId: string | undefined = sessionModel
+        ? sessionModel.modelID
+        : sourceMessage.info.role === "assistant"
+          ? info.modelID
+          : info.model?.modelID
+    const variant: string | undefined = sessionModel
+        ? sessionVariant
+        : info.variant ?? info.model?.variant
 
     return { providerId, modelId, agent, variant }
 }
@@ -199,10 +238,17 @@ const PRUNED_PART_PLACEHOLDERS = [
     "[input removed due to failed tool call]",
     "[questions removed - see output for user's answers]",
     "[Peer message body pruned — use /dcp unprune to restore]",
+    "[Superseded dcp_opportunity snapshot omitted]",
 ]
 
 function hasPrunedPlaceholder(value: unknown): boolean {
     if (typeof value === "string") {
+        if (
+            isPrunedPeerMessageArg(value) ||
+            isPrunedFileContentArg(value) ||
+            isPrunedPatchContentArg(value)
+        )
+            return true
         if (!value.includes("[")) return false
         for (const marker of PRUNED_PART_PLACEHOLDERS) {
             if (value === marker || value.includes(marker)) return true

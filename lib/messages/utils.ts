@@ -6,12 +6,25 @@ import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
 import type { UserMessage } from "@opencode-ai/sdk/v2"
 
 const SUMMARY_ID_HASH_LENGTH = 16
+export const DCP_REMINDER_MARKER = "\u200b\u2063DCP_REMINDER\u2063\u200b"
+
+/** Identify Claude-family assistant messages so signed thinking blocks remain protected. */
+export function isAnthropicAssistantMessage(msg: WithParts): boolean {
+    if (msg.info.role !== "assistant") return false
+    const info = msg.info as any
+    const model = info.model ?? (msg as any).model
+    return [info.providerID, info.modelID, model?.providerID, model?.modelID].some(
+        (value) => typeof value === "string" && /anthropic|claude/i.test(value),
+    )
+}
 const DCP_PRUNE_REMINDER_BODY =
     String.raw`DCP prune opportunity \(dry-run\)\n# tool \| calls \| estimated net tokens\n[\s\S]*?\nDCP pruning opportunity: load the dcp-pruning skill and use dcp_prune[^\n]*Preserve content still needed for the active work\.[^\n]*`
 const DCP_DELEGATED_COMPRESS_REMINDER_BODY =
     String.raw`DCP delegated-compress opportunity: \d+ stale topic\(s\) \([^\n]*\)[^\n]*to summarize out-of-band\.`
+const DCP_UNIFIED_REMINDER_BODY =
+    String.raw`DCP context opportunity \(prompt: \d+ tokens(?:; session: [^)\s]+)?\):\n[\s\S]*?\n(?:Autonomous execution is allowed[^\n]*|Subagent context is near budget[^\n]*|Native approval is required where permission is ask; this opportunity does not grant approval\.)`
 const DCP_REMINDER_BLOCK_REGEX = new RegExp(
-    String.raw`(?:\n\n(?:${DCP_PRUNE_REMINDER_BODY}|${DCP_DELEGATED_COMPRESS_REMINDER_BODY})|(?:^|\n)(?:${DCP_PRUNE_REMINDER_BODY}|${DCP_DELEGATED_COMPRESS_REMINDER_BODY})\n*)`,
+    String.raw`(?:\n\n(?:${DCP_PRUNE_REMINDER_BODY}|${DCP_DELEGATED_COMPRESS_REMINDER_BODY}|${DCP_UNIFIED_REMINDER_BODY})|(?:^|\n)(?:${DCP_PRUNE_REMINDER_BODY}|${DCP_DELEGATED_COMPRESS_REMINDER_BODY}|${DCP_UNIFIED_REMINDER_BODY})\n*)`,
     "g",
 )
 
@@ -136,16 +149,31 @@ export const appendReminderToToolPart = (part: ToolPart, reminderText: string): 
         return true
     }
     const baseText = part.state.output.replace(/\n*$/, "")
-    part.state.output = baseText.length > 0 ? `${baseText}\n\n${normalized}` : normalized
+    part.state.output =
+        baseText.length > 0
+            ? `${baseText}\n\n${DCP_REMINDER_MARKER}${normalized}`
+            : `${DCP_REMINDER_MARKER}${normalized}`
     return true
 }
 
 export const stripDcpToolReminders = (text: string): string => {
     if (
         !text.includes("DCP pruning opportunity:") &&
-        !text.includes("DCP delegated-compress opportunity:")
+        !text.includes("DCP delegated-compress opportunity:") &&
+        !text.includes("DCP context opportunity (prompt:")
     ) {
         return text
     }
-    return text.replace(DCP_REMINDER_BLOCK_REGEX, "")
+    const markerIndex = text.lastIndexOf(DCP_REMINDER_MARKER)
+    if (markerIndex >= 0) {
+        const appended = text.slice(markerIndex + DCP_REMINDER_MARKER.length)
+        const runtimeReminder =
+            /^<dcp-runtime-reminder(?:\s+session="[^"]*")?>\nDCP context opportunity \(prompt: \d+ tokens(?:; session: [^)\s]+)?\):\n[\s\S]*\n(?:Autonomous execution is allowed[^\n]*|Subagent context is near budget[^\n]*|Native approval is required where permission is ask; this opportunity does not grant approval\.)\n<\/dcp-runtime-reminder>\s*$/
+        if (runtimeReminder.test(appended)) {
+            // A wrapped reminder is appended by DCP; leave any identical-looking
+            // opportunity text in the host tool's original stdout untouched.
+            return text.slice(0, markerIndex).replace(/\n*$/, "")
+        }
+    }
+    return text.replaceAll(DCP_REMINDER_MARKER, "").replace(DCP_REMINDER_BLOCK_REGEX, "")
 }

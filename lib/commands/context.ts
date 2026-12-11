@@ -42,7 +42,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync } from "fs"
 import { homedir } from "os"
-import { isAbsolute, join, resolve } from "path"
+import { basename, dirname, isAbsolute, join, resolve } from "path"
 import { pathToFileURL } from "url"
 import type { PluginConfig } from "../config"
 import {
@@ -51,6 +51,7 @@ import {
     type HostPermissionSnapshot,
 } from "../host-permissions"
 import type { Logger } from "../logger"
+import { resolveSessionAgent } from "../messages/query"
 import {
     saveSessionState,
     type BreakdownItem,
@@ -69,6 +70,7 @@ import {
     PEER_MESSAGE_TOOL_NAME,
 } from "../messages/query"
 import { PRUNED_TOOL_OUTPUT_REPLACEMENT } from "../messages/prune"
+import { isPeerDispatchToolName } from "../protected-patterns"
 import { isMessageCompacted } from "../state/utils"
 import {
     countTokens,
@@ -78,7 +80,15 @@ import {
     scaleTokenCount,
 } from "../token-utils"
 import type { AssistantMessage, TextPart, ToolPart } from "@opencode-ai/sdk/v2"
-import { applyToolPruneEffects } from "../messages/tool-pruning"
+import {
+    applyToolPruneEffects,
+    isFileMutationStubToolName,
+    isPrunedFileContentArg,
+    isPrunedPatchContentArg,
+    isPrunedPeerMessageArg,
+    PRUNED_PATCH_CONTENT_STANDALONE_RE,
+    PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
+} from "../messages/tool-pruning"
 
 export interface ContextCommandContext {
     client: any
@@ -133,7 +143,14 @@ export interface TokenBreakdown {
     toolsInContextCount: number
     prunedTokens: number
     prunedToolCount: number
+    prunedReasoningCount?: number
+    prunedReasoningTokens?: number
     prunedMessageCount: number
+    compressedMessageCount?: number
+    compressedToolCount?: number
+    compressedGrossTokens?: number
+    compressedNetTokens?: number
+    estimateGap?: number
     total: number
     toolDefaultPruneTokens: number
     toolArgumentPruneTokens: number
@@ -272,8 +289,156 @@ export function scaleBreakdownItems(
     return result
 }
 
+export interface AnalyzeRawSystemPromptOptions {
+    agentName?: string
+    workingDirectory?: string
+}
+
+export function resolveAgentPromptSourcePath(
+    agentName?: string,
+    workingDirectory?: string,
+): string | undefined {
+    const cleanAgent = agentName?.trim()
+    if (!cleanAgent || !/^[A-Za-z0-9_.-]+$/.test(cleanAgent)) {
+        return undefined
+    }
+    const home = homedir()
+    const configDir =
+        process.env.OPENCODE_CONFIG_DIR ||
+        join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
+    const candidates: string[] = []
+    if (workingDirectory) {
+        candidates.push(
+            join(workingDirectory, ".opencode", "agents", `${cleanAgent}.md`),
+            join(workingDirectory, ".opencode", "agent", `${cleanAgent}.md`),
+        )
+    }
+    candidates.push(
+        join(configDir, "agents", `${cleanAgent}.md`),
+        join(configDir, "agent", `${cleanAgent}.md`),
+    )
+    if (basename(dirname(configDir)) === "profiles") {
+        candidates.push(join(configDir, "..", "..", "agents", `${cleanAgent}.md`))
+    }
+    candidates.push(
+        join(home, ".config", "opencode", "agents", `${cleanAgent}.md`),
+        join(home, ".config", "opencode", "agent", `${cleanAgent}.md`),
+    )
+    for (const candidate of candidates) {
+        if (!existsSync(candidate)) continue
+        try {
+            const real = realpathSync(candidate)
+            return formatInstructionPathLabel(real)
+        } catch {
+            return formatInstructionPathLabel(candidate)
+        }
+    }
+    return undefined
+}
+
+function formatSkillItemLabel(
+    rawId: string,
+    rawName: string,
+    fallbackIndex: number,
+): string {
+    const id = rawId.trim()
+    const name = rawName.trim()
+    if (id && name && id !== name) {
+        return `${id} (${name})`
+    }
+    return id || name || `skill_${fallbackIndex}`
+}
+
+const BUILTIN_SKILL_DISPLAY_NAME_TO_ID: Record<string, string> = {
+    OpenCode: "opencode",
+    Report: "report",
+}
+
+function parseCodeModeCatalogItems(
+    codeModeChunks: ReadonlyArray<string>,
+    totalCodeModeTokens: number,
+): BreakdownItem[] {
+    if (codeModeChunks.length === 0 || totalCodeModeTokens <= 0) {
+        return []
+    }
+    const preambleLines: string[] = []
+    const namespaceLines = new Map<string, string[]>()
+    const declaredToolCounts = new Map<string, number>()
+    const seenToolCounts = new Map<string, number>()
+    let currentNamespace: string | undefined
+
+    const allLines = codeModeChunks.join("\n").split(/\r?\n/)
+    for (const line of allLines) {
+        const trimmed = line.trim()
+        if (!trimmed) {
+            if (currentNamespace) {
+                namespaceLines.get(currentNamespace)?.push(line)
+            } else {
+                preambleLines.push(line)
+            }
+            continue
+        }
+        const nsHeaderMatch = trimmed.match(/^-+\s+([A-Za-z0-9_.-]+)\s+\((\d+)\s+tools?\)/i)
+        if (nsHeaderMatch) {
+            const ns = nsHeaderMatch[1]!
+            const count = Number(nsHeaderMatch[2])
+            currentNamespace = ns
+            if (Number.isFinite(count) && count > 0) {
+                declaredToolCounts.set(ns, count)
+            }
+            const list = namespaceLines.get(ns) ?? []
+            list.push(line)
+            namespaceLines.set(ns, list)
+            continue
+        }
+        const toolSigMatch = trimmed.match(/^-+\s+tools\.([A-Za-z0-9_.-]+)\.([A-Za-z0-9_.-]+)\s*\(/)
+        if (toolSigMatch) {
+            const ns = toolSigMatch[1]!
+            currentNamespace = ns
+            seenToolCounts.set(ns, (seenToolCounts.get(ns) ?? 0) + 1)
+            const list = namespaceLines.get(ns) ?? []
+            list.push(line)
+            namespaceLines.set(ns, list)
+            continue
+        }
+        if (trimmed.startsWith("#") || !currentNamespace) {
+            currentNamespace = undefined
+            preambleLines.push(line)
+        } else {
+            const list = namespaceLines.get(currentNamespace) ?? []
+            list.push(line)
+            namespaceLines.set(currentNamespace, list)
+        }
+    }
+
+    const rawItems: BreakdownItem[] = []
+    for (const [ns, lines] of namespaceLines.entries()) {
+        const text = lines.join("\n").trim()
+        if (!text) continue
+        const count = declaredToolCounts.get(ns) ?? seenToolCounts.get(ns) ?? 0
+        const label =
+            count > 0 ? `${ns} (${count} ${count === 1 ? "tool" : "tools"})` : ns
+        rawItems.push({
+            label,
+            tokens: countTokens(text),
+        })
+    }
+    rawItems.sort((a, b) => b.tokens - a.tokens || a.label.localeCompare(b.label))
+
+    const preambleText = preambleLines.join("\n").trim()
+    if (preambleText) {
+        rawItems.push({
+            label: "Preamble",
+            tokens: countTokens(preambleText),
+        })
+    }
+
+    return scaleBreakdownItems(rawItems, totalCodeModeTokens)
+}
+
 export function analyzeRawSystemPrompt(
     preDcpSystemParts: string[],
+    options?: AnalyzeRawSystemPromptOptions,
 ): SystemPromptBreakdown {
     const instructionChunks: string[] = []
     const instructionTokensByFile = new Map<string, number>()
@@ -311,15 +476,31 @@ export function analyzeRawSystemPrompt(
                     for (const match of marker.text.matchAll(SKILL_ENTRY_REGEX)) {
                         const fullSkillXml = match[0].trim()
                         const inner = match[1] ?? ""
-                        const nameMatch =
-                            inner.match(/<name>([\s\S]*?)<\/name>/) ??
-                            inner.match(/<id>([\s\S]*?)<\/id>/)
-                        const skillName =
-                            nameMatch?.[1]?.trim() || `skill_${skillCount + 1}`
+                        const idMatch = inner.match(/<id>([\s\S]*?)<\/id>/)
+                        const nameMatch = inner.match(/<name>([\s\S]*?)<\/name>/)
+                        const locMatch = inner.match(/<location>([\s\S]*?)<\/location>/)
+                        let rawId = idMatch?.[1]?.trim() || ""
+                        const rawName = nameMatch?.[1]?.trim() || ""
+                        if (!rawId && locMatch?.[1]) {
+                            const locDir = locMatch[1]
+                                .trim()
+                                .match(/\/([^/]+)\/SKILL\.md$/i)
+                            if (locDir?.[1]) {
+                                rawId = decodeURIComponent(locDir[1])
+                            }
+                        }
+                        if (!rawId && rawName && BUILTIN_SKILL_DISPLAY_NAME_TO_ID[rawName]) {
+                            rawId = BUILTIN_SKILL_DISPLAY_NAME_TO_ID[rawName]!
+                        }
+                        const skillLabel = formatSkillItemLabel(
+                            rawId,
+                            rawName,
+                            skillCount + 1,
+                        )
                         const tokens = countTokens(fullSkillXml)
                         skillTokensByName.set(
-                            skillName,
-                            (skillTokensByName.get(skillName) ?? 0) + tokens,
+                            skillLabel,
+                            (skillTokensByName.get(skillLabel) ?? 0) + tokens,
                         )
                         skillCount += 1
                     }
@@ -390,8 +571,15 @@ export function analyzeRawSystemPrompt(
 
     const agentPrompt =
         agentPromptChunks.length > 0 ? countTokens(agentPromptChunks.join("\n")) : 0
+    const agentName = options?.agentName?.trim() || undefined
+    const agentPromptPath = resolveAgentPromptSourcePath(
+        agentName,
+        options?.workingDirectory,
+    )
     const codeMode =
         codeModeChunks.length > 0 ? countTokens(codeModeChunks.join("\n")) : 0
+    const codeModeItems =
+        codeMode > 0 ? parseCodeModeCatalogItems(codeModeChunks, codeMode) : undefined
     const mcpInstructions =
         mcpChunks.length > 0 ? countTokens(mcpChunks.join("\n")) : 0
     const rawMcpItems = [...mcpTokensByServer.entries()]
@@ -412,7 +600,10 @@ export function analyzeRawSystemPrompt(
         skillItems,
         agentAndEnv,
         agentPrompt,
+        ...(agentName ? { agentName } : {}),
+        ...(agentPromptPath ? { agentPromptPath } : {}),
         codeMode,
+        ...(codeModeItems && codeModeItems.length > 0 ? { codeModeItems } : {}),
         mcpInstructions,
         mcpInstructionItems,
         envAndModel,
@@ -457,6 +648,7 @@ export function groupToolSchemas(
     tools: Array<{ id: string; description?: string; parameters?: unknown }>,
     hostPermissions?: HostPermissionSnapshot,
     agentName?: string,
+    options?: { alreadyFiltered?: boolean },
 ): ToolSchemaGroup[] {
     const mcpGroups = new Map<string, { tokens: number; toolCount: number }>()
     const coreTools: BreakdownItem[] = []
@@ -467,7 +659,12 @@ export function groupToolSchemas(
 
     for (const tool of tools) {
         if (!tool?.id || tool.id === "invalid") continue
-        if (isToolDisabledByPermissions(tool.id, hostPermissions, agentName)) continue
+        if (
+            !options?.alreadyFiltered &&
+            isToolDisabledByPermissions(tool.id, hostPermissions, agentName)
+        ) {
+            continue
+        }
 
         const schemaText = `${tool.id}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters ?? {})}`
         const tokens = countTokens(schemaText)
@@ -522,7 +719,53 @@ export function groupToolSchemas(
     return groups
 }
 
-export function analyzeContextTokens(state: SessionState, messages: WithParts[]): TokenBreakdown {
+function extractSessionAgentName(messages: WithParts[]): string | undefined {
+    return resolveSessionAgent(messages)
+}
+
+function normalizeSkillBreakdownItems(
+    items: ReadonlyArray<BreakdownItem>,
+    workingDirectory?: string,
+): BreakdownItem[] {
+    let diskMap: Map<string, string> | undefined
+    return items.map((item) => {
+        const label = item.label.trim()
+        if (!label || label.includes("(")) {
+            return item
+        }
+        const builtinId = BUILTIN_SKILL_DISPLAY_NAME_TO_ID[label]
+        if (builtinId && builtinId !== label) {
+            return {
+                label: `${builtinId} (${label})`,
+                tokens: item.tokens,
+            }
+        }
+        if (!diskMap) {
+            diskMap = new Map<string, string>()
+            for (const sk of discoverSkillsFromDisk(workingDirectory)) {
+                if (!sk.location || !sk.name) continue
+                const m = sk.location.replace(/\\/g, "/").match(/\/([^/]+)\/SKILL\.md$/i)
+                if (m?.[1] && m[1] !== sk.name) {
+                    diskMap.set(sk.name, m[1])
+                }
+            }
+        }
+        const mappedId = diskMap.get(label)
+        if (mappedId && mappedId !== label) {
+            return {
+                label: `${mappedId} (${label})`,
+                tokens: item.tokens,
+            }
+        }
+        return item
+    })
+}
+
+export function analyzeContextTokens(
+    state: SessionState,
+    messages: WithParts[],
+    options?: { workingDirectory?: string },
+): TokenBreakdown {
     const breakdown: TokenBreakdown = {
         system: 0,
         systemPrompt: undefined,
@@ -544,9 +787,16 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         topTools: [],
         toolCount: 0,
         toolsInContextCount: 0,
-        prunedTokens: state.stats.totalPruneTokens,
+        prunedTokens: 0,
         prunedToolCount: 0,
+        prunedReasoningCount: 0,
+        prunedReasoningTokens: 0,
         prunedMessageCount: 0,
+        compressedMessageCount: 0,
+        compressedToolCount: 0,
+        compressedGrossTokens: 0,
+        compressedNetTokens: 0,
+        estimateGap: 0,
         total: 0,
         toolDefaultPruneTokens: state.stats.toolDefaultPruneTokens,
         toolArgumentPruneTokens: state.stats.toolArgumentPruneTokens,
@@ -610,6 +860,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
     let peerMessageCount = 0
     const allToolIds = new Set<string>()
     const activeToolIds = new Set<string>()
+    const toolsInContextIds = new Set<string>()
     const prunedByMessageToolIds = new Set<string>()
     const allMessageIds = new Set<string>()
 
@@ -641,17 +892,42 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                 }
 
                 if (!isCompacted) {
-                    const isPruned = Boolean(
-                        toolPart.callID &&
-                            (state.prune.tools.has(toolPart.callID) ||
-                                state.prune.toolArguments.has(toolPart.callID)),
+                    const defaultPruned = Boolean(
+                        toolPart.callID && state.prune.tools.has(toolPart.callID),
                     )
+                    const argumentsPruned = Boolean(
+                        toolPart.callID && state.prune.toolArguments.has(toolPart.callID),
+                    )
+                    const isPruned = defaultPruned || argumentsPruned
                     const effective = structuredClone(toolPart)
+                    if (
+                        toolPart.callID &&
+                        effective.state &&
+                        (effective.state.input === undefined ||
+                            (typeof effective.state.input === "object" &&
+                                effective.state.input !== null &&
+                                Object.keys(effective.state.input as Record<string, unknown>)
+                                    .length === 0))
+                    ) {
+                        const cachedParams = state.toolParameters.get(toolPart.callID)?.parameters
+                        if (
+                            cachedParams &&
+                            typeof cachedParams === "object" &&
+                            Object.keys(cachedParams as Record<string, unknown>).length > 0
+                        ) {
+                            effective.state.input = structuredClone(cachedParams)
+                        }
+                    }
                     applyToolPruneEffects(effective, {
-                        defaultPruned: state.prune.tools.has(toolPart.callID),
-                        argumentsPruned: state.prune.toolArguments.has(toolPart.callID),
-                        explicitDefault: state.prune.explicitTools.has(toolPart.callID),
-                        explicitArguments: state.prune.explicitToolArguments.has(toolPart.callID),
+                        defaultPruned,
+                        argumentsPruned,
+                        explicitDefault: Boolean(
+                            toolPart.callID && state.prune.explicitTools.has(toolPart.callID),
+                        ),
+                        explicitArguments: Boolean(
+                            toolPart.callID &&
+                                state.prune.explicitToolArguments.has(toolPart.callID),
+                        ),
                     })
                     let inputStr: string | undefined
                     if (effective.state?.input) {
@@ -667,7 +943,54 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                         toolOutputParts.push(outputStr)
                     }
 
-                    if (!isPruned && toolPart.callID) {
+                    const inputWasPruned =
+                        argumentsPruned ||
+                        (defaultPruned &&
+                            (effective.state?.status === "error" || toolPart.tool === "question"))
+                    let activeInputStr: string | undefined
+                    if (!inputWasPruned) {
+                        activeInputStr =
+                            inputStr && inputStr !== "" && inputStr !== "{}" ? inputStr : undefined
+                    } else if (
+                        (isPeerDispatchToolName(toolPart.tool) ||
+                            isFileMutationStubToolName(toolPart.tool)) &&
+                        effective.state?.input &&
+                        typeof effective.state.input === "object" &&
+                        !Array.isArray(effective.state.input)
+                    ) {
+                        const retainedPeerEntries = Object.entries(
+                            effective.state.input as Record<string, unknown>,
+                        )
+                            .filter(
+                                ([, value]) =>
+                                    value !== PRUNED_TOOL_ERROR_INPUT_REPLACEMENT &&
+                                    !isPrunedPeerMessageArg(value) &&
+                                    !isPrunedFileContentArg(value) &&
+                                    !(
+                                        typeof value === "string" &&
+                                        PRUNED_PATCH_CONTENT_STANDALONE_RE.test(value)
+                                    ),
+                            )
+                            .map(([key, value]) => [
+                                key,
+                                typeof value === "string" && isPrunedPatchContentArg(value)
+                                    ? value.replace(/\n\[pruned patch content: \d+ chars\]$/, "")
+                                    : value,
+                            ])
+                        activeInputStr =
+                            retainedPeerEntries.length > 0
+                                ? JSON.stringify(Object.fromEntries(retainedPeerEntries))
+                                : undefined
+                    }
+                    const hasRemainingInput = activeInputStr !== undefined
+                    const hasRemainingOutput =
+                        !defaultPruned &&
+                        (outputStr !== undefined ||
+                            (effective.state?.status === "error" &&
+                                Boolean((effective.state as any)?.error)))
+
+                    if ((!isPruned || hasRemainingInput || hasRemainingOutput) && toolPart.callID) {
+                        toolsInContextIds.add(toolPart.callID)
                         const toolName = toolPart.tool || "unknown"
                         let acc = activeToolAccumulator.get(toolName)
                         if (!acc) {
@@ -675,21 +998,21 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                             activeToolAccumulator.set(toolName, acc)
                         }
                         acc.count++
-                        if (inputStr !== undefined) {
-                            acc.inputParts.push(inputStr)
+                        if (activeInputStr !== undefined) acc.inputParts.push(activeInputStr)
+                        if (!defaultPruned) {
+                            if (outputStr !== undefined) {
+                                acc.outputParts.push(outputStr)
+                            } else if (
+                                effective.state?.status === "error" &&
+                                (effective.state as any)?.error
+                            ) {
+                                const errVal = (effective.state as any).error
+                                acc.outputParts.push(
+                                    typeof errVal === "string" ? errVal : JSON.stringify(errVal),
+                                )
+                            }
                         }
-                        if (outputStr !== undefined) {
-                            acc.outputParts.push(outputStr)
-                        } else if (
-                            effective.state?.status === "error" &&
-                            (effective.state as any)?.error
-                        ) {
-                            const errVal = (effective.state as any).error
-                            acc.outputParts.push(
-                                typeof errVal === "string" ? errVal : JSON.stringify(errVal),
-                            )
-                        }
-                        if (toolName === "skill") {
+                        if (toolName === "skill" && !defaultPruned) {
                             const skillName = extractSkillCallName(
                                 toolPart,
                                 effective,
@@ -701,7 +1024,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                                 skillAcc = { inputParts: [], outputParts: [] }
                                 loadedSkillAccumulator.set(skillName, skillAcc)
                             }
-                            if (inputStr !== undefined) {
+                            if (!inputWasPruned && inputStr !== undefined) {
                                 skillAcc.inputParts.push(inputStr)
                             }
                             if (outputStr !== undefined) {
@@ -730,6 +1053,9 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                         prunedByMessageToolIds.add(textPart.id)
                     }
                 }
+                if (!isIgnoredUser && !(textPart as any).ignored && !foundFirstUser) {
+                    firstUserText += textPart.text || ""
+                }
                 if (!isCompacted && !isIgnoredUser && !(textPart as any).ignored) {
                     let text = textPart.text || ""
                     const isPeerPruned = isPeerPart && state.prune.tools.has(textPart.id)
@@ -741,6 +1067,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                     if (isPeerPart) {
                         peerMessageTextParts.push(text)
                         if (!isPeerPruned) {
+                            toolsInContextIds.add(textPart.id)
                             peerMessageCount++
                             let acc = activeToolAccumulator.get(PEER_MESSAGE_TOOL_NAME)
                             if (!acc) {
@@ -750,9 +1077,6 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                             acc.count++
                             acc.outputParts.push(text)
                         }
-                    }
-                    if (!foundFirstUser) {
-                        firstUserText += text
                     }
                 }
             } else if (msg.info.role === "assistant" && !isCompacted && !(part as any).ignored) {
@@ -787,24 +1111,32 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         }
     }
 
-    const prunedToolIds = new Set<string>([...prunedByToolIds, ...prunedByMessageToolIds])
-    const toolsInContextCount = [...activeToolIds].filter((id) => !prunedByToolIds.has(id)).length
-
-    let prunedMessageCount = 0
+    let compressedMessageCount = 0
     for (const [id, entry] of state.prune.messages.byMessageId) {
         if (allMessageIds.has(id) && entry.activeBlockIds.length > 0) {
-            prunedMessageCount++
+            compressedMessageCount++
         }
     }
 
-    breakdown.toolCount = allToolIds.size
-    breakdown.toolsInContextCount = toolsInContextCount
-    breakdown.prunedToolCount = prunedToolIds.size
-    breakdown.prunedMessageCount = prunedMessageCount
-    breakdown.peerMessageCount = peerMessageCount
+    let prunedReasoningTokens = 0
+    for (const tokens of state.prune.reasoning.values()) {
+        if (typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0) {
+            prunedReasoningTokens += tokens
+        }
+    }
 
     const scale = getTokenCalibrationScale(messages, state)
-    breakdown.prunedTokens = scaleTokenCount(state.stats.totalPruneTokens, scale)
+
+    breakdown.toolCount = allToolIds.size
+    breakdown.toolsInContextCount = toolsInContextIds.size
+    breakdown.prunedToolCount = prunedByToolIds.size
+    breakdown.prunedReasoningCount = state.prune.reasoning.size
+    breakdown.prunedReasoningTokens = scaleTokenCount(prunedReasoningTokens, scale)
+    breakdown.prunedMessageCount = compressedMessageCount
+    breakdown.compressedMessageCount = compressedMessageCount
+    breakdown.compressedToolCount = prunedByMessageToolIds.size
+    breakdown.peerMessageCount = peerMessageCount
+
     const firstUserTokens = scaleTokenCount(countTokens(firstUserText), scale)
     breakdown.user = scaleTokenCount(countTokens(userTextParts.join("\n")), scale)
     breakdown.peerMessages =
@@ -902,6 +1234,21 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                     const agentAndEnv =
                         agentPrompt + codeMode + mcpInstructions + envAndModel + other
 
+                    const resolvedAgentName =
+                        rawB.agentName || extractSessionAgentName(messages)
+                    const resolvedAgentPromptPath =
+                        rawB.agentPromptPath ||
+                        resolveAgentPromptSourcePath(
+                            resolvedAgentName,
+                            options?.workingDirectory,
+                        )
+                    const normalizedSkillItems = rawB.skillItems
+                        ? normalizeSkillBreakdownItems(
+                              scaleBreakdownItems(rawB.skillItems, skills),
+                              options?.workingDirectory,
+                          )
+                        : undefined
+
                     breakdown.promptBreakdown = {
                         instructions,
                         ...(rawB.instructionFiles !== undefined
@@ -914,12 +1261,24 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                             : {}),
                         ...(rawB.skills !== undefined ? { skills } : {}),
                         ...(rawB.skillCount !== undefined ? { skillCount: rawB.skillCount } : {}),
-                        ...(rawB.skillItems !== undefined
-                            ? { skillItems: scaleBreakdownItems(rawB.skillItems, skills) }
+                        ...(normalizedSkillItems !== undefined
+                            ? { skillItems: normalizedSkillItems }
                             : {}),
                         agentAndEnv,
                         agentPrompt,
+                        ...(resolvedAgentName ? { agentName: resolvedAgentName } : {}),
+                        ...(resolvedAgentPromptPath
+                            ? { agentPromptPath: resolvedAgentPromptPath }
+                            : {}),
                         codeMode,
+                        ...(rawB.codeModeItems !== undefined
+                            ? {
+                                  codeModeItems: scaleBreakdownItems(
+                                      rawB.codeModeItems,
+                                      codeMode,
+                                  ),
+                              }
+                            : {}),
                         mcpInstructions,
                         ...(rawB.mcpInstructionItems !== undefined
                             ? {
@@ -987,6 +1346,8 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
 
     const activeBlocks: ActiveCompressionBlockSummary[] = []
     let rawCompressedTotal = 0
+    let unscaledCompressedGrossTotal = 0
+    let scaledCompressedGrossTotal = 0
     const sortedBlockIds = [...state.prune.messages.activeBlockIds].sort((a, b) => a - b)
     for (const blockId of sortedBlockIds) {
         const block = state.prune.messages.blocksById.get(blockId)
@@ -997,6 +1358,9 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         const rawBlockSummaryTokens =
             block.summaryTokens > 0 ? block.summaryTokens : countTokens(block.summary || "")
         const summaryTokens = scaleTokenCount(rawBlockSummaryTokens, scale)
+        const grossBlockTokens = Math.max(0, block.compressedTokens || 0)
+        unscaledCompressedGrossTotal += grossBlockTokens
+        scaledCompressedGrossTotal += scaleTokenCount(grossBlockTokens, scale)
         const messageCount =
             block.effectiveMessageIds?.length || block.directMessageIds?.length || 0
         activeBlocks.push({
@@ -1009,38 +1373,56 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         rawCompressedTotal += summaryTokens
     }
     breakdown.activeBlocks = activeBlocks
-
-    if (breakdown.total > 0) {
-        const remainingBeforeAssistant = Math.max(
-            0,
-            breakdown.total - breakdown.system - breakdown.user - breakdown.tools,
-        )
-        breakdown.compressed = Math.min(remainingBeforeAssistant, rawCompressedTotal)
-    } else {
-        breakdown.compressed = rawCompressedTotal
-    }
-
-    breakdown.assistant = Math.max(
+    breakdown.compressed = rawCompressedTotal
+    breakdown.compressedGrossTokens = scaledCompressedGrossTotal
+    breakdown.compressedNetTokens = Math.max(
         0,
-        breakdown.total -
-            breakdown.system -
-            breakdown.user -
-            breakdown.tools -
-            breakdown.compressed,
+        scaledCompressedGrossTotal - breakdown.compressed,
     )
+
+    const knownToolPruneTokens =
+        (state.stats.toolDefaultPruneTokens || 0) + (state.stats.toolArgumentPruneTokens || 0)
+    const nonCompressionTotalPrune = Math.max(
+        0,
+        (state.stats.totalPruneTokens || 0) - unscaledCompressedGrossTotal,
+    )
+    const baseToolPruneTokens =
+        knownToolPruneTokens > 0 || state.prune.messages.activeBlockIds.size > 0
+            ? Math.max(knownToolPruneTokens, nonCompressionTotalPrune)
+            : state.stats.totalPruneTokens || 0
+    breakdown.toolDefaultPruneTokens = scaleTokenCount(
+        state.stats.toolDefaultPruneTokens || 0,
+        scale,
+    )
+    breakdown.toolArgumentPruneTokens = scaleTokenCount(
+        state.stats.toolArgumentPruneTokens || 0,
+        scale,
+    )
+    breakdown.prunedReasoningTokens = scaleTokenCount(prunedReasoningTokens, scale)
+    breakdown.prunedTokens =
+        scaleTokenCount(baseToolPruneTokens, scale) + breakdown.prunedReasoningTokens
 
     const estAssistantText = scaleTokenCount(countTokens(assistantTextParts.join("\n")), scale)
     const estAssistantReasoning = scaleTokenCount(
         countTokens(assistantReasoningParts.join("\n")),
         scale,
     )
-    if (estAssistantReasoning > 0 || apiReasoning > 0) {
-        breakdown.assistantText = Math.min(breakdown.assistant, estAssistantText)
-        breakdown.assistantReasoning = Math.max(0, breakdown.assistant - breakdown.assistantText)
-    } else {
-        breakdown.assistantText = breakdown.assistant
-        breakdown.assistantReasoning = 0
-    }
+    breakdown.assistantText = estAssistantText
+    breakdown.assistantReasoning =
+        estAssistantReasoning > 0
+            ? estAssistantReasoning
+            : state.prune.reasoning.size > 0
+              ? 0
+              : apiReasoning
+    breakdown.assistant = breakdown.assistantText + breakdown.assistantReasoning
+
+    const attributedTotal =
+        breakdown.system +
+        breakdown.user +
+        breakdown.assistant +
+        breakdown.tools +
+        breakdown.compressed
+    breakdown.estimateGap = breakdown.total > 0 ? breakdown.total - attributedTotal : 0
 
     const topTools: ToolTokenSummary[] = []
     for (const [tool, acc] of activeToolAccumulator) {
@@ -1128,10 +1510,9 @@ function extractSkillCallName(
 }
 
 function createBar(value: number, maxValue: number, width: number, char: string = "█"): string {
-    if (maxValue === 0) return ""
-    const filled = Math.round((value / maxValue) * width)
-    const bar = char.repeat(Math.max(0, filled))
-    return bar
+    if (maxValue <= 0 || value <= 0) return ""
+    const filled = Math.min(width, Math.max(0, Math.round((value / maxValue) * width)))
+    return char.repeat(filled)
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -1244,14 +1625,22 @@ export function formatContextMessage(
                         children: pb.skillItems,
                     })
                 }
+                const agentPromptLabel = pb.agentName
+                    ? `Agent prompt (${pb.agentName})`
+                    : "Agent prompt"
                 promptSections.push({
-                    label: "Agent prompt",
+                    label: agentPromptLabel,
                     value: pb.agentPrompt ?? 0,
+                    children:
+                        pb.agentPromptPath && (pb.agentPrompt ?? 0) > 0
+                            ? [{ label: pb.agentPromptPath, tokens: pb.agentPrompt ?? 0 }]
+                            : undefined,
                 })
                 if ((pb.codeMode ?? 0) > 0) {
                     promptSections.push({
                         label: "Code Mode catalog",
                         value: pb.codeMode!,
+                        children: pb.codeModeItems,
                     })
                 }
                 if (
@@ -1378,6 +1767,14 @@ export function formatContextMessage(
         })
     }
 
+    if ((breakdown.estimateGap ?? 0) !== 0) {
+        rows.push({
+            label: "Unattributed/estimate gap",
+            value: breakdown.estimateGap!,
+            char: "·",
+        })
+    }
+
     const maxLabelLen = Math.max(...rows.map((r) => r.label.length))
 
     lines.push("╭───────────────────────────────────────────────────────────╮")
@@ -1430,27 +1827,39 @@ export function formatContextMessage(
 
     lines.push("Summary:")
 
+    const compressedToolsSuffix =
+        (breakdown.compressedToolCount ?? 0) > 0
+            ? `, ${breakdown.compressedToolCount} tools`
+            : ""
+    const compressedGrossSuffix =
+        (breakdown.compressedGrossTokens ?? 0) > 0
+            ? ` — ~${formatTokenCount(breakdown.compressedGrossTokens!)} gross → net ~${formatTokenCount(breakdown.compressedNetTokens ?? 0)}`
+            : ""
+
     if (breakdown.activeBlocks.length === 1) {
         const b = breakdown.activeBlocks[0]
         lines.push(
-            `  Compressed:      1 summary in context (${b.displayId}: ~${formatTokenCount(b.summaryTokens)} replacing ${b.messageCount} messages)`,
+            `  Compressed:      1 summary in context (${b.displayId}: ~${formatTokenCount(b.summaryTokens)} replacing ${b.messageCount} messages)${compressedToolsSuffix}${compressedGrossSuffix}`,
         )
     } else if (breakdown.activeBlocks.length > 1) {
         const blockIds = breakdown.activeBlocks.map((b) => b.displayId).join(", ")
+        const msgCount = breakdown.compressedMessageCount ?? breakdown.prunedMessageCount
         lines.push(
-            `  Compressed:      ${breakdown.activeBlocks.length} summaries in context (${blockIds}: ~${formatTokenCount(breakdown.compressed)} replacing ${breakdown.prunedMessageCount} messages)`,
+            `  Compressed:      ${breakdown.activeBlocks.length} summaries in context (${blockIds}: ~${formatTokenCount(breakdown.compressed)} replacing ${msgCount} messages)${compressedToolsSuffix}${compressedGrossSuffix}`,
         )
     }
 
     if (
         breakdown.prunedTokens !== 0 ||
         breakdown.prunedToolCount > 0 ||
-        breakdown.prunedMessageCount > 0
+        (breakdown.prunedReasoningCount ?? 0) > 0 ||
+        breakdown.activeBlocks.length > 0
     ) {
-        const pruned = []
+        const pruned: string[] = []
         if (breakdown.prunedToolCount > 0) pruned.push(`${breakdown.prunedToolCount} tools`)
-        if (breakdown.prunedMessageCount > 0)
-            pruned.push(`${breakdown.prunedMessageCount} messages`)
+        if ((breakdown.prunedReasoningCount ?? 0) > 0)
+            pruned.push(`${breakdown.prunedReasoningCount} reasoning`)
+        if (pruned.length === 0) pruned.push("0 tools")
         lines.push(
             `  Pruned:          ${pruned.join(", ")} (~${formatTokenCount(breakdown.prunedTokens)})`,
         )
@@ -1458,9 +1867,20 @@ export function formatContextMessage(
     } else {
         lines.push(`  Current context: ~${formatTokenCount(breakdown.total)}`)
     }
+    const netToolReduction =
+        (breakdown.toolDefaultPruneTokens ?? 0) + (breakdown.toolArgumentPruneTokens ?? 0)
+    const netCompressionReduction = breakdown.compressedNetTokens ?? 0
+    const totalNetReduction =
+        netToolReduction + netCompressionReduction + (breakdown.prunedReasoningTokens ?? 0)
     lines.push(
-        `  Known estimated net tool-payload reduction: ~${formatTokenCount((breakdown.toolDefaultPruneTokens ?? 0) + (breakdown.toolArgumentPruneTokens ?? 0))}`,
+        `  Known estimated net tool-payload reduction: ~${formatTokenCount(netToolReduction)}`,
     )
+    if (breakdown.activeBlocks.length > 0 || (breakdown.compressedGrossTokens ?? 0) > 0) {
+        lines.push(
+            `  Known estimated net compression reduction: ~${formatTokenCount(netCompressionReduction)} (~${formatTokenCount(breakdown.compressedGrossTokens ?? 0)} gross → ~${formatTokenCount(breakdown.compressed)} summaries)`,
+        )
+    }
+    lines.push(`  Known estimated net reduction: ~${formatTokenCount(totalNetReduction)}`)
     if (breakdown.hasArgumentPrunes)
         lines.push(
             `  Explicit argument contribution: ~${formatTokenCount(breakdown.toolArgumentPruneTokens)} (included in total)`,
@@ -1879,11 +2299,11 @@ export async function enrichSystemBreakdown(ctx: ContextCommandContext): Promise
 }
 
 export async function handleContextCommand(ctx: ContextCommandContext): Promise<void> {
-    const { client, state, logger, sessionId, messages, args } = ctx
+    const { client, state, logger, sessionId, messages, args, workingDirectory } = ctx
 
     await enrichSystemBreakdown(ctx)
 
-    const breakdown = analyzeContextTokens(state, messages)
+    const breakdown = analyzeContextTokens(state, messages, { workingDirectory })
 
     const full = (args ?? []).some(
         (arg) => arg === "--full" || arg === "-f" || arg === "full",

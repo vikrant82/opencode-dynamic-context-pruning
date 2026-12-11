@@ -1,8 +1,14 @@
-import type { SessionState, WithParts } from "../state"
+import type { SessionState, ToolPruneDelta, ToolPruneEffects, WithParts } from "../state"
 import type { Logger } from "../logger"
 import type { PluginConfig } from "../config"
 import { isMessageCompacted } from "../state/utils"
-import { createSyntheticUserMessage } from "./utils"
+import { commitToolPruneDelta } from "../prune-accounting"
+import { getTokenCalibrationScale } from "../token-utils"
+import {
+    createSyntheticUserMessage,
+    isAnthropicAssistantMessage,
+    stripDcpToolReminders,
+} from "./utils"
 import {
     getLastRealUserMessageIndex,
     getLastUserMessage,
@@ -12,10 +18,21 @@ import {
     isAnsweredPeerMessage,
     type PeerMessageEnvelopePart,
 } from "./query"
-import { collectProtectedSkillCallIds, isSelfProtectedDcpTool } from "../protected-patterns"
-import { applyToolPruneEffects, PRUNED_TOOL_OUTPUT_REPLACEMENT } from "./tool-pruning"
+import {
+    collectLatestProtectedSkillLoads,
+    collectProtectedSkillCallIds,
+    isSelfProtectedDcpTool,
+    type ProtectedSkillLoad,
+} from "../protected-patterns"
+import {
+    applyToolPruneEffects,
+    estimateToolPruneDelta,
+    PRUNED_OPPORTUNITY_OUTPUT_REPLACEMENT,
+    PRUNED_TOOL_OUTPUT_REPLACEMENT,
+} from "./tool-pruning"
 export {
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
+    PRUNED_OPPORTUNITY_OUTPUT_REPLACEMENT,
     PRUNED_TOOL_ERROR_INPUT_REPLACEMENT,
     PRUNED_QUESTION_INPUT_REPLACEMENT,
 } from "./tool-pruning"
@@ -43,17 +60,20 @@ export const prune = (
 /** Remove manually selected reasoning blocks from outbound assistant messages only. */
 export function pruneReasoning(state: SessionState, messages: WithParts[]): void {
     const lastUserIndex = getLastRealUserMessageIndex(messages)
-    if (lastUserIndex < 0) return
-    for (let messageIndex = 0; messageIndex < lastUserIndex; messageIndex++) {
+    const subagentNonAnthropic = (message: WithParts): boolean =>
+        state.isSubAgent && message.info.role === "assistant" && !isAnthropicAssistantMessage(message)
+    if (lastUserIndex < 0 && !state.isSubAgent) return
+    for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
         const msg = messages[messageIndex]
         if (msg.info.role !== "assistant" || isMessageCompacted(state, msg)) continue
+        if (!subagentNonAnthropic(msg) && (lastUserIndex < 0 || messageIndex >= lastUserIndex)) continue
         msg.parts = msg.parts.filter(
             (part) => part.type !== "reasoning" || !state.prune.reasoning.has((part as any).id),
         )
     }
 }
 
-const pruneToolPayloads = (
+export const pruneToolPayloads = (
     state: SessionState,
     messages: WithParts[],
     config?: PluginConfig,
@@ -90,12 +110,51 @@ const pruneToolPayloads = (
             if (part.type !== "tool") {
                 continue
             }
+            const stripReminder = () => {
+                if (
+                    part.state?.status !== "completed" ||
+                    typeof part.state.output !== "string" ||
+                    part.state.output === PRUNED_TOOL_OUTPUT_REPLACEMENT ||
+                    !state.prune.strippedReminderCallIds.has(part.callID)
+                )
+                    return
+                const output = stripDcpToolReminders(part.state.output)
+                if (output !== part.state.output) {
+                    part.state.output = output
+                    prunedIds.add(part.callID)
+                }
+            }
+            if (part.tool === "dcp_opportunity") {
+                if (
+                    !state.prune.tools.has(part.callID) ||
+                    part.state?.status !== "completed" ||
+                    part.state.output === PRUNED_OPPORTUNITY_OUTPUT_REPLACEMENT
+                ) {
+                    stripReminder()
+                    continue
+                }
+                applyToolPruneEffects(part, {
+                    defaultPruned: true,
+                    argumentsPruned: false,
+                    explicitDefault: false,
+                    explicitArguments: false,
+                })
+                if (part.state.output === PRUNED_OPPORTUNITY_OUTPUT_REPLACEMENT) {
+                    prunedIds.add(part.callID)
+                }
+                stripReminder()
+                continue
+            }
             if (isSelfProtectedDcpTool(part.tool) || protectedSkillCallIds.has(part.callID)) {
+                stripReminder()
                 continue
             }
             const defaultPruned = state.prune.tools.has(part.callID)
             const argumentsPruned = state.prune.toolArguments.has(part.callID)
-            if (!defaultPruned && !argumentsPruned) continue
+            if (!defaultPruned && !argumentsPruned) {
+                stripReminder()
+                continue
+            }
             const before = JSON.stringify(part.state)
             applyToolPruneEffects(part, {
                 defaultPruned,
@@ -104,9 +163,103 @@ const pruneToolPayloads = (
                 explicitArguments: state.prune.explicitToolArguments.has(part.callID),
             })
             if (before !== JSON.stringify(part.state)) prunedIds.add(part.callID)
+            stripReminder()
         }
     }
     return [...prunedIds]
+}
+
+/**
+ * Automatically mark completed `dcp_opportunity` tool calls from strictly earlier
+ * messages as superseded when a real cleanup (`dcp_prune`, `/dcp prune`, or
+ * `dcp_compress`) commits.
+ *
+ * - When `executingAssistantMessageId` is present in `messages` at `executingIndex`,
+ *   only messages with `messageIndex < executingIndex` are marked so parallel
+ *   same-message `dcp_opportunity` calls remain untouched.
+ * - When `executingAssistantMessageId` is omitted (e.g. `/dcp prune` slash command)
+ *   or not yet present in `messages`, all messages in `messages` are strictly earlier.
+ * - Never inflates explicit selector batch counts or emits prune notifications.
+ */
+export function markSupersededOpportunityCalls(
+    state: SessionState,
+    messages: WithParts[],
+    executingAssistantMessageId?: string,
+    scaleOverride?: number,
+): string[] {
+    if (!Array.isArray(messages) || messages.length === 0) {
+        return []
+    }
+    const executingIndex =
+        typeof executingAssistantMessageId === "string" && executingAssistantMessageId.length > 0
+            ? messages.findIndex((msg) => msg?.info?.id === executingAssistantMessageId)
+            : -1
+    const cutoffIndex = executingIndex >= 0 ? executingIndex : messages.length
+    if (cutoffIndex <= 0) {
+        return []
+    }
+
+    let computedScale: number | undefined = scaleOverride
+    const markedIds: string[] = []
+    const targetEffects: ToolPruneEffects = {
+        defaultPruned: true,
+        argumentsPruned: false,
+        explicitDefault: false,
+        explicitArguments: false,
+    }
+
+    for (let messageIndex = 0; messageIndex < cutoffIndex; messageIndex++) {
+        const msg = messages[messageIndex]
+        if (
+            !msg ||
+            isMessageCompacted(state, msg) ||
+            state.inFlightCompress?.messageIds.has(msg.info.id) ||
+            msg.info.role !== "assistant"
+        ) {
+            continue
+        }
+        const parts = Array.isArray(msg.parts) ? msg.parts : []
+        for (const part of parts) {
+            if (
+                !part ||
+                part.type !== "tool" ||
+                part.tool !== "dcp_opportunity" ||
+                typeof part.callID !== "string" ||
+                part.callID.length === 0
+            ) {
+                continue
+            }
+            if (
+                part.state?.status !== "completed" ||
+                part.state.output === PRUNED_OPPORTUNITY_OUTPUT_REPLACEMENT ||
+                state.prune.tools.has(part.callID)
+            ) {
+                continue
+            }
+            if (computedScale === undefined) {
+                computedScale = getTokenCalibrationScale(messages, state)
+            }
+            const currentEffects: ToolPruneEffects = {
+                defaultPruned: false,
+                argumentsPruned: state.prune.toolArguments.has(part.callID),
+                explicitDefault: state.prune.explicitTools.has(part.callID),
+                explicitArguments: state.prune.explicitToolArguments.has(part.callID),
+            }
+            const delta: ToolPruneDelta = estimateToolPruneDelta(
+                part,
+                currentEffects,
+                targetEffects,
+                computedScale,
+            )
+            const added = commitToolPruneDelta(state, part.callID, delta, targetEffects)
+            if (added.defaultAdded) {
+                state.prune.notifiedToolIds.add(part.callID)
+                markedIds.push(part.callID)
+            }
+        }
+    }
+
+    return markedIds
 }
 
 const filterCompressedRanges = (
@@ -120,6 +273,33 @@ const filterCompressedRanges = (
         state.prune.messages.activeByAnchorMessageId.size === 0
     ) {
         return
+    }
+
+    const protectedSkillsByBlockId = new Map<number, ProtectedSkillLoad[]>()
+    const latestProtectedSkillLoads = collectLatestProtectedSkillLoads(
+        state,
+        config,
+        messages,
+        PRUNED_TOOL_OUTPUT_REPLACEMENT,
+    )
+    for (const load of latestProtectedSkillLoads) {
+        if (load.activeBlockIds.length === 0) continue
+        const cleanSkillOutput = stripDcpToolReminders(load.skillOutputText).trim()
+        if (!cleanSkillOutput || cleanSkillOutput === PRUNED_TOOL_OUTPUT_REPLACEMENT) {
+            continue
+        }
+        const owningBlockId = load.activeBlockIds.find((candidateBlockId) => {
+            const candidateBlock = state.prune.messages.blocksById.get(candidateBlockId)
+            return (
+                candidateBlock?.active === true &&
+                state.prune.messages.activeByAnchorMessageId.get(candidateBlock.anchorMessageId) ===
+                    candidateBlockId
+            )
+        })
+        if (owningBlockId === undefined) continue
+        const list = protectedSkillsByBlockId.get(owningBlockId) ?? []
+        list.push({ ...load, skillOutputText: cleanSkillOutput })
+        protectedSkillsByBlockId.set(owningBlockId, list)
     }
 
     const result: WithParts[] = []
@@ -156,6 +336,16 @@ const filterCompressedRanges = (
                     result.push(
                         createSyntheticUserMessage(userMessage, summaryContent, summarySeed),
                     )
+                    const preservedSkills = protectedSkillsByBlockId.get(summary.blockId) ?? []
+                    for (const skillLoad of preservedSkills) {
+                        result.push(
+                            createSyntheticUserMessage(
+                                userMessage,
+                                skillLoad.skillOutputText,
+                                `protected_skill:${skillLoad.skillName}:${skillLoad.sourceId}`,
+                            ),
+                        )
+                    }
 
                     logger.info("Injected compress summary", {
                         anchorMessageId: msgId,

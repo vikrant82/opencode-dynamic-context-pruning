@@ -76,6 +76,7 @@ export function createSessionState(): SessionState {
             toolArguments: new Map<string, number>(),
             netToolIds: new Set<string>(),
             reasoning: new Map<string, number>(),
+            strippedReminderCallIds: new Set<string>(),
             messages: createPruneMessagesState(),
             explicitTools: new Set<string>(),
             explicitToolArguments: new Set<string>(),
@@ -118,6 +119,7 @@ export function createSessionState(): SessionState {
  * No persistence or I/O errors are raised.
  */
 export function resetSessionState(state: SessionState): void {
+    delete state.inFlightCompress
     state.pruneEpisode = undefined
     state.delegatedCompressEpisode = undefined
     state.delegatedCompressListing = undefined
@@ -131,6 +133,7 @@ export function resetSessionState(state: SessionState): void {
         toolArguments: new Map<string, number>(),
         netToolIds: new Set<string>(),
         reasoning: new Map<string, number>(),
+        strippedReminderCallIds: new Set<string>(),
         messages: createPruneMessagesState(),
         explicitTools: new Set<string>(),
         explicitToolArguments: new Set<string>(),
@@ -176,7 +179,10 @@ export async function ensureSessionInitialized(
     // logger.info("session ID = " + sessionId)
     // logger.info("Initializing session state", { sessionId: sessionId })
 
+    // Initialization may start after a parallel compression registered its barrier.
+    const inFlightCompress = state.inFlightCompress
     resetSessionState(state)
+    state.inFlightCompress = inFlightCompress
     state.sessionId = sessionId
 
     const isSubAgent = await isSubAgentSession(client, sessionId)
@@ -202,6 +208,7 @@ export async function ensureSessionInitialized(
     state.prune.explicitToolArguments = new Set(persisted.prune.explicitToolArguments ?? [])
     state.prune.notifiedToolIds = new Set(persisted.prune.notifiedToolIds ?? [])
     state.prune.notifiedArgumentIds = new Set(persisted.prune.notifiedArgumentIds ?? [])
+    state.prune.strippedReminderCallIds = new Set(persisted.prune.strippedReminderCallIds ?? [])
     state.prune.batches = Array.isArray(persisted.prune.batches) ? persisted.prune.batches : []
     state.prune.preview = persisted.prune.preview ?? null
     state.prune.messages = loadPruneMessagesState(persisted.prune.messages)
@@ -239,6 +246,7 @@ export async function ensureSessionInitialized(
         ) {
             const instructionFiles = sanitizeBreakdownItems(b.instructionFiles)
             const skillItems = sanitizeBreakdownItems(b.skillItems)
+            const codeModeItems = sanitizeBreakdownItems(b.codeModeItems)
             const mcpInstructionItems = sanitizeBreakdownItems(b.mcpInstructionItems)
             state.rawSystemPromptBreakdown = {
                 instructions: Math.max(0, b.instructions),
@@ -254,9 +262,16 @@ export async function ensureSessionInitialized(
                 ...(typeof b.agentPrompt === "number" && Number.isFinite(b.agentPrompt)
                     ? { agentPrompt: Math.max(0, b.agentPrompt) }
                     : {}),
+                ...(typeof b.agentName === "string" && b.agentName.trim()
+                    ? { agentName: b.agentName.trim() }
+                    : {}),
+                ...(typeof b.agentPromptPath === "string" && b.agentPromptPath.trim()
+                    ? { agentPromptPath: b.agentPromptPath.trim() }
+                    : {}),
                 ...(typeof b.codeMode === "number" && Number.isFinite(b.codeMode)
                     ? { codeMode: Math.max(0, b.codeMode) }
                     : {}),
+                ...(codeModeItems !== undefined ? { codeModeItems } : {}),
                 ...(typeof b.mcpInstructions === "number" && Number.isFinite(b.mcpInstructions)
                     ? { mcpInstructions: Math.max(0, b.mcpInstructions) }
                     : {}),

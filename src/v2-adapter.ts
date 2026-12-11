@@ -13,13 +13,24 @@ import type {
 } from "@opencode-ai/sdk/v2"
 import type { WithParts } from "../lib/state/types"
 import {
+    isIgnoredUserMessage,
+    isPeerMessageEnvelopePart,
+    resolveSessionAgent,
+} from "../lib/messages/query"
+import {
+    appendSideCallLedger,
+    extractSideCallUsage,
+} from "../lib/state/side-call-ledger"
+import {
+    getPermissionRules,
     isSkillDisabledByPermissions,
     isToolDisabledByPermissions,
     type HostPermissionSnapshot,
     type PermissionAction,
     type PermissionConfig,
-    type PermissionValue,
+    type PermissionRule,
 } from "../lib/host-permissions"
+import { isInstructionPathIgnored } from "../lib/protected-patterns"
 import { emitDcpToast } from "./toast-bus"
 
 export const DCP_SYNTHETIC_MARKER = "\u200B\u2063DCP_IGNORED\u2063\u200B"
@@ -126,6 +137,7 @@ export interface SideGenerateTag {
         providerID: string
         modelID: string
     }
+    skipHttpModelRewrite?: boolean
     createdAt: number
     handled?: boolean
     httpHandled?: boolean
@@ -144,6 +156,7 @@ export interface V2AdapterRuntime {
     persistedIgnoredFilePath?: string
     persistedIgnoredMtimeMs?: number
     sessionActiveProvider: Map<string, string>
+    sessionActiveAgent: Map<string, string>
     activeSideGenerateBySession: Map<string, Set<SideGenerateTag>>
     ephemeralSessions: Map<
         string,
@@ -161,6 +174,7 @@ export interface V2AdapterRuntime {
         activeProviderID: string
         timestamp: number
     }>
+    ignoreInstructionPatterns?: readonly string[]
 }
 
 export function createV2AdapterRuntime(): V2AdapterRuntime {
@@ -168,6 +182,7 @@ export function createV2AdapterRuntime(): V2AdapterRuntime {
         dcpIgnoredMessageIds: new Set<string>(),
         dcpIgnoredTexts: new Set<string>(),
         sessionActiveProvider: new Map<string, string>(),
+        sessionActiveAgent: new Map<string, string>(),
         activeSideGenerateBySession: new Map<string, Set<SideGenerateTag>>(),
         ephemeralSessions: new Map(),
         latestStepBySession: new Map(),
@@ -442,6 +457,86 @@ export function isDcpSyntheticNotice(
     return false
 }
 
+function isDcpIgnoredMetadataNotice(msg: any, runtime: V2AdapterRuntime): boolean {
+    return isDcpSyntheticNotice(msg, runtime) && msg?.metadata?.dcpIgnored === true
+}
+
+function isPeerEnvelopeUserMessage(msg: any): boolean {
+    if (msg?.type !== "user" && msg?.role !== "user") return false
+    const text =
+        typeof msg.text === "string"
+            ? msg.text
+            : Array.isArray(msg.content)
+              ? msg.content
+                    .filter((part: any) => part?.type === "text" && typeof part.text === "string")
+                    .map((part: any) => part.text)
+                    .join("\n")
+              : ""
+    const newlineIndex = text.indexOf("\n")
+    if (newlineIndex < 0) return false
+    const header = text.slice(0, newlineIndex).trimStart()
+    return (
+        (header.startsWith("[Peer message · pair ") || header.startsWith("[Dedicated pair ")) &&
+        header.endsWith("]")
+    )
+}
+
+function canUseSessionUserMetadata(msg: any, runtime: V2AdapterRuntime): boolean {
+    return isDcpIgnoredMetadataNotice(msg, runtime) || !isPeerEnvelopeUserMessage(msg)
+}
+
+function stampV2SessionState(
+    info: Record<string, any>,
+    agent: string,
+    model: { providerID: string; modelID: string },
+    variant: string | undefined,
+): void {
+    info.v2SessionAgent = agent
+    info.v2SessionModel = { ...model }
+    info.v2SessionVariant = variant
+}
+
+function isInjectedSubagentUserMessage(msg: any, runtime: V2AdapterRuntime): boolean {
+    if (msg?.role !== "user" || isDcpIgnoredMetadataNotice(msg, runtime)) return false
+    const parts = Array.isArray(msg.content)
+        ? [...msg.content]
+        : []
+    if (parts.length === 0 && typeof msg.text === "string") {
+        parts.push({ text: msg.text, synthetic: msg.synthetic })
+    }
+    const subagentStart = /^\s*<subagent\b/i
+    const hasSubagentMetadata =
+        typeof msg.metadata?.sessionID === "string" ||
+        typeof msg.metadata?.state === "string" ||
+        typeof msg.metadata?.subagent === "string"
+    return (
+        msg.synthetic === true ||
+        (parts.length > 0 && parts.every((part: any) => part.synthetic === true)) ||
+        (parts.some((part: any) => subagentStart.test(String(part.text ?? ""))) &&
+            hasSubagentMetadata)
+    )
+}
+
+function hasPeerSenderProvenance(msg: any): boolean {
+    const parts = Array.isArray(msg?.content) ? msg.content : []
+    const metadata = msg?.metadata
+    return (
+        msg?.synthetic === true ||
+        parts.some((part: any) => part?.synthetic === true) ||
+        metadata?.peerDisplay !== undefined ||
+        metadata?.pairID !== undefined ||
+        metadata?.senderAgent !== undefined
+    )
+}
+
+function canUseLlmUserMetadata(msg: any, runtime: V2AdapterRuntime): boolean {
+    if (isDcpIgnoredMetadataNotice(msg, runtime)) return true
+    return !(
+        isInjectedSubagentUserMessage(msg, runtime) ||
+        (isPeerEnvelopeUserMessage(msg) && hasPeerSenderProvenance(msg))
+    )
+}
+
 export async function discoverServiceSessionMessages(
     directory: string,
     sessionID: string,
@@ -491,6 +586,151 @@ export async function discoverServiceSessionInfo(
  * Converts OpenCode 2.1.4 `SessionMessage.Info[]` (from `ctx.session.context`)
  * or `@opencode/ai` `Message[]` (from `context.messages`) into 1.x `WithParts[]`.
  */
+const INSTRUCTION_HEADER_REGEX = /^Instructions from:[ \t]*([^\r\n]+)/gm
+const SYSTEM_SECTION_BOUNDARY_REGEX =
+    /^(?:Instructions from:[ \t]*|<available_skills>\b|Skills provide specialized instructions\b|<mcp_instructions>\b|<env>\b|Here is some useful information about the environment\b|Today's date:|<available_references>\b|Project references provide additional directories\b|# Code Mode\b|No Code Mode tools are currently available\.|# Your Model\b|You are powered by the model named |When you create a worktree outside the current working directory\b)/m
+
+export function applyIgnoreInstructionPatternsToSyntheticText(
+    text: string,
+    patterns: readonly string[] = [],
+    explicitPaths?: readonly string[],
+): { text: string; ignoredAll: boolean; modified: boolean } {
+    if (!patterns || patterns.length === 0) {
+        return { text, ignoredAll: false, modified: false }
+    }
+
+    const cleanExplicitPaths = Array.isArray(explicitPaths)
+        ? explicitPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        : []
+
+    const headerMatches = [...text.matchAll(new RegExp(INSTRUCTION_HEADER_REGEX))]
+
+    if (cleanExplicitPaths.length > 0 && cleanExplicitPaths.every((p) => isInstructionPathIgnored(p, patterns))) {
+        return { text: "", ignoredAll: true, modified: true }
+    }
+
+    if (headerMatches.length === 0) {
+        return { text, ignoredAll: false, modified: false }
+    }
+
+    const prefix = text.slice(0, headerMatches[0]!.index).trimEnd()
+    const keptSections: string[] = []
+    let removedAny = false
+
+    for (let i = 0; i < headerMatches.length; i++) {
+        const match = headerMatches[i]!
+        const start = match.index!
+        const end = i + 1 < headerMatches.length ? headerMatches[i + 1]!.index! : text.length
+        const instrPath = match[1]!.trim()
+        if (isInstructionPathIgnored(instrPath, patterns)) {
+            removedAny = true
+            continue
+        }
+        const sectionBody = text.slice(start, end).trim()
+        if (sectionBody) {
+            keptSections.push(sectionBody)
+        }
+    }
+
+    if (!removedAny) {
+        return { text, ignoredAll: false, modified: false }
+    }
+
+    if (keptSections.length === 0 && !prefix) {
+        return { text: "", ignoredAll: true, modified: true }
+    }
+
+    const combined = [prefix, ...keptSections].filter(Boolean).join("\n\n")
+    return { text: combined, ignoredAll: false, modified: true }
+}
+
+export function stripIgnoredInstructionsFromSystemText(
+    text: string,
+    patterns: readonly string[] = [],
+): string {
+    if (!text || !patterns || patterns.length === 0 || !text.includes("Instructions from:")) {
+        return text
+    }
+
+    const headerMatches = [...text.matchAll(new RegExp(INSTRUCTION_HEADER_REGEX))]
+    if (headerMatches.length === 0) {
+        return text
+    }
+
+    const rangesToRemove: Array<{ start: number; end: number }> = []
+    for (let i = 0; i < headerMatches.length; i++) {
+        const match = headerMatches[i]!
+        const instrPath = match[1]!.trim()
+        if (!isInstructionPathIgnored(instrPath, patterns)) {
+            continue
+        }
+        const start = match.index!
+        const afterHeader = start + match[0].length
+        const tail = text.slice(afterHeader)
+        const nextMatch = tail.match(SYSTEM_SECTION_BOUNDARY_REGEX)
+        const end =
+            nextMatch && nextMatch.index !== undefined
+                ? afterHeader + nextMatch.index
+                : text.length
+        rangesToRemove.push({ start, end })
+    }
+
+    if (rangesToRemove.length === 0) {
+        return text
+    }
+
+    let rebuilt = ""
+    let cursor = 0
+    for (const range of rangesToRemove) {
+        if (range.start > cursor) {
+            rebuilt += text.slice(cursor, range.start)
+        }
+        cursor = Math.max(cursor, range.end)
+    }
+    if (cursor < text.length) {
+        rebuilt += text.slice(cursor)
+    }
+
+    return rebuilt.replace(/\n{3,}/g, "\n\n").trim()
+}
+
+export function stripIgnoredInstructionsFromContextSystem<T>(
+    system: T,
+    patterns: readonly string[] = [],
+): T {
+    if (!patterns || patterns.length === 0 || system === undefined || system === null) {
+        return system
+    }
+
+    if (typeof system === "string") {
+        return stripIgnoredInstructionsFromSystemText(system, patterns) as T
+    }
+
+    if (Array.isArray(system)) {
+        const kept: any[] = []
+        for (const item of system) {
+            if (typeof item === "string") {
+                const stripped = stripIgnoredInstructionsFromSystemText(item, patterns)
+                if (stripped.trim().length > 0) {
+                    kept.push(stripped)
+                }
+            } else if (item && typeof item === "object" && typeof item.text === "string") {
+                const stripped = stripIgnoredInstructionsFromSystemText(item.text, patterns)
+                if (stripped.trim().length > 0) {
+                    item.text = stripped
+                    kept.push(item)
+                }
+            } else if (item !== undefined && item !== null) {
+                kept.push(item)
+            }
+        }
+        system.splice(0, system.length, ...kept)
+        return system
+    }
+
+    return system
+}
+
 export function convertV2MessagesToWithParts(
     sessionID: string,
     rawMessages: ReadonlyArray<any>,
@@ -501,6 +741,7 @@ export function convertV2MessagesToWithParts(
         modelID?: string
         variant?: string
         directory?: string
+        ignoreInstructionPatterns?: readonly string[]
     },
 ): WithParts[] {
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
@@ -626,6 +867,7 @@ function convertSessionMessageInfoToWithParts(
         modelID?: string
         variant?: string
         directory?: string
+        ignoreInstructionPatterns?: readonly string[]
     },
 ): WithParts[] {
     const result: WithParts[] = []
@@ -638,7 +880,13 @@ function convertSessionMessageInfoToWithParts(
 
     if (!defaults?.providerID || !defaults?.modelID) {
         for (const m of sessionMessages) {
-            const candidateModel = m?.model ?? m?.metadata?.model
+            const dcpIgnoredNotice = isDcpIgnoredMetadataNotice(m, runtime)
+            const metadataModel =
+                (m?.type !== "synthetic" || dcpIgnoredNotice) &&
+                canUseSessionUserMetadata(m, runtime)
+                    ? m?.metadata?.model
+                    : undefined
+            const candidateModel = m?.model ?? metadataModel
             if (candidateModel?.providerID && (candidateModel?.id || candidateModel?.modelID)) {
                 currentModel = {
                     providerID: String(candidateModel.providerID),
@@ -653,7 +901,13 @@ function convertSessionMessageInfoToWithParts(
     }
     if (!defaults?.agent) {
         for (const m of sessionMessages) {
-            const candidateAgent = m?.agent ?? m?.metadata?.agent
+            const dcpIgnoredNotice = isDcpIgnoredMetadataNotice(m, runtime)
+            const metadataAgent =
+                (m?.type !== "synthetic" || dcpIgnoredNotice) &&
+                canUseSessionUserMetadata(m, runtime)
+                    ? m?.metadata?.agent
+                    : undefined
+            const candidateAgent = m?.agent ?? metadataAgent
             if (typeof candidateAgent === "string" && candidateAgent) {
                 currentAgent = candidateAgent
                 break
@@ -697,6 +951,20 @@ function convertSessionMessageInfoToWithParts(
         if (msg.type === "user") {
             lastUserId = msg.id
             const ignored = isDcpSyntheticNotice(msg, runtime)
+            const useMetadata = canUseSessionUserMetadata(msg, runtime)
+            const modelCandidate =
+                msg.model ?? (useMetadata ? msg.metadata?.model : undefined)
+            const agent = msg.agent ?? (useMetadata ? msg.metadata?.agent : undefined) ?? currentAgent
+            const model = {
+                providerID: modelCandidate?.providerID ?? currentModel.providerID,
+                modelID:
+                    modelCandidate?.id ?? modelCandidate?.modelID ?? currentModel.modelID,
+            }
+            const variant =
+                msg.variant ??
+                (useMetadata ? msg.metadata?.variant : undefined) ??
+                modelCandidate?.variant ??
+                currentVariant
             const parts: Part[] = []
 
             if (Array.isArray(msg.skills)) {
@@ -743,40 +1011,74 @@ function convertSessionMessageInfoToWithParts(
                 }
             }
 
-            result.push({
-                info: {
-                    id: msg.id,
-                    sessionID,
-                    role: "user",
-                    time: { created: createdMs },
-                    agent: msg.metadata?.agent ?? currentAgent,
-                    model: msg.metadata?.model ?? { ...currentModel },
-                    variant: msg.metadata?.variant ?? currentVariant,
-                },
-                parts,
-            })
+            const info: Record<string, any> = {
+                id: msg.id,
+                sessionID,
+                role: "user",
+                time: { created: createdMs },
+                agent,
+                model,
+                variant,
+            }
+            if (!ignored) {
+                currentAgent = agent
+                currentModel = { ...model }
+                currentVariant = variant
+                if (currentModel.providerID) {
+                    runtime.sessionActiveProvider.set(sessionID, String(currentModel.providerID))
+                }
+                stampV2SessionState(info, currentAgent, currentModel, currentVariant)
+            }
+            result.push({ info: info as any, parts })
             continue
         }
 
         if (msg.type === "synthetic") {
-            const ignored = isDcpSyntheticNotice(msg, runtime)
-            const cleanText =
+            let ignored = isDcpSyntheticNotice(msg, runtime)
+            const useIgnoredMetadata = ignored && msg.metadata?.dcpIgnored === true
+            let cleanText =
                 typeof msg.text === "string"
                     ? stripEmbeddedDcpNoticesFromText(msg.text).replaceAll(
                           DCP_SYNTHETIC_MARKER,
                           "",
                       )
                     : ""
+            const ignorePatterns =
+                defaults?.ignoreInstructionPatterns ?? runtime.ignoreInstructionPatterns ?? []
+            if (
+                !ignored &&
+                ignorePatterns.length > 0 &&
+                (Array.isArray(msg.metadata?.instruction?.paths) ||
+                    /^Instructions from:/m.test(cleanText))
+            ) {
+                const instructionResult = applyIgnoreInstructionPatternsToSyntheticText(
+                    cleanText,
+                    ignorePatterns,
+                    msg.metadata?.instruction?.paths,
+                )
+                if (instructionResult.ignoredAll) {
+                    ignored = true
+                    cleanText = ""
+                } else if (instructionResult.modified) {
+                    cleanText = instructionResult.text
+                }
+            }
+            const info: Record<string, any> = {
+                id: msg.id,
+                sessionID,
+                role: "user",
+                time: { created: createdMs },
+                agent: useIgnoredMetadata ? msg.metadata?.agent ?? currentAgent : currentAgent,
+                model: useIgnoredMetadata
+                    ? msg.metadata?.model ?? { ...currentModel }
+                    : { ...currentModel },
+                variant: useIgnoredMetadata
+                    ? msg.metadata?.variant ?? currentVariant
+                    : currentVariant,
+            }
+            if (!ignored) stampV2SessionState(info, currentAgent, currentModel, currentVariant)
             result.push({
-                info: {
-                    id: msg.id,
-                    sessionID,
-                    role: "user",
-                    time: { created: createdMs },
-                    agent: msg.metadata?.agent ?? currentAgent,
-                    model: msg.metadata?.model ?? { ...currentModel },
-                    variant: msg.metadata?.variant ?? currentVariant,
-                },
+                info: info as any,
                 parts: [
                     {
                         id: msg.id,
@@ -793,16 +1095,18 @@ function convertSessionMessageInfoToWithParts(
         }
 
         if (msg.type === "skill") {
+            const info: Record<string, any> = {
+                id: msg.id,
+                sessionID,
+                role: "user",
+                time: { created: createdMs },
+                agent: currentAgent,
+                model: { ...currentModel },
+                variant: currentVariant,
+            }
+            stampV2SessionState(info, currentAgent, currentModel, currentVariant)
             result.push({
-                info: {
-                    id: msg.id,
-                    sessionID,
-                    role: "user",
-                    time: { created: createdMs },
-                    agent: currentAgent,
-                    model: { ...currentModel },
-                    variant: currentVariant,
-                },
+                info: info as any,
                 parts: [
                     {
                         id: msg.id,
@@ -823,16 +1127,18 @@ function convertSessionMessageInfoToWithParts(
                 msg.status === "completed"
                     ? `<shell command="${msg.command}">\n${msg.output ?? ""}\n</shell>`
                     : `<shell command="${msg.command}" status="${msg.status}">\n${msg.output ?? ""}\n</shell>`
+            const info: Record<string, any> = {
+                id: msg.id,
+                sessionID,
+                role: "user",
+                time: { created: createdMs },
+                agent: currentAgent,
+                model: { ...currentModel },
+                variant: currentVariant,
+            }
+            stampV2SessionState(info, currentAgent, currentModel, currentVariant)
             result.push({
-                info: {
-                    id: msg.id,
-                    sessionID,
-                    role: "user",
-                    time: { created: createdMs },
-                    agent: currentAgent,
-                    model: { ...currentModel },
-                    variant: currentVariant,
-                },
+                info: info as any,
                 parts: [
                     {
                         id: msg.id,
@@ -849,35 +1155,37 @@ function convertSessionMessageInfoToWithParts(
 
         if (msg.type === "compaction") {
             if (msg.status !== "completed") continue
-            result.push({
-                info: {
-                    id: msg.id,
-                    sessionID,
-                    role: "assistant",
-                    time: {
-                        created: createdMs,
-                        completed: toEpochMs(
-                            msg.time?.completed ?? msg.time?.updated ?? msg.time?.created,
-                        ),
-                    },
-                    parentID: lastUserId,
-                    modelID: currentModel.modelID,
-                    providerID: currentModel.providerID,
-                    mode: currentAgent,
-                    agent: currentAgent,
-                    path: {
-                        cwd: defaults?.directory ?? "",
-                        root: defaults?.directory ?? "",
-                    },
-                    summary: true,
-                    cost: 0,
-                    tokens: {
-                        input: 0,
-                        output: 0,
-                        reasoning: 0,
-                        cache: { read: 0, write: 0 },
-                    },
+            const info: Record<string, any> = {
+                id: msg.id,
+                sessionID,
+                role: "assistant",
+                time: {
+                    created: createdMs,
+                    completed: toEpochMs(
+                        msg.time?.completed ?? msg.time?.updated ?? msg.time?.created,
+                    ),
                 },
+                parentID: lastUserId,
+                modelID: currentModel.modelID,
+                providerID: currentModel.providerID,
+                mode: currentAgent,
+                agent: currentAgent,
+                path: {
+                    cwd: defaults?.directory ?? "",
+                    root: defaults?.directory ?? "",
+                },
+                summary: true,
+                cost: 0,
+                tokens: {
+                    input: 0,
+                    output: 0,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                },
+            }
+            stampV2SessionState(info, currentAgent, currentModel, currentVariant)
+            result.push({
+                info: info as any,
                 parts: [
                     {
                         id: `${msg.id}_compaction`,
@@ -988,34 +1296,43 @@ function convertSessionMessageInfoToWithParts(
                 tokens,
             })
 
-            result.push({
-                info: {
-                    id: msg.id,
-                    sessionID,
-                    role: "assistant",
-                    time: {
-                        created: createdMs,
-                        completed: toEpochMs(
-                            msg.time?.completed ?? msg.time?.updated ?? createdMs,
-                        ),
-                    },
-                    parentID: lastUserId,
-                    modelID,
-                    providerID,
-                    mode: agent,
-                    agent,
-                    path: {
-                        cwd: defaults?.directory ?? "",
-                        root: defaults?.directory ?? "",
-                    },
-                    cost: msg.cost ?? 0,
-                    tokens,
-                    variant,
-                    finish: msg.finishReason ?? "stop",
+            const info: Record<string, any> = {
+                id: msg.id,
+                sessionID,
+                role: "assistant",
+                time: {
+                    created: createdMs,
+                    completed: toEpochMs(
+                        msg.time?.completed ?? msg.time?.updated ?? createdMs,
+                    ),
                 },
+                parentID: lastUserId,
+                modelID,
+                providerID,
+                mode: agent,
+                agent,
+                path: {
+                    cwd: defaults?.directory ?? "",
+                    root: defaults?.directory ?? "",
+                },
+                cost: msg.cost ?? 0,
+                tokens,
+                variant,
+                finish: msg.finishReason ?? "stop",
+            }
+            stampV2SessionState(info, agent, currentModel, variant)
+            result.push({
+                info: info as any,
                 parts,
             })
         }
+    }
+
+    for (let i = result.length - 1; i >= 0; i--) {
+        const message = result[i]!
+        if (isIgnoredUserMessage(message)) continue
+        stampV2SessionState(message.info as any, currentAgent, currentModel, currentVariant)
+        break
     }
 
     return result
@@ -1031,6 +1348,7 @@ function convertLlmMessagesToWithParts(
         modelID?: string
         variant?: string
         directory?: string
+        ignoreInstructionPatterns?: readonly string[]
     },
 ): WithParts[] {
     const result: WithParts[] = []
@@ -1043,13 +1361,16 @@ function convertLlmMessagesToWithParts(
 
     if (!defaults?.providerID || !defaults?.modelID) {
         for (const m of llmMessages) {
-            const pId = m?.model?.providerID ?? m?.providerID ?? m?.metadata?.model?.providerID
+            const metadataModel = canUseLlmUserMetadata(m, runtime)
+                ? m?.metadata?.model
+                : undefined
+            const pId = m?.model?.providerID ?? m?.providerID ?? metadataModel?.providerID
             const mId =
                 m?.model?.id ??
                 m?.model?.modelID ??
                 m?.modelID ??
-                m?.metadata?.model?.id ??
-                m?.metadata?.model?.modelID
+                metadataModel?.id ??
+                metadataModel?.modelID
             if (pId && mId) {
                 currentModel = { providerID: String(pId), modelID: String(mId) }
                 break
@@ -1058,7 +1379,9 @@ function convertLlmMessagesToWithParts(
     }
     if (!defaults?.agent) {
         for (const m of llmMessages) {
-            const a = m?.agent ?? m?.metadata?.agent
+            const a =
+                m?.agent ??
+                (canUseLlmUserMetadata(m, runtime) ? m?.metadata?.agent : undefined)
             if (typeof a === "string" && a) {
                 currentAgent = a
                 break
@@ -1130,16 +1453,51 @@ function convertLlmMessagesToWithParts(
 
         if (msg.role === "user") {
             lastUserId = msgId
-            const ignored = isDcpSyntheticNotice(msg, runtime)
+            let ignored = isDcpSyntheticNotice(msg, runtime)
+            const injectedSubagent = isInjectedSubagentUserMessage(msg, runtime)
+            const useMetadata = canUseLlmUserMetadata(msg, runtime)
+            const ignorePatterns =
+                defaults?.ignoreInstructionPatterns ?? runtime.ignoreInstructionPatterns ?? []
+            const instructionPaths = Array.isArray(msg.metadata?.instruction?.paths)
+                ? msg.metadata.instruction.paths
+                : undefined
+            const canStripInstructionMsg =
+                !ignored &&
+                ignorePatterns.length > 0 &&
+                (msg.synthetic === true ||
+                    instructionPaths !== undefined ||
+                    (Array.isArray(msg.content) &&
+                        msg.content.some((c: any) => c?.synthetic === true)))
             const parts: Part[] = []
             const content = Array.isArray(msg.content) ? msg.content : []
 
             for (let idx = 0; idx < content.length; idx++) {
                 const item = content[idx]
                 if (item?.type === "text") {
-                    const cleanText = stripEmbeddedDcpNoticesFromText(
+                    let cleanText = stripEmbeddedDcpNoticesFromText(
                         String(item.text ?? ""),
                     ).replaceAll(DCP_SYNTHETIC_MARKER, "")
+                    let itemIgnored = Boolean(ignored || item.ignored)
+                    if (
+                        !itemIgnored &&
+                        canStripInstructionMsg &&
+                        (instructionPaths !== undefined ||
+                            msg.synthetic === true ||
+                            item.synthetic === true) &&
+                        (instructionPaths !== undefined || /^Instructions from:/m.test(cleanText))
+                    ) {
+                        const res = applyIgnoreInstructionPatternsToSyntheticText(
+                            cleanText,
+                            ignorePatterns,
+                            idx === 0 ? instructionPaths : undefined,
+                        )
+                        if (res.ignoredAll) {
+                            itemIgnored = true
+                            cleanText = ""
+                        } else if (res.modified) {
+                            cleanText = res.text
+                        }
+                    }
                     parts.push({
                         id: idx === 0 ? msgId : `${msgId}_text_${idx}`,
                         sessionID,
@@ -1150,7 +1508,13 @@ function convertLlmMessagesToWithParts(
                         ...(item.providerMetadata !== undefined
                             ? { providerMetadata: item.providerMetadata }
                             : {}),
-                        ...(ignored || item.ignored ? { ignored: true, synthetic: true } : {}),
+                        ...(itemIgnored ? { ignored: true } : {}),
+                        ...(itemIgnored ||
+                        item.synthetic === true ||
+                        msg.synthetic === true ||
+                        injectedSubagent
+                            ? { synthetic: true }
+                            : {}),
                     })
                 } else if (item?.type === "media") {
                     parts.push({
@@ -1166,38 +1530,81 @@ function convertLlmMessagesToWithParts(
             }
 
             if (parts.length === 0 && typeof msg.text === "string") {
-                const cleanText = stripEmbeddedDcpNoticesFromText(msg.text).replaceAll(
+                let cleanText = stripEmbeddedDcpNoticesFromText(msg.text).replaceAll(
                     DCP_SYNTHETIC_MARKER,
                     "",
                 )
+                if (
+                    !ignored &&
+                    canStripInstructionMsg &&
+                    (instructionPaths !== undefined || /^Instructions from:/m.test(cleanText))
+                ) {
+                    const res = applyIgnoreInstructionPatternsToSyntheticText(
+                        cleanText,
+                        ignorePatterns,
+                        instructionPaths,
+                    )
+                    if (res.ignoredAll) {
+                        ignored = true
+                        cleanText = ""
+                    } else if (res.modified) {
+                        cleanText = res.text
+                    }
+                }
                 parts.push({
                     id: msgId,
                     sessionID,
                     messageID: msgId,
                     type: "text",
                     text: cleanText,
-                    ...(ignored ? { ignored: true, synthetic: true } : {}),
+                    ...(ignored ? { ignored: true } : {}),
+                    ...(ignored || msg.synthetic === true || injectedSubagent
+                        ? { synthetic: true }
+                        : {}),
                 })
             }
 
-            const userModel = msg.model ?? msg.metadata?.model
-            result.push({
-                info: {
-                    id: msgId,
-                    sessionID,
-                    role: "user",
-                    time: { created: createdMs },
-                    agent: msg.agent ?? msg.metadata?.agent ?? currentAgent,
-                    model: userModel
-                        ? {
-                              providerID: userModel.providerID ?? currentModel.providerID,
-                              modelID: userModel.id ?? userModel.modelID ?? currentModel.modelID,
-                          }
-                        : { ...currentModel },
-                    variant: msg.variant ?? msg.metadata?.variant ?? currentVariant,
-                },
-                parts,
-            })
+            if (
+                !ignored &&
+                parts.length > 0 &&
+                parts.every((p) => p.type === "text" && (p as TextPart).ignored === true)
+            ) {
+                ignored = true
+            }
+
+            const userModel = msg.model ?? (useMetadata ? msg.metadata?.model : undefined)
+            const resolvedAgent =
+                msg.agent ?? (useMetadata ? msg.metadata?.agent : undefined) ?? currentAgent
+            const resolvedModel = userModel
+                ? {
+                      providerID: userModel.providerID ?? currentModel.providerID,
+                      modelID: userModel.id ?? userModel.modelID ?? currentModel.modelID,
+                  }
+                : { ...currentModel }
+            const resolvedVariant =
+                msg.variant ??
+                (useMetadata ? msg.metadata?.variant : undefined) ??
+                userModel?.variant ??
+                currentVariant
+            if (!ignored) {
+                currentAgent = resolvedAgent
+                currentModel = { ...resolvedModel }
+                currentVariant = resolvedVariant
+                if (currentModel.providerID) {
+                    runtime.sessionActiveProvider.set(sessionID, String(currentModel.providerID))
+                }
+            }
+            const info: Record<string, any> = {
+                id: msgId,
+                sessionID,
+                role: "user",
+                time: { created: createdMs },
+                agent: resolvedAgent,
+                model: resolvedModel,
+                variant: resolvedVariant,
+            }
+            if (!ignored) stampV2SessionState(info, currentAgent, currentModel, currentVariant)
+            result.push({ info: info as any, parts })
             continue
         }
 
@@ -1331,31 +1738,33 @@ function convertLlmMessagesToWithParts(
                 tokens,
             })
 
-            result.push({
-                info: {
-                    id: msgId,
-                    sessionID,
-                    role: "assistant",
-                    time: {
-                        created: createdMs,
-                        completed: toEpochMs(
-                            msg.time?.completed ?? msg.time?.updated ?? createdMs,
-                        ),
-                    },
-                    parentID: lastUserId,
-                    modelID: msgModelID,
-                    providerID: msgProviderID,
-                    mode: msgAgent,
-                    agent: msgAgent,
-                    path: {
-                        cwd: defaults?.directory ?? "",
-                        root: defaults?.directory ?? "",
-                    },
-                    cost: msg.cost ?? 0,
-                    tokens,
-                    variant: msgVariant,
-                    finish: msg.finishReason ?? "stop",
+            const info: Record<string, any> = {
+                id: msgId,
+                sessionID,
+                role: "assistant",
+                time: {
+                    created: createdMs,
+                    completed: toEpochMs(
+                        msg.time?.completed ?? msg.time?.updated ?? createdMs,
+                    ),
                 },
+                parentID: lastUserId,
+                modelID: msgModelID,
+                providerID: msgProviderID,
+                mode: msgAgent,
+                agent: msgAgent,
+                path: {
+                    cwd: defaults?.directory ?? "",
+                    root: defaults?.directory ?? "",
+                },
+                cost: msg.cost ?? 0,
+                tokens,
+                variant: msgVariant,
+                finish: msg.finishReason ?? "stop",
+            }
+            stampV2SessionState(info, currentAgent, currentModel, currentVariant)
+            result.push({
+                info: info as any,
                 parts,
             })
         }
@@ -1622,7 +2031,7 @@ export function normalizeToPermissionConfig(raw: unknown): PermissionConfig {
         return raw
     }
     if (Array.isArray(raw)) {
-        const result: Record<string, PermissionValue> = {}
+        const result: PermissionRule[] = []
         for (const item of raw) {
             if (!item || typeof item !== "object") continue
             const isV2Rule =
@@ -1635,19 +2044,12 @@ export function normalizeToPermissionConfig(raw: unknown): PermissionConfig {
             const action = (
                 isV2Rule ? (item as any).effect : (item as any).action
             ) as PermissionAction
-            if (typeof perm !== "string" || !action) continue
-            if (pattern === "*" && result[perm] === undefined) {
-                result[perm] = action
-            } else {
-                const existing = result[perm]
-                if (typeof existing === "string") {
-                    result[perm] = { "*": existing, [pattern]: action }
-                } else if (existing && typeof existing === "object") {
-                    delete existing[pattern]
-                    existing[pattern] = action
-                } else {
-                    result[perm] = { [pattern]: action }
-                }
+            if (
+                typeof perm === "string" &&
+                typeof pattern === "string" &&
+                (action === "ask" || action === "allow" || action === "deny")
+            ) {
+                result.push({ permission: perm, pattern, action })
             }
         }
         return result
@@ -1658,11 +2060,17 @@ export function normalizeToPermissionConfig(raw: unknown): PermissionConfig {
     return undefined
 }
 
+const DCP_MANAGED_CONTEXT_TOOLS = new Set([
+    "dcp_prune",
+    "dcp_compress",
+    "dcp_opportunity",
+    "compress",
+])
+
 /**
- * Evaluates host-permission tool and skill filtering in-plugin from agent and config rules.
- * Mutates `context.tools` (`Record<string, { description: string; input: JsonSchema }>` in 2.1.4)
- * in-place to remove denied tools and strip denied `<skill>` entries from the `skill` tool
- * description, and updates `hostPermissions` for token calibration.
+ * Applies host permissions only to DCP-managed context tools; OpenCode Core has already
+ * filtered host/MCP tools and `<available_skills>` from its authoritative ordered ruleset.
+ * All schemas are still recorded before DCP-only filtering so `/dcp context` can calibrate tokens.
  */
 export function filterContextToolsAndSkillsInPlugin(
     context: {
@@ -1698,10 +2106,15 @@ export function filterContextToolsAndSkillsInPlugin(
             const existing = hostPermissions.agents[agentName]
             if (
                 existing &&
-                typeof existing === "object" &&
-                typeof normalized === "object"
+                (Array.isArray(existing) ||
+                    Array.isArray(normalized) ||
+                    (typeof existing === "object" && existing !== null) ||
+                    (typeof normalized === "object" && normalized !== null))
             ) {
-                hostPermissions.agents[agentName] = { ...existing, ...normalized }
+                hostPermissions.agents[agentName] = [
+                    ...getPermissionRules([existing]),
+                    ...getPermissionRules([normalized]),
+                ]
             } else {
                 hostPermissions.agents[agentName] = normalized
             }
@@ -1730,19 +2143,12 @@ export function filterContextToolsAndSkillsInPlugin(
         }
 
         const keptTools = context.tools.filter((tool) => {
-            if (!tool || typeof tool.name !== "string") return false
-            return !isToolDisabledByPermissions(tool.name, hostPermissions, agentName)
+            if (!tool || typeof tool.name !== "string") return true
+            return (
+                !DCP_MANAGED_CONTEXT_TOOLS.has(tool.name) ||
+                !isToolDisabledByPermissions(tool.name, hostPermissions, agentName)
+            )
         })
-
-        for (const tool of keptTools) {
-            if (tool.name === "skill" && typeof tool.description === "string") {
-                tool.description = filterDeniedSkillsFromDescription(
-                    tool.description,
-                    hostPermissions,
-                    agentName,
-                )
-            }
-        }
 
         context.tools.splice(0, context.tools.length, ...keptTools)
         return
@@ -1755,16 +2161,11 @@ export function filterContextToolsAndSkillsInPlugin(
             description: toolDef.description ?? "",
             parameters: (toolDef.input as Record<string, unknown>) ?? {},
         })
-        if (isToolDisabledByPermissions(toolName, hostPermissions, agentName)) {
+        if (
+            DCP_MANAGED_CONTEXT_TOOLS.has(toolName) &&
+            isToolDisabledByPermissions(toolName, hostPermissions, agentName)
+        ) {
             delete context.tools[toolName]
-            continue
-        }
-        if (toolName === "skill" && typeof toolDef.description === "string") {
-            toolDef.description = filterDeniedSkillsFromDescription(
-                toolDef.description,
-                hostPermissions,
-                agentName,
-            )
         }
     }
 }
@@ -2083,6 +2484,7 @@ export async function handleSideGenerateHttpRequest(
     if (input.kind !== "generate") return
     const sessionTags = runtime.activeSideGenerateBySession.get(input.sessionID)
     if (!sessionTags || sessionTags.size === 0) return
+    if ([...sessionTags].every((candidate) => candidate.skipHttpModelRewrite)) return
 
     let parsedBody: any = null
     try {
@@ -2110,6 +2512,7 @@ export async function handleSideGenerateHttpRequest(
     }
     if (!tag) return
     tag.httpHandled = true
+    if (tag.skipHttpModelRewrite) return
 
     let targetProviderID = tag.requestedModel?.providerID
     let targetModelID = tag.requestedModel?.modelID
@@ -2261,10 +2664,43 @@ type V2HostSessionApi = ServerPlugin.Context["session"]
 type V2HostPromptOptions = Parameters<V2HostSessionApi["prompt"]>[0]
 type V2HostGenerateApi = ServerPlugin.Context["generate"]
 
+function unwrapApiData<T = any>(res: T): any {
+    return res && typeof res === "object" && "data" in res && (res as any).data !== undefined
+        ? (res as any).data
+        : res
+}
+
+function racePromiseWithAbortSignal<T>(
+    work: Promise<T>,
+    signal?: AbortSignal,
+    onAbortSideEffect?: () => void,
+): Promise<T> {
+    if (!signal) return work
+    work.catch(() => {})
+    if (signal.aborted) {
+        onAbortSideEffect?.()
+        return Promise.reject(new Error("Aborted"))
+    }
+    let onAbort: (() => void) | undefined
+    const abortPromise = new Promise<never>((_, reject) => {
+        onAbort = () => {
+            onAbortSideEffect?.()
+            reject(new Error("Aborted"))
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+    })
+    return Promise.race([work, abortPromise]).finally(() => {
+        if (onAbort) {
+            signal.removeEventListener("abort", onAbort)
+        }
+    })
+}
+
 function extractInboxMessageId(
-    res: { readonly messageID?: string; readonly id?: string } | null | undefined,
+    res: { readonly messageID?: string; readonly id?: string; readonly data?: any } | null | undefined,
 ): string | undefined {
-    const id = res?.messageID ?? res?.id
+    const unwrapped = unwrapApiData(res)
+    const id = unwrapped?.messageID ?? unwrapped?.id
     return typeof id === "string" && id ? id : undefined
 }
 
@@ -2283,38 +2719,272 @@ export function createV2CompatClient(
         directory?: string
         generate?: Partial<V2HostGenerateApi>
         session: Pick<V2HostSessionApi, "get" | "context" | "synthetic" | "generate"> &
-            Partial<Pick<V2HostSessionApi, "prompt" | "switchAgent" | "switchModel">>
+            Partial<
+                Pick<
+                    V2HostSessionApi,
+                    | "prompt"
+                    | "switchAgent"
+                    | "switchModel"
+                    | "create"
+                    | "remove"
+                    | "interrupt"
+                >
+            >
     },
     runtime: V2AdapterRuntime,
     options?: {
         toastQueuePath?: string
         getLatestContextMessages?: (sessionID: string) => WithParts[] | undefined
         getSessionActiveProvider?: (sessionID: string) => string | undefined
+        getSessionActiveAgent?: (sessionID: string) => string | undefined
         logger?: { info: (...args: any[]) => void; warn: (...args: any[]) => void }
     },
 ) {
     let ephemeralSeq = 0
     const directory = ctx.location?.directory ?? ctx.directory ?? ""
 
+    async function resolveParentSideCallMeta(parentSessionID: string): Promise<{
+        agent: string
+        providerID?: string
+        modelID?: string
+        variant?: string
+    }> {
+        const nonEmpty = (val: unknown): string | undefined =>
+            typeof val === "string" && val.trim() ? val.trim() : undefined
+
+        let parentInfo: any = null
+        if (parentSessionID && typeof ctx.session?.get === "function") {
+            try {
+                const rawInfo = await ctx.session.get({ sessionID: parentSessionID })
+                parentInfo =
+                    rawInfo &&
+                    typeof rawInfo === "object" &&
+                    "data" in rawInfo &&
+                    rawInfo.data &&
+                    typeof rawInfo.data === "object"
+                        ? rawInfo.data
+                        : rawInfo
+            } catch {
+                parentInfo = null
+            }
+        }
+
+        const infoAgent = nonEmpty(
+            typeof parentInfo?.agent === "string"
+                ? parentInfo.agent
+                : parentInfo?.agent?.name,
+        )
+        const infoProviderID = nonEmpty(
+            parentInfo?.model?.providerID ?? parentInfo?.providerID,
+        )
+        const infoModelID = nonEmpty(
+            parentInfo?.model?.id ??
+                parentInfo?.model?.modelID ??
+                parentInfo?.modelID,
+        )
+        const infoVariant = nonEmpty(
+            parentInfo?.model?.variant ?? parentInfo?.variant,
+        )
+
+        const cached = parentSessionID
+            ? options?.getLatestContextMessages?.(parentSessionID)
+            : undefined
+        let cachedLastAssistantAgent: string | undefined
+        let cachedProviderID: string | undefined
+        let cachedModelID: string | undefined
+        let cachedVariant: string | undefined
+        if (Array.isArray(cached) && cached.length > 0) {
+            for (let i = cached.length - 1; i >= 0; i--) {
+                const info = cached[i]?.info as any
+                if (!info) continue
+                if (!cachedVariant) {
+                    cachedVariant = nonEmpty(info.variant)
+                }
+                if (info.role === "assistant" && info.summary !== true) {
+                    if (!cachedLastAssistantAgent) {
+                        cachedLastAssistantAgent = nonEmpty(info.agent ?? info.mode)
+                    }
+                    if (!cachedProviderID) {
+                        cachedProviderID = nonEmpty(
+                            info.providerID ?? info.model?.providerID,
+                        )
+                    }
+                    if (!cachedModelID) {
+                        cachedModelID = nonEmpty(
+                            info.modelID ?? info.model?.modelID ?? info.model?.id,
+                        )
+                    }
+                }
+            }
+        }
+        const resolvedCachedAgent =
+            cachedLastAssistantAgent ??
+            (Array.isArray(cached) && cached.length > 0
+                ? resolveSessionAgent(cached)
+                : undefined)
+
+        let rawMessagesAgent: string | undefined
+        let rawMessagesProviderID: string | undefined
+        let rawMessagesModelID: string | undefined
+        let rawMessagesVariant: string | undefined
+        if (Array.isArray(parentInfo?.messages)) {
+            for (let i = parentInfo.messages.length - 1; i >= 0; i--) {
+                const m = parentInfo.messages[i]
+                if (!m || typeof m !== "object") continue
+                if (!rawMessagesAgent && m.type === "agent-switched") {
+                    rawMessagesAgent = nonEmpty(m.agent)
+                }
+                if (
+                    m.type === "model-switched" &&
+                    m.model &&
+                    typeof m.model === "object"
+                ) {
+                    if (!rawMessagesProviderID) {
+                        rawMessagesProviderID = nonEmpty(m.model.providerID)
+                    }
+                    if (!rawMessagesModelID) {
+                        rawMessagesModelID = nonEmpty(m.model.id ?? m.model.modelID)
+                    }
+                    if (!rawMessagesVariant) {
+                        rawMessagesVariant = nonEmpty(m.model.variant)
+                    }
+                }
+                if (m.role === "assistant" || m.type === "assistant") {
+                    if (!rawMessagesAgent) {
+                        rawMessagesAgent = nonEmpty(m.agent)
+                    }
+                    if (!rawMessagesProviderID) {
+                        rawMessagesProviderID = nonEmpty(
+                            m.model?.providerID ?? m.providerID,
+                        )
+                    }
+                    if (!rawMessagesModelID) {
+                        rawMessagesModelID = nonEmpty(
+                            m.model?.id ?? m.model?.modelID ?? m.modelID,
+                        )
+                    }
+                    if (!rawMessagesVariant) {
+                        rawMessagesVariant = nonEmpty(m.model?.variant ?? m.variant)
+                    }
+                }
+            }
+        }
+
+        const runtimeAgent = parentSessionID
+            ? nonEmpty(
+                  options?.getSessionActiveAgent?.(parentSessionID) ??
+                      runtime.sessionActiveAgent?.get(parentSessionID),
+              )
+            : undefined
+        const runtimeProviderID = parentSessionID
+            ? nonEmpty(
+                  options?.getSessionActiveProvider?.(parentSessionID) ??
+                      runtime.sessionActiveProvider.get(parentSessionID),
+              )
+            : undefined
+
+        return {
+            agent:
+                infoAgent ??
+                resolvedCachedAgent ??
+                runtimeAgent ??
+                rawMessagesAgent ??
+                "main",
+            providerID:
+                infoProviderID ??
+                cachedProviderID ??
+                rawMessagesProviderID ??
+                runtimeProviderID,
+            modelID: infoModelID ?? cachedModelID ?? rawMessagesModelID,
+            variant: infoVariant ?? cachedVariant ?? rawMessagesVariant,
+        }
+    }
+
     return {
         session: {
             async messages({ path }: { path: { id: string } }): Promise<{ data: WithParts[] }> {
                 const sessionID = path.id
                 let raw: ReadonlyArray<any> | null = null
+                let usedServiceFallback = false
                 if (typeof ctx.session?.context === "function") {
                     try {
-                        raw = await ctx.session.context({ sessionID })
+                        const ctxRes = await ctx.session.context({ sessionID })
+                        const unwrappedCtx = unwrapApiData(ctxRes)
+                        raw = Array.isArray(unwrappedCtx) ? unwrappedCtx : null
                     } catch {
                         raw = null
                     }
                 }
                 if ((!raw || raw.length === 0) && directory) {
                     raw = await discoverServiceSessionMessages(directory, sessionID)
+                    usedServiceFallback = Boolean(raw && raw.length > 0)
                 }
                 if (raw && raw.length > 0) {
+                    let sessionInfo: any = null
+                    if (typeof ctx.session?.get === "function") {
+                        try {
+                            sessionInfo = unwrapApiData(
+                                await ctx.session.get({ sessionID }),
+                            )
+                        } catch {
+                            sessionInfo = null
+                        }
+                    }
+                    if (!sessionInfo && usedServiceFallback && directory) {
+                        sessionInfo = await discoverServiceSessionInfo(directory, sessionID)
+                    }
+                    const nonEmptyString = (value: unknown): string | undefined =>
+                        typeof value === "string" && value.trim() ? value.trim() : undefined
+                    const agent = nonEmptyString(sessionInfo?.agent)
+                    const providerID = nonEmptyString(
+                            sessionInfo?.model?.providerID ?? sessionInfo?.providerID,
+                        )
+                    const modelID = nonEmptyString(
+                            sessionInfo?.model?.id ??
+                                sessionInfo?.model?.modelID ??
+                                sessionInfo?.modelID,
+                        )
+                    const variant = nonEmptyString(
+                            sessionInfo?.model?.variant ?? sessionInfo?.variant,
+                        )
                     const converted = convertV2MessagesToWithParts(sessionID, raw, runtime, {
+                        ...(agent ? { agent } : {}),
+                        ...(providerID ? { providerID } : {}),
+                        ...(modelID ? { modelID } : {}),
+                        ...(variant ? { variant } : {}),
                         directory,
                     })
+                    const cached = options?.getLatestContextMessages?.(sessionID)
+                    if (cached) {
+                        const cachedById = new Map(
+                            cached
+                                .filter((message) => message.info?.role === "user")
+                                .map((message) => [message.info.id, message]),
+                        )
+                        for (const message of converted) {
+                            if (message.info?.role !== "user") continue
+                            const cachedMessage = cachedById.get(message.info.id)
+                            if (!cachedMessage) continue
+                            for (const part of message.parts as any[]) {
+                                if (
+                                    part?.type !== "text" ||
+                                    typeof part.text !== "string" ||
+                                    isPeerMessageEnvelopePart(part as any) ||
+                                    !/^\[(?:Peer message · pair |Dedicated pair )[^\n]*\]$/.test(
+                                        part.text.trim(),
+                                    )
+                                )
+                                    continue
+                                const cachedPart = (cachedMessage.parts as any[]).find(
+                                    (candidate: any) =>
+                                        candidate?.id === part.id &&
+                                        isPeerMessageEnvelopePart(candidate),
+                                )
+                                const cachedText = cachedPart?.text
+                                if (typeof cachedText === "string") part.text = cachedText
+                            }
+                        }
+                    }
                     return { data: converted }
                 }
                 const cached = options?.getLatestContextMessages?.(sessionID)
@@ -2326,7 +2996,7 @@ export function createV2CompatClient(
                 let info: any = null
                 if (typeof ctx.session?.get === "function") {
                     try {
-                        info = await ctx.session.get({ sessionID })
+                        info = unwrapApiData(await ctx.session.get({ sessionID }))
                     } catch {
                         info = null
                     }
@@ -2335,16 +3005,20 @@ export function createV2CompatClient(
                     info = await discoverServiceSessionInfo(directory, sessionID)
                 }
                 if (info && typeof info === "object") {
+                    const rawPermission = Array.isArray(info.permission)
+                        ? info.permission
+                        : Array.isArray((info as any).permissions)
+                          ? (info as any).permissions
+                          : []
+                    const normalizedPermission = normalizeToPermissionConfig(rawPermission)
                     return {
                         data: {
                             id: info.id ?? sessionID,
                             parentID: info.parentID ?? null,
                             ...info,
-                            permission: Array.isArray(info.permission)
-                                ? info.permission
-                                : Array.isArray((info as any).permissions)
-                                  ? (info as any).permissions
-                                  : [],
+                            permission: Array.isArray(normalizedPermission)
+                                ? normalizedPermission
+                                : [],
                         },
                     }
                 }
@@ -2381,8 +3055,10 @@ export function createV2CompatClient(
             async prompt({
                 path,
                 body,
+                signal,
             }: {
                 path: { id: string }
+                signal?: AbortSignal
                 body: {
                     noReply?: boolean
                     agent?: string
@@ -2406,43 +3082,332 @@ export function createV2CompatClient(
                         .filter((p) => p?.type === "text" && typeof p.text === "string")
                         .map((p) => p.text!)
                         .join("\n")
+                    const fullPrompt =
+                        typeof body.system === "string" && body.system.trim().length > 0
+                            ? `${body.system}\n\n${promptText}`
+                            : promptText
 
-                    if (typeof ctx.generate?.text === "function") {
-                        const fullPrompt =
-                            typeof body.system === "string" && body.system.trim().length > 0
-                                ? `${body.system}\n\n${promptText}`
-                                : promptText
-                        let modelRef:
-                            | { providerID: string; id: string; variant?: string }
-                            | undefined
-                        if (body.model?.providerID && body.model?.modelID) {
-                            const rawModelId = body.model.modelID.trim()
-                            const hashIdx = rawModelId.indexOf("#")
-                            const cleanId =
-                                hashIdx > 0 ? rawModelId.slice(0, hashIdx) : rawModelId
-                            const inlineVariant =
-                                hashIdx > 0 && hashIdx < rawModelId.length - 1
-                                    ? rawModelId.slice(hashIdx + 1)
-                                    : undefined
-                            const variant = body.variant ?? inlineVariant
-                            if (cleanId) {
-                                modelRef = {
-                                    providerID: body.model.providerID,
-                                    id: cleanId,
-                                    ...(variant ? { variant } : {}),
-                                }
+                    let modelRef:
+                        | { providerID: string; id: string; variant?: string }
+                        | undefined
+                    if (body.model?.providerID && body.model?.modelID) {
+                        const rawModelId = body.model.modelID.trim()
+                        const hashIdx = rawModelId.indexOf("#")
+                        const cleanId =
+                            hashIdx > 0 ? rawModelId.slice(0, hashIdx) : rawModelId
+                        const inlineVariant =
+                            hashIdx > 0 && hashIdx < rawModelId.length - 1
+                                ? rawModelId.slice(hashIdx + 1)
+                                : undefined
+                        const variant = body.variant ?? inlineVariant
+                        if (cleanId) {
+                            modelRef = {
+                                providerID: body.model.providerID,
+                                id: cleanId,
+                                ...(variant ? { variant } : {}),
                             }
                         }
-                        const genRes = await ctx.generate.text({
-                            prompt: fullPrompt,
-                            ...(modelRef ? { model: modelRef as any } : {}),
+                    }
+
+                    const extractGeneratedText = (genRes: any): string => {
+                        const unwrapped = unwrapApiData(genRes)
+                        return typeof unwrapped?.text === "string"
+                            ? unwrapped.text
+                            : typeof genRes?.text === "string"
+                              ? genRes.text
+                              : ""
+                    }
+
+                    const recordSideCall = async (
+                        sentAt: number,
+                        completedAt: number,
+                        usageSource: unknown,
+                        text: string,
+                    ): Promise<void> => {
+                        if (signal?.aborted) return
+                        const usage = extractSideCallUsage(usageSource, fullPrompt, text)
+                        const parentMeta = await resolveParentSideCallMeta(parentSessionID)
+                        appendSideCallLedger({
+                            at: sentAt,
+                            completedAt,
+                            sessionID: parentSessionID,
+                            agent: parentMeta.agent,
+                            title: ephemeral.title,
+                            providerID:
+                                modelRef?.providerID ?? parentMeta.providerID ?? "unknown",
+                            modelID: modelRef?.id ?? parentMeta.modelID ?? "unknown",
+                            variant: modelRef
+                                ? modelRef.variant
+                                : (body.variant ?? parentMeta.variant),
+                            inputTokens: usage.inputTokens,
+                            outputTokens: usage.outputTokens,
+                            reasoningTokens: usage.reasoningTokens,
+                            cacheRead: usage.cacheRead,
+                            cacheWrite: usage.cacheWrite,
+                            cost: usage.cost,
+                            estimated: usage.estimated,
                         })
-                        const text =
-                            typeof genRes?.text === "string"
-                                ? genRes.text
-                                : typeof (genRes as any)?.data?.text === "string"
-                                  ? (genRes as any).data.text
-                                  : ""
+                    }
+
+                    if (
+                        typeof ctx.session?.create === "function" &&
+                        typeof ctx.session?.remove === "function" &&
+                        typeof ctx.session?.generate === "function"
+                    ) {
+                        if (signal?.aborted) throw new Error("Aborted")
+                        const createTitle =
+                            ephemeral.title ?? "DCP Side Call (ephemeral)"
+                        const baseCreateOpts = {
+                            title: createTitle,
+                            ...(modelRef ? { model: modelRef as any } : {}),
+                        }
+                        let scratchSession: any = null
+                        let createErr: unknown
+                        if (parentSessionID) {
+                            try {
+                                scratchSession = await racePromiseWithAbortSignal(
+                                    Promise.resolve(
+                                        (ctx.session.create as any)({
+                                            parentID: parentSessionID,
+                                            ...baseCreateOpts,
+                                        }),
+                                    ),
+                                    signal,
+                                )
+                            } catch (firstCreateErr) {
+                                if (signal?.aborted) throw firstCreateErr
+                                try {
+                                    scratchSession = await racePromiseWithAbortSignal(
+                                        Promise.resolve(
+                                            (ctx.session.create as any)(baseCreateOpts),
+                                        ),
+                                        signal,
+                                    )
+                                } catch (retryErr) {
+                                    if (signal?.aborted) throw retryErr
+                                    createErr = retryErr
+                                }
+                            }
+                        } else {
+                            try {
+                                scratchSession = await racePromiseWithAbortSignal(
+                                    Promise.resolve(
+                                        (ctx.session.create as any)(baseCreateOpts),
+                                    ),
+                                    signal,
+                                )
+                            } catch (err) {
+                                if (signal?.aborted) throw err
+                                createErr = err
+                            }
+                        }
+
+                        if (createErr && typeof ctx.generate?.text !== "function") {
+                            throw createErr
+                        }
+
+                        const rawScratchId =
+                            scratchSession?.data?.id ?? scratchSession?.id
+                        const scratchId =
+                            typeof rawScratchId === "string" && rawScratchId.trim()
+                                ? rawScratchId.trim()
+                                : undefined
+
+                        if (scratchId) {
+                            const tag: SideGenerateTag = {
+                                sessionID: scratchId,
+                                promptText,
+                                systemPrompt: body.system,
+                                requestedModel: body.model,
+                                skipHttpModelRewrite: true,
+                                createdAt: Date.now(),
+                                handled: false,
+                                httpHandled: false,
+                            }
+                            let scratchTags =
+                                runtime.activeSideGenerateBySession.get(scratchId)
+                            if (!scratchTags) {
+                                scratchTags = new Set<SideGenerateTag>()
+                                runtime.activeSideGenerateBySession.set(
+                                    scratchId,
+                                    scratchTags,
+                                )
+                            }
+                            scratchTags.add(tag)
+                            const removeScratchTag = () => {
+                                const currentTags =
+                                    runtime.activeSideGenerateBySession.get(scratchId)
+                                if (currentTags) {
+                                    currentTags.delete(tag)
+                                    if (currentTags.size === 0) {
+                                        runtime.activeSideGenerateBySession.delete(
+                                            scratchId,
+                                        )
+                                    }
+                                }
+                            }
+                            let scratchRemovePromise: Promise<void> | undefined
+                            const removeScratchOnce = (): Promise<void> => {
+                                if (!scratchRemovePromise) {
+                                    scratchRemovePromise = (async () => {
+                                        try {
+                                            await (ctx.session.remove as any)({
+                                                sessionID: scratchId,
+                                            })
+                                        } catch {
+                                            // Best-effort scratch session cleanup
+                                        }
+                                    })()
+                                }
+                                return scratchRemovePromise
+                            }
+                            const fireAbortScratchCleanup = () => {
+                                removeScratchTag()
+                                if (typeof ctx.session?.interrupt === "function") {
+                                    try {
+                                        void Promise.resolve(
+                                            (ctx.session.interrupt as any)({
+                                                sessionID: scratchId,
+                                            }),
+                                        ).catch(() => {})
+                                    } catch {
+                                        // Ignore synchronous interrupt errors
+                                    }
+                                }
+                                void removeScratchOnce()
+                            }
+
+                            let genRes: any
+                            let scratchUsageSource: any
+                            const sentAt = Date.now()
+                            let completedAt = sentAt
+                            try {
+                                genRes = await racePromiseWithAbortSignal(
+                                    Promise.resolve(
+                                        (ctx.session.generate as any)(
+                                            {
+                                                sessionID: scratchId,
+                                                prompt: promptText,
+                                            },
+                                            signal ? { signal } : undefined,
+                                        ),
+                                    ),
+                                    signal,
+                                    fireAbortScratchCleanup,
+                                )
+                                completedAt = Date.now()
+                                scratchUsageSource = genRes
+
+                                if (
+                                    !signal?.aborted &&
+                                    typeof ctx.session?.get === "function"
+                                ) {
+                                    try {
+                                        const rawScratchInfo =
+                                            await racePromiseWithAbortSignal(
+                                                Promise.resolve(
+                                                    ctx.session.get({
+                                                        sessionID: scratchId,
+                                                    }),
+                                                ),
+                                                signal,
+                                                fireAbortScratchCleanup,
+                                            )
+                                        const scratchInfo = unwrapApiData(rawScratchInfo)
+                                        if (
+                                            scratchInfo &&
+                                            typeof scratchInfo === "object"
+                                        ) {
+                                            const genData = unwrapApiData(genRes)
+                                            const genHasTokens = Boolean(
+                                                genData &&
+                                                    typeof genData === "object" &&
+                                                    (genData.tokens || genData.usage),
+                                            )
+                                            const st = scratchInfo.tokens
+                                            const scratchTokenSum =
+                                                st && typeof st === "object"
+                                                    ? (Number(st.input) || 0) +
+                                                      (Number(st.output) || 0) +
+                                                      (Number(st.reasoning) || 0) +
+                                                      (Number(st.cache?.read) || 0) +
+                                                      (Number(st.cache?.write) || 0)
+                                                    : 0
+                                            if (
+                                                !genHasTokens &&
+                                                st &&
+                                                typeof st === "object" &&
+                                                scratchTokenSum > 0
+                                            ) {
+                                                scratchUsageSource = {
+                                                    ...(genData &&
+                                                    typeof genData === "object"
+                                                        ? genData
+                                                        : {}),
+                                                    tokens: st,
+                                                    ...(scratchInfo.cost !== undefined
+                                                        ? { cost: scratchInfo.cost }
+                                                        : {}),
+                                                }
+                                            } else if (
+                                                genHasTokens &&
+                                                genData?.cost === undefined &&
+                                                scratchInfo.cost !== undefined
+                                            ) {
+                                                scratchUsageSource = {
+                                                    ...genData,
+                                                    cost: scratchInfo.cost,
+                                                }
+                                            }
+                                        }
+                                    } catch (getErr) {
+                                        if (signal?.aborted) throw getErr
+                                        // Fall back to genRes / token estimation if scratch lookup fails
+                                    }
+                                }
+                            } finally {
+                                removeScratchTag()
+                                if (signal?.aborted) {
+                                    void removeScratchOnce()
+                                } else {
+                                    await removeScratchOnce()
+                                }
+                            }
+                            if (signal?.aborted) throw new Error("Aborted")
+                            const text = extractGeneratedText(genRes)
+                            await recordSideCall(
+                                sentAt,
+                                completedAt,
+                                scratchUsageSource,
+                                text,
+                            )
+                            return {
+                                data: {
+                                    parts: [{ type: "text", text }],
+                                },
+                            }
+                        }
+                    }
+
+                    if (typeof ctx.generate?.text === "function") {
+                        if (signal?.aborted) throw new Error("Aborted")
+                        const sentAt = Date.now()
+                        const genRes = await racePromiseWithAbortSignal(
+                            Promise.resolve(
+                                (ctx.generate.text as any)(
+                                    {
+                                        prompt: fullPrompt,
+                                        ...(modelRef ? { model: modelRef as any } : {}),
+                                    },
+                                    signal ? { signal } : undefined,
+                                ),
+                            ),
+                            signal,
+                        )
+                        const completedAt = Date.now()
+                        if (signal?.aborted) throw new Error("Aborted")
+                        const text = extractGeneratedText(genRes)
+                        await recordSideCall(sentAt, completedAt, genRes, text)
                         return {
                             data: {
                                 parts: [{ type: "text", text }],
@@ -2486,17 +3451,7 @@ export function createV2CompatClient(
                         runtime.activeSideGenerateBySession.set(parentSessionID, sessionTags)
                     }
                     sessionTags.add(tag)
-                    try {
-                        const genRes = await ctx.session.generate({
-                            sessionID: parentSessionID,
-                            prompt: promptText,
-                        })
-                        return {
-                            data: {
-                                parts: [{ type: "text", text: genRes?.text ?? "" }],
-                            },
-                        }
-                    } finally {
+                    const removeTag = () => {
                         const currentTags = runtime.activeSideGenerateBySession.get(parentSessionID)
                         if (currentTags) {
                             currentTags.delete(tag)
@@ -2504,6 +3459,25 @@ export function createV2CompatClient(
                                 runtime.activeSideGenerateBySession.delete(parentSessionID)
                             }
                         }
+                    }
+                    try {
+                        if (signal?.aborted) throw new Error("Aborted")
+                        const sentAt = Date.now()
+                        const genRes = await (ctx.session.generate as any)(
+                            { sessionID: parentSessionID, prompt: promptText },
+                            signal ? { signal } : undefined,
+                        )
+                        const completedAt = Date.now()
+                        if (signal?.aborted) throw new Error("Aborted")
+                        const text = extractGeneratedText(genRes)
+                        await recordSideCall(sentAt, completedAt, genRes, text)
+                        return {
+                            data: {
+                                parts: [{ type: "text", text }],
+                            },
+                        }
+                    } finally {
+                        removeTag()
                     }
                 }
 

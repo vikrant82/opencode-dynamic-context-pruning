@@ -4,19 +4,22 @@
  * remaining uncompressed token counts, and ready-to-run dcp_compress commands.
  *
  * Usage:
- *   /dcp topics          - Instant local (non-LLM) topic breakdown
- *   /dcp topics --llm    - Out-of-band LLM topic clustering (uses side model)
+ *   /dcp topics          - Use the configured side model when enabled
+ *   /dcp topics --local  - Instant local topic breakdown
  */
 
 import { basename } from "path"
 import type { Logger } from "../logger"
 import type { PluginConfig } from "../config"
 import type { CompressionBlock, SessionState, WithParts } from "../state"
+import { saveSessionState } from "../state"
+import { buildListingFromTopics } from "../delegated-compress"
 import { assignMessageRefs, formatBlockRef, parseMessageRef } from "../message-ids"
-import { isSubagentToolName } from "../protected-patterns"
+import { isPeerDispatchToolName, isSubagentToolName } from "../protected-patterns"
 import { syncCompressionBlocks } from "../messages"
 import { syncToolCache } from "../state/tool-cache"
 import {
+    getLastRealUserMessageIndex,
     isIgnoredUserMessage,
     isPeerMessageEnvelopePart,
     splitPeerMessageEnvelope,
@@ -40,6 +43,7 @@ export interface TopicsCommandContext {
     sessionId: string
     messages: WithParts[]
     args?: string[]
+    timeoutMs?: number
 }
 
 export interface CompressibleTopicSegment {
@@ -57,9 +61,11 @@ export interface CompressibleTopicSegment {
     summary?: string
     topTools: Array<[string, number]>
     topFiles: string[]
+    normalizedFiles?: string[]
 }
 
 export interface TurnEntry {
+    islandId: number
     turnIndex: number
     turnsAgo: number
     startRef: string
@@ -69,18 +75,174 @@ export interface TurnEntry {
     remainingTokens: number
     rawTokens: number
     userPromptLine: string
+    turnSummary?: string
+    assistantSummary?: string
     peerTask?: string
     subagentTask?: string
     skillName?: string
     isPeerContinuation: boolean
     toolCounts: Map<string, number>
     files: Set<string>
+    normalizedFiles: Set<string>
 }
 
 const MIN_STANDALONE_TURN_TOKENS = 400
 const MAX_LOCAL_TOPICS_PER_ISLAND = 8
+const SEARCH_SCOPE_TOOLS = new Set([
+    "grep",
+    "glob",
+    "serena_search_for_pattern",
+    "codebase-memory-mcp_search_code",
+])
 
-function cleanPromptLine(text: string): string {
+/** Compare full normalized paths; only absolute/relative pairs permit suffix matches. */
+export function topicPathsOverlap(a: string, b: string): boolean {
+    if (a === b) return true
+    const absolute = (path: string) => path.startsWith("/") || /^[A-Za-z]:\//.test(path)
+    if (absolute(a) === absolute(b)) return false
+    const [full, relative] = absolute(a) ? [a, b] : [b, a]
+    return full.endsWith(`/${relative}`)
+}
+
+/**
+ * Return `true` when `msg` is a non-ignored `user` continuation message (such as a synthetic
+ * skill/system injection or a non-synthetic `<skill_content>` payload) rather than a turn-starting
+ * human, `[Peer message]`, `[Dedicated pair]`, or `<subagent>` message.
+ */
+export function isContinuationUserMessage(msg: WithParts): boolean {
+    if (!msg?.info?.id || msg.info.id.startsWith("msg_dcp_summary_")) {
+        return false
+    }
+    if (msg.info.role !== "user" || isIgnoredUserMessage(msg)) {
+        return false
+    }
+    const visibleParts = (Array.isArray(msg.parts) ? msg.parts : []).filter(
+        (part) => !(part as { ignored?: boolean }).ignored,
+    )
+    if (visibleParts.length === 0) {
+        return false
+    }
+    return visibleParts.every((part) => {
+        if (part.type === "text") {
+            const text = part.text
+            if (
+                isPeerMessageEnvelopePart(part) ||
+                /^\s*(?:<subagent\b|\[(?:Peer message|Dedicated pair)\b)/i.test(text)
+            ) {
+                return false
+            }
+            if ((part as { synthetic?: boolean }).synthetic === true) {
+                return true
+            }
+            return /^\s*<skill_content\b/i.test(text)
+        }
+        return (part as { synthetic?: boolean }).synthetic === true
+    })
+}
+
+function isRealHumanUserMessage(message: WithParts): boolean {
+    if (!message?.info?.id || message.info.id.startsWith("msg_dcp_summary_")) {
+        return false
+    }
+    if (message.info.role !== "user" || isIgnoredUserMessage(message)) {
+        return false
+    }
+    return (message.parts ?? []).some((part) => {
+        const flags = part as { type: string; synthetic?: boolean; ignored?: boolean }
+        if (flags.synthetic || flags.ignored) return false
+        if (flags.type === "file" || flags.type === "image") return true
+        if (part.type !== "text") return false
+        const text = part.text
+        return (
+            !isPeerMessageEnvelopePart(part) &&
+            !/^\s*(?:<(?:subagent|skill_content)\b|\[(?:Peer message|Dedicated pair)\b)/i.test(
+                text,
+            )
+        )
+    })
+}
+
+/**
+ * Locate the inclusive `[startIndex .. endIndex]` index range in `messages` for the latest real
+ * human turn (the human prompt plus Main's immediate assistant reply and any synthetic or
+ * `<skill_content>` continuations before the next turn-starting user message such as a peer or
+ * subagent envelope).
+ *
+ * Returns `null` when `messages` contains no real human user message. Pure read-only scan.
+ */
+export function findLastRealHumanTurnRange(
+    messages: WithParts[],
+): { startIndex: number; endIndex: number } | null {
+    let startIndex = -1
+    for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index]
+        if (message && isRealHumanUserMessage(message)) {
+            startIndex = index
+            break
+        }
+    }
+    if (startIndex < 0) {
+        return null
+    }
+
+    let endIndex = messages.length - 1
+    for (let index = startIndex + 1; index < messages.length; index++) {
+        const message = messages[index]
+        if (!message?.info?.id || message.info.id.startsWith("msg_dcp_summary_")) {
+            continue
+        }
+        if (message.info.role !== "user" || isIgnoredUserMessage(message)) {
+            continue
+        }
+        if (!isContinuationUserMessage(message)) {
+            endIndex = index - 1
+            break
+        }
+    }
+
+    return { startIndex, endIndex }
+}
+
+/**
+ * Locate the raw index in `messages` of the turn-starting `user` message for the currently active
+ * turn (`turnsAgo === 0`), walking backwards from `getLastRealUserMessageIndex` across any
+ * continuation user messages, assistant replies, summary blocks, and ignored user messages.
+ *
+ * Returns `-1` when `messages` contains no model-visible user message. Pure read-only scan.
+ */
+export function findActiveTurnStartIndex(messages: WithParts[]): number {
+    let cursor = getLastRealUserMessageIndex(messages)
+    if (cursor < 0) {
+        return -1
+    }
+    while (cursor >= 0) {
+        const message = messages[cursor]
+        if (
+            message?.info?.id &&
+            !message.info.id.startsWith("msg_dcp_summary_") &&
+            message.info.role === "user" &&
+            !isIgnoredUserMessage(message) &&
+            !isContinuationUserMessage(message)
+        ) {
+            return cursor
+        }
+        cursor--
+    }
+    for (let index = 0; index < messages.length; index++) {
+        const message = messages[index]
+        if (
+            message?.info?.id &&
+            !message.info.id.startsWith("msg_dcp_summary_") &&
+            message.info.role === "user" &&
+            !isIgnoredUserMessage(message)
+        ) {
+            return index
+        }
+    }
+    return -1
+}
+
+function cleanPromptLine(text: string, maxLen = 110): string {
     const stripped = text
         .replace(/<[^>]+>/g, " ")
         .replace(/^\[Peer message[^\]]*\]\s*/i, "")
@@ -88,7 +250,11 @@ function cleanPromptLine(text: string): string {
         .replace(/\s+/g, " ")
         .trim()
     if (!stripped) return ""
-    return stripped.length > 64 ? `${stripped.slice(0, 61).trimEnd()}...` : stripped
+    return stripped.length > maxLen ? `${stripped.slice(0, maxLen - 3).trimEnd()}...` : stripped
+}
+
+function cleanTopicSummary(text: string, maxLen = 280): string {
+    return cleanPromptLine(text, maxLen)
 }
 
 function isTrivialPrompt(text: string): boolean {
@@ -111,31 +277,54 @@ function extractFileCandidate(input: Record<string, any> | undefined): string | 
         input.targetFile ??
         input.filename
     if (typeof rawPath === "string" && rawPath.trim().length > 0) {
-        return basename(rawPath.trim())
+        return rawPath.trim().replaceAll("\\", "/").replace(/^\.\//, "")
     }
     return null
 }
 
-function extractUserTurnSummary(msg: WithParts): {
+function extractUserTurnSummary(msg: WithParts, state: SessionState): {
     promptLine: string
+    turnSummary?: string
     isPeerContinuation: boolean
 } {
     const parts = Array.isArray(msg.parts) ? msg.parts : []
     for (const part of parts) {
         if (!part || part.type !== "text" || typeof part.text !== "string") continue
         const rawText = part.text
+        if (isPeerMessageEnvelopePart(part) && state.prune.tools.has(part.id)) {
+            const headerLine = rawText.slice(0, rawText.indexOf("\n"))
+            return {
+                promptLine: cleanPromptLine(headerLine) || "Peer message",
+                isPeerContinuation: true,
+            }
+        }
+        const subagent = rawText.match(/<subagent\b[^>]*\bdescription="([^"]+)"/i)
+        if (subagent) {
+            const promptLine = cleanPromptLine(`Subagent: ${subagent[1]}`)
+            const turnSummary = cleanTopicSummary(rawText)
+            return {
+                promptLine,
+                ...(turnSummary && turnSummary !== promptLine ? { turnSummary } : {}),
+                isPeerContinuation: false,
+            }
+        }
         if (isPeerMessageEnvelopePart(part)) {
             const { headerLine, body } = splitPeerMessageEnvelope(rawText)
             const bodyPreview = cleanPromptLine(body)
+            const turnSummary = cleanTopicSummary(body)
+            const promptLine = bodyPreview || cleanPromptLine(headerLine) || "Peer message"
             return {
-                promptLine: bodyPreview || cleanPromptLine(headerLine) || "Peer message",
+                promptLine,
+                ...(turnSummary && turnSummary !== promptLine ? { turnSummary } : {}),
                 isPeerContinuation: true,
             }
         }
         const cleaned = cleanPromptLine(rawText)
         if (cleaned) {
+            const turnSummary = cleanTopicSummary(rawText)
             return {
                 promptLine: cleaned,
+                ...(turnSummary && turnSummary !== cleaned ? { turnSummary } : {}),
                 isPeerContinuation: false,
             }
         }
@@ -149,6 +338,10 @@ function inspectAssistantParts(
 ): void {
     const parts = Array.isArray(msg.parts) ? msg.parts : []
     for (const part of parts) {
+        if (part?.type === "text" && typeof part.text === "string") {
+            const summary = cleanTopicSummary(part.text, 220)
+            if (summary) turn.assistantSummary = summary
+        }
         if (!part || part.type !== "tool") continue
         const toolName = String(part.tool || "tool")
         turn.toolCounts.set(toolName, (turn.toolCounts.get(toolName) ?? 0) + 1)
@@ -157,7 +350,7 @@ function inspectAssistantParts(
         if (!input || typeof input !== "object") continue
 
         if (
-            (toolName === "peer_start" || toolName === "peer_send" || toolName.endsWith("peer_send")) &&
+            (isPeerDispatchToolName(toolName) || toolName.endsWith("peer_send")) &&
             typeof input.task === "string" &&
             input.task.trim().length > 0 &&
             !turn.peerTask
@@ -184,13 +377,22 @@ function inspectAssistantParts(
         }
 
         const fileCandidate = extractFileCandidate(input)
-        if (fileCandidate && turn.files.size < 6) {
-            turn.files.add(fileCandidate)
+        if (
+            fileCandidate &&
+            !SEARCH_SCOPE_TOOLS.has(toolName) &&
+            !fileCandidate.endsWith("/") &&
+            fileCandidate !== "."
+        ) {
+            turn.normalizedFiles.add(fileCandidate)
+            if (turn.files.size < 6) turn.files.add(basename(fileCandidate))
         }
     }
 }
 
 function deriveTurnTitle(turns: TurnEntry[]): string {
+    for (const turn of turns) {
+        if (turn.userPromptLine.startsWith("Subagent: ")) return turn.userPromptLine
+    }
     for (const turn of turns) {
         if (turn.peerTask) return turn.peerTask
     }
@@ -219,6 +421,7 @@ export function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
     const last = turns[turns.length - 1]!
     const toolCounts = new Map<string, number>()
     const files = new Set<string>()
+    const normalizedFiles = new Set<string>()
     const messageIds: string[] = []
     let messageCount = 0
     let remainingTokens = 0
@@ -239,11 +442,16 @@ export function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
         for (const file of turn.files) {
             if (files.size < 4) files.add(file)
         }
+        for (const file of turn.normalizedFiles) normalizedFiles.add(file)
     }
 
     const topTools = Array.from(toolCounts.entries())
         .sort((a, b) => b[1] - a[1])
         .slice(0, 4)
+    const title = deriveTurnTitle(turns)
+    const details = [...new Set(turns.flatMap((turn) => [turn.turnSummary, turn.assistantSummary]))]
+        .filter((text): text is string => Boolean(text && text !== title))
+    const summary = cleanTopicSummary(details.join(" "))
 
     return {
         startRef: first.startRef,
@@ -256,9 +464,11 @@ export function mergeTurnGroup(turns: TurnEntry[]): CompressibleTopicSegment {
         lastActiveTurnsAgo: Number.isFinite(lastActiveTurnsAgo) ? lastActiveTurnsAgo : 0,
         remainingTokens,
         prunedTokens: Math.max(0, rawTokens - remainingTokens),
-        title: deriveTurnTitle(turns),
+        title,
+        ...(summary && summary !== title ? { summary } : {}),
         topTools,
         topFiles: Array.from(files).slice(0, 3),
+        normalizedFiles: Array.from(normalizedFiles),
     }
 }
 
@@ -312,7 +522,11 @@ export function groupIslandTurnsIntoTopics(turns: TurnEntry[]): CompressibleTopi
 export function buildLocalTopics(
     state: SessionState,
     messages: WithParts[],
-    options?: { excludeRecentTurns?: number; unscaledTokens?: boolean },
+    options?: {
+        excludeRecentTurns?: number
+        unscaledTokens?: boolean
+        exemptLastHumanTurn?: boolean
+    },
 ): {
     activeBlocks: Array<{
         block: CompressionBlock
@@ -325,6 +539,11 @@ export function buildLocalTopics(
     totalTurns: number
 } {
     const scale = options?.unscaledTokens ? 1 : getTokenCalibrationScale(messages, state)
+    const minTurnsAgo =
+        typeof options?.excludeRecentTurns === "number" && options.excludeRecentTurns > 0
+            ? options.excludeRecentTurns
+            : 0
+    const exemptLastHumanTurn = options?.exemptLastHumanTurn ?? minTurnsAgo > 0
     const compressedMessageIds = new Set<string>()
     const activeBlocks: Array<{
         block: CompressionBlock
@@ -345,17 +564,25 @@ export function buildLocalTopics(
         activeBlocks.push({ block, startRef, endRef })
     }
 
+    const humanTurn = findLastRealHumanTurnRange(messages)
     const islands: TurnEntry[][] = []
+    const allUncompressedTurns: TurnEntry[] = []
     let currentIsland: TurnEntry[] = []
     let currentTurn: TurnEntry | null = null
+    let currentTurnExempt = false
+    let nextIslandId = 0
     let nextTurnIndex = 0
     let activeTurnIndex = -1
 
     const flushTurn = () => {
         if (currentTurn && currentTurn.messageIds.length > 0) {
-            currentIsland.push(currentTurn)
+            allUncompressedTurns.push(currentTurn)
+            if (!currentTurnExempt) {
+                currentIsland.push(currentTurn)
+            }
         }
         currentTurn = null
+        currentTurnExempt = false
     }
 
     const flushIsland = () => {
@@ -363,10 +590,28 @@ export function buildLocalTopics(
         if (currentIsland.length > 0) {
             islands.push(currentIsland)
             currentIsland = []
+            nextIslandId++
         }
     }
 
-    for (const msg of messages) {
+    for (let msgIndex = 0; msgIndex < messages.length; msgIndex++) {
+        if (humanTurn !== null && msgIndex === humanTurn.startIndex) {
+            flushIsland()
+        }
+        if (humanTurn !== null && msgIndex === humanTurn.endIndex + 1) {
+            flushTurn()
+            if (currentIsland.length > 0) {
+                flushIsland()
+            } else {
+                nextIslandId++
+            }
+        }
+        const inHumanTurn =
+            humanTurn !== null &&
+            msgIndex >= humanTurn.startIndex &&
+            msgIndex <= humanTurn.endIndex
+
+        const msg = messages[msgIndex]
         if (!msg?.info?.id) continue
         if (msg.info.id.startsWith("msg_dcp_summary_")) {
             const firstText = Array.isArray(msg.parts)
@@ -384,7 +629,10 @@ export function buildLocalTopics(
             continue
         }
 
-        if (msg.info.role === "user" || activeTurnIndex < 0) {
+        // Skills and system injections continue a turn; peer and subagent envelopes start one.
+        const syntheticContinuation = isContinuationUserMessage(msg)
+
+        if ((msg.info.role === "user" && !syntheticContinuation) || activeTurnIndex < 0) {
             activeTurnIndex = nextTurnIndex++
         }
 
@@ -399,10 +647,12 @@ export function buildLocalTopics(
         const remainingTokens = scaleTokenCount(countRemainingMessageTokens(msg, state), scale)
         const rawTokens = scaleTokenCount(countAllMessageTokens(msg), scale)
 
-        if (msg.info.role === "user") {
+        if (msg.info.role === "user" && !syntheticContinuation) {
             flushTurn()
-            const { promptLine, isPeerContinuation } = extractUserTurnSummary(msg)
+            const { promptLine, turnSummary, isPeerContinuation } = extractUserTurnSummary(msg, state)
+            currentTurnExempt = inHumanTurn && exemptLastHumanTurn
             currentTurn = {
+                islandId: nextIslandId,
                 turnIndex: activeTurnIndex,
                 turnsAgo: 0,
                 startRef: ref,
@@ -412,13 +662,17 @@ export function buildLocalTopics(
                 remainingTokens,
                 rawTokens,
                 userPromptLine: promptLine,
+                turnSummary,
                 isPeerContinuation,
                 toolCounts: new Map(),
                 files: new Set(),
+                normalizedFiles: new Set(),
             }
         } else {
             if (!currentTurn) {
+                currentTurnExempt = inHumanTurn && exemptLastHumanTurn
                 currentTurn = {
+                    islandId: nextIslandId,
                     turnIndex: activeTurnIndex,
                     turnsAgo: 0,
                     startRef: ref,
@@ -431,6 +685,7 @@ export function buildLocalTopics(
                     isPeerContinuation: false,
                     toolCounts: new Map(),
                     files: new Set(),
+                    normalizedFiles: new Set(),
                 }
             } else {
                 currentTurn.endRef = ref
@@ -439,24 +694,15 @@ export function buildLocalTopics(
                 currentTurn.remainingTokens += remainingTokens
                 currentTurn.rawTokens += rawTokens
             }
-            inspectAssistantParts(msg, currentTurn)
+            if (msg.info.role === "assistant") inspectAssistantParts(msg, currentTurn)
         }
     }
     flushIsland()
 
     const totalTurns = nextTurnIndex
-    const allUncompressedTurns: TurnEntry[] = []
-    for (const island of islands) {
-        for (const turn of island) {
-            turn.turnsAgo = Math.max(0, totalTurns - 1 - turn.turnIndex)
-            allUncompressedTurns.push(turn)
-        }
+    for (const turn of allUncompressedTurns) {
+        turn.turnsAgo = Math.max(0, totalTurns - 1 - turn.turnIndex)
     }
-
-    const minTurnsAgo =
-        typeof options?.excludeRecentTurns === "number" && options.excludeRecentTurns > 0
-            ? options.excludeRecentTurns
-            : 0
 
     const topics: CompressibleTopicSegment[] = []
     const allTurns: TurnEntry[] = []
@@ -526,7 +772,15 @@ export async function generateLlmTopics(
         }
     }
 
-    const skeletonLines = allTurns.slice(0, 80).map((turn) => {
+    const slicedTurns = allTurns.slice(0, 80)
+    const skeletonLines: string[] = []
+    for (let idx = 0; idx < slicedTurns.length; idx++) {
+        const turn = slicedTurns[idx]!
+        if (idx > 0 && turn.islandId !== slicedTurns[idx - 1]!.islandId) {
+            skeletonLines.push(
+                "--- [Island boundary: preserved turn(s) or compressed block in between — do NOT group turns across this boundary] ---",
+            )
+        }
         const tools = Array.from(turn.toolCounts.entries())
             .sort((a, b) => b[1] - a[1])
             .slice(0, 3)
@@ -535,16 +789,19 @@ export async function generateLlmTopics(
         const files = Array.from(turn.files).slice(0, 3).join(",")
         const taskTag = turn.peerTask || turn.subagentTask || ""
         const promptPreview = turn.userPromptLine || taskTag || "(assistant continuation)"
-        return `${turn.startRef}..${turn.endRef} (${formatTokenCount(turn.remainingTokens)}) | prompt: ${JSON.stringify(promptPreview)}${taskTag ? ` | task: ${JSON.stringify(taskTag)}` : ""}${tools ? ` | tools: ${tools}` : ""}${files ? ` | files: ${files}` : ""}`
-    })
+        skeletonLines.push(
+            `${turn.startRef}..${turn.endRef} (${formatTokenCount(turn.remainingTokens)}) | prompt: ${JSON.stringify(promptPreview)}${taskTag ? ` | task: ${JSON.stringify(taskTag)}` : ""}${tools ? ` | tools: ${tools}` : ""}${files ? ` | files: ${files}` : ""}${turn.assistantSummary ? ` | outcome: ${JSON.stringify(cleanPromptLine(turn.assistantSummary, 140))}` : ""}`,
+        )
+    }
 
     const promptText = [
         "Group the following chronological uncompressed conversation turns into 2 to 6 high-level compressible topics.",
         "Rules:",
         "- Each topic MUST cover a contiguous range of turns using the exact startRef and endRef from those turns.",
-        "- Do not overlap ranges or skip turns within a contiguous island.",
+        "- Do not overlap ranges, skip turns within a contiguous island, or group turns across an island boundary.",
         "- Keep titles concise (3 to 7 words) and technical.",
-        "- Return ONLY a JSON array: [{\"startRef\":\"m0001\",\"endRef\":\"m0024\",\"title\":\"...\",\"summary\":\"1 short sentence\"}]",
+        '- Base "summary" strictly on the supplied prompt, task, tools, files, and outcome fields; never invent outcomes, decisions, or pass/fail status not present in the input.',
+        "- Return ONLY a JSON array: [{\"startRef\":\"m0001\",\"endRef\":\"m0024\",\"title\":\"...\",\"summary\":\"1-2 technical sentences (up to 260 chars): what was investigated/changed, key files/decisions, and outcome/status\"}]",
         "",
         "Turns:",
         ...skeletonLines,
@@ -563,14 +820,34 @@ export async function generateLlmTopics(
             throw new Error("Failed to create temporary session")
         }
 
-        const promptResponse = await ctx.client.session.prompt({
+        const controller = new AbortController()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const prompt = ctx.client.session.prompt({
             path: { id: tempSessionId },
+            signal: controller.signal,
             body: {
                 model: resolvedModel,
                 tools: {},
                 parts: [{ type: "text", text: promptText }],
             },
         })
+        let promptResponse: any
+        try {
+            promptResponse =
+                ctx.timeoutMs === undefined
+                    ? await prompt
+                    : await Promise.race([
+                          prompt,
+                          new Promise<never>((_, reject) => {
+                              timer = setTimeout(() => {
+                                  controller.abort()
+                                  reject(new Error("topic analysis timed out"))
+                              }, ctx.timeoutMs)
+                          }),
+                      ])
+        } finally {
+            if (timer !== undefined) clearTimeout(timer)
+        }
 
         const responseData = promptResponse?.data ?? promptResponse
         const parts = Array.isArray(responseData?.parts) ? responseData.parts : []
@@ -580,7 +857,8 @@ export async function generateLlmTopics(
             .join("\n")
             .trim()
 
-        const jsonMatch = textOutput.match(/\[[\s\S]*\]/)
+        const jsonMatch =
+            textOutput.match(/\[\s*\{[\s\S]*\}\s*\]/) ?? textOutput.match(/\[[\s\S]*\]/)
         if (!jsonMatch) {
             throw new Error("LLM response did not contain a JSON array")
         }
@@ -596,6 +874,7 @@ export async function generateLlmTopics(
         }
 
         const llmTopics: CompressibleTopicSegment[] = []
+        let prevEndIdx = -1
         for (const item of parsed) {
             const startIdx = typeof item.startRef === "string" ? parseMessageRef(item.startRef) : null
             const endIdx = typeof item.endRef === "string" ? parseMessageRef(item.endRef) : null
@@ -607,15 +886,32 @@ export async function generateLlmTopics(
                 return tStart !== null && tEnd !== null && tStart >= startIdx && tEnd <= endIdx
             })
             if (matchingTurns.length === 0) continue
+            const firstTurnIdx = allTurns.indexOf(matchingTurns[0]!)
+            const lastTurnIdx = allTurns.indexOf(matchingTurns[matchingTurns.length - 1]!)
+            if (firstTurnIdx <= prevEndIdx) {
+                return {
+                    topics: fallbackTopics,
+                    fallbackReason: "LLM returned overlapping topic ranges; showing local topics.",
+                }
+            }
+            prevEndIdx = lastTurnIdx
 
-            const merged = mergeTurnGroup(matchingTurns)
-            if (typeof item.title === "string" && item.title.trim().length > 0) {
-                merged.title = cleanPromptLine(item.title)
+            const slices: TurnEntry[][] = []
+            for (const turn of matchingTurns) {
+                const last = slices.at(-1)
+                if (!last || last[0]!.islandId !== turn.islandId) slices.push([turn])
+                else last.push(turn)
             }
-            if (typeof item.summary === "string" && item.summary.trim().length > 0) {
-                merged.summary = cleanPromptLine(item.summary)
+            for (const slice of slices) {
+                const merged = mergeTurnGroup(slice)
+                if (typeof item.title === "string" && item.title.trim().length > 0) {
+                    merged.title = cleanPromptLine(item.title)
+                }
+                if (typeof item.summary === "string" && item.summary.trim().length > 0) {
+                    merged.summary = cleanTopicSummary(item.summary)
+                }
+                llmTopics.push(merged)
             }
-            llmTopics.push(merged)
         }
 
         if (llmTopics.length === 0) {
@@ -733,10 +1029,16 @@ export async function handleCompressTopicsCommand(ctx: TopicsCommandContext): Pr
     syncCompressionBlocks(state, logger, messages)
     syncToolCache(state, config, logger, messages)
 
-    const useLlm = args.some((arg) => {
+    let override: boolean | undefined
+    for (const arg of args) {
         const normalized = arg.trim().toLowerCase()
-        return normalized === "--llm" || normalized === "-l" || normalized === "llm"
-    })
+        if (normalized === "--llm" || normalized === "-l" || normalized === "llm") override = true
+        else if (normalized === "--local" || normalized === "--no-llm") override = false
+    }
+    const useLlm =
+        override ??
+        (Boolean(config.delegatedCompress.model) &&
+            Boolean(config.delegatedCompress.llmTopics ?? true))
 
     const { activeBlocks, topics: localTopics, allTurns } = buildLocalTopics(state, messages)
 
@@ -749,6 +1051,15 @@ export async function handleCompressTopicsCommand(ctx: TopicsCommandContext): Pr
         topics = llmResult.topics
         modelLabel = llmResult.modelLabel
         fallbackReason = llmResult.fallbackReason
+    }
+
+    if (!state.isSubAgent) {
+        state.delegatedCompressListing = topics.length
+            ? buildListingFromTopics(state, messages, topics, {
+                  clusteredByLlm: useLlm && !fallbackReason,
+              })
+            : undefined
+        await saveSessionState(state, logger)
     }
 
     const report = formatTopicsReport({

@@ -7,6 +7,7 @@ import {
     stripStaleMetadata,
     syncCompressionBlocks,
 } from "./messages"
+import { pruneReasoning, pruneToolPayloads } from "./messages/prune"
 import {
     applyPendingCompressionDurations,
     buildCompressionTimingKey,
@@ -34,11 +35,9 @@ import {
 import { takeUnnotifiedPrunedToolIds } from "./state/utils"
 import { cacheSystemPromptTokens } from "./ui/utils"
 import { sendUnifiedNotification } from "./ui/notification"
-import { appendPruneNudge, markPruneOutboundApplication } from "./agent-prune"
-import {
-    appendDelegatedCompressNudge,
-    markDelegatedCompressOutboundApplication,
-} from "./delegated-compress"
+import { markPruneOutboundApplication } from "./agent-prune"
+import { markDelegatedCompressOutboundApplication } from "./delegated-compress"
+import { appendUnifiedDcpNudge, handleOpportunityCommand } from "./unified-nudge"
 import { isSelfProtectedDcpTool } from "./protected-patterns"
 
 export function createChatMessageTransformHandler(
@@ -74,6 +73,13 @@ export function createChatMessageTransformHandler(
         if (!state) return
 
         if (state.isSubAgent) {
+            syncToolCache(state, config, logger, output.messages)
+            const pruneApplicationMarked = markPruneOutboundApplication(state, output.messages)
+            if (pruneApplicationMarked) await saveSessionState(state, logger)
+            if (config.enabled) {
+                pruneToolPayloads(state, output.messages, config)
+                pruneReasoning(state, output.messages)
+            }
             return
         }
 
@@ -212,6 +218,15 @@ export function createCommandExecuteHandler(
                 throw new Error("__DCP_TOPICS_HANDLED__")
             }
 
+            if (subcommand === "opportunity") {
+                await handleOpportunityCommand({
+                    ...commandCtx,
+                    args: subArgs,
+                    workingDirectory,
+                })
+                throw new Error("__DCP_OPPORTUNITY_HANDLED__")
+            }
+
             if (subcommand === "decompress") {
                 await handleDecompressCommand({
                     ...commandCtx,
@@ -320,9 +335,10 @@ export function createToolExecuteAfterHandler(
     logger: Logger,
     config: PluginConfig,
     hostPermissions: HostPermissionSnapshot,
+    workingDirectory?: string,
 ) {
     return async (
-        input: { tool: string; sessionID: string; callID: string; args?: unknown },
+        input: { tool: string; sessionID: string; callID: string; args?: unknown; agent?: string },
         output: { output: string; metadata?: any },
     ) => {
         if (!config.enabled) {
@@ -341,7 +357,11 @@ export function createToolExecuteAfterHandler(
         if (isSelfProtectedDcpTool(input.tool)) {
             return
         }
-        if (!config.prune?.nudge?.enabled && !config.delegatedCompress?.nudge?.enabled) {
+        if (
+            !config.prune?.nudge?.enabled &&
+            !config.delegatedCompress?.nudge?.enabled &&
+            !(config.prune?.subagent?.nudge?.enabled ?? true)
+        ) {
             return
         }
 
@@ -361,7 +381,7 @@ export function createToolExecuteAfterHandler(
                 logger,
                 messages,
             )
-            if (!state || state.isSubAgent) {
+            if (!state) {
                 return
             }
 
@@ -418,32 +438,24 @@ export function createToolExecuteAfterHandler(
                 return
             }
 
-            syncCompressionBlocks(state, logger, messages)
+            if (!state.isSubAgent) {
+                syncCompressionBlocks(state, logger, messages)
+            }
             syncToolCache(state, config, logger, messages)
 
             const sessionRules = sessionResponse?.data?.permission ?? []
-            if (config.prune?.enabled) {
-                await appendPruneNudge(
-                    state,
-                    config,
-                    logger,
-                    hostPermissions,
-                    messages,
-                    sessionRules,
-                    input.callID,
-                )
-            }
-            if (config.delegatedCompress?.enabled) {
-                await appendDelegatedCompressNudge(
-                    state,
-                    config,
-                    logger,
-                    hostPermissions,
-                    messages,
-                    sessionRules,
-                    input.callID,
-                )
-            }
+            await appendUnifiedDcpNudge({
+                client,
+                state,
+                config,
+                logger,
+                host: hostPermissions,
+                messages,
+                sessionRules,
+                preferredCallId: input.callID,
+                workingDirectory,
+                agent: input.agent,
+            })
 
             if (
                 targetToolPart.state?.status === "completed" &&

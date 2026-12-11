@@ -76,8 +76,8 @@ test("unprune --all restores every batch", async () => {
 
 test("unprune all counts a default batch and argument upgrade as one restored call", async () => {
     const { ctx, sent } = makeCtx(buildState(200))
-    addTool(ctx.state, "call", "bash", { turn: 1 })
-    const source = toolMessage("call", "bash", "result")
+    addTool(ctx.state, "call", "webfetch", { turn: 1 })
+    const source = toolMessage("call", "webfetch", "result")
     ;(source.parts[0] as any).state.input = { nested: [false, 7] }
     await handlePruneCommand({
         ...ctx,

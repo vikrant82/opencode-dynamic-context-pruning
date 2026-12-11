@@ -1,7 +1,8 @@
 import "./prune-env"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
     addTool,
@@ -11,7 +12,7 @@ import {
     testLogger,
     toolMessage,
 } from "./prune-helpers"
-import { countTokens } from "../lib/token-utils"
+import { countTokens, scaleTokenCount } from "../lib/token-utils"
 import { handlePruneCommand, handleUnpruneCommand } from "../lib/commands/prune"
 import { buildStatsReport, formatStatsMessage } from "../lib/commands/stats"
 import {
@@ -20,6 +21,7 @@ import {
     formatContextMessage,
     groupToolSchemas,
     handleContextCommand,
+    resolveAgentPromptSourcePath,
 } from "../lib/commands/context"
 import { createAgentPruneTool } from "../lib/agent-prune"
 import { createSessionState, ensureSessionInitialized, SessionStateStore, type WithParts } from "../lib/state"
@@ -37,11 +39,11 @@ function fixture(input: unknown = { giant: "retained ".repeat(1000) }, output = 
     const config = buildPruneConfig()
     const logger = testLogger()
     const sent: string[] = []
-    const source = toolMessage("old", "read", output)
+    const source = toolMessage("old", "webfetch", output)
     ;(source.info as any).sessionID = state.sessionId
     ;(source.parts[0] as any).state.input = input
     source.parts.unshift({ type: "step-start" } as any)
-    addTool(state, "old", "read", { turn: 1, tokenCount: 99999, parameters: input })
+    addTool(state, "old", "webfetch", { turn: 1, tokenCount: 99999, parameters: input })
     const messages: WithParts[] = [
         {
             info: {
@@ -1167,4 +1169,411 @@ test("detailed system prompt and schema breakdown: per-file instructions without
     assert.match(legacyOutput, /└─ Agent & Env/)
     assert.doesNotMatch(legacyOutput, /Agent prompt/)
     assert.doesNotMatch(legacyOutput, /Env & model/)
+})
+
+test("v2 context accounting: assistant text after compression, calibrated agent prompt with agent name/path, Code Mode namespace breakdown, skill id (name) labels, pruned-output tool inputs, separate Pruned/Compressed/net-reduction summary, immediate compressed tokens, and explicit estimate gap", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "dcp-context-accounting-"))
+    const agentsDir = join(tempDir, ".opencode", "agents")
+    const skillsDir = join(tempDir, ".agents", "skills", "session-cleanup")
+    await mkdir(agentsDir, { recursive: true })
+    await mkdir(skillsDir, { recursive: true })
+
+    const agentPromptBody = (
+        "You are build_peer, the collaborative OpenCode peer agent.\n" +
+        "Follow all peer rules. ".repeat(40)
+    ).trim()
+    const agentPromptFile = join(agentsDir, "build_peer.md")
+    await writeFile(
+        agentPromptFile,
+        `---\ndescription: Peer agent\n---\n${agentPromptBody}`,
+        "utf8",
+    )
+    const skillFile = join(skillsDir, "SKILL.md")
+    await writeFile(
+        skillFile,
+        `---\nname: qwen-deepseek-zai-session-cleanup\ndescription: Clean up sessions\n---\nBody`,
+        "utf8",
+    )
+
+    const codeModeSection = [
+        "# Code Mode",
+        "",
+        "The tools listed below are available only through the `execute` tool (Code Mode).",
+        "",
+        "## Code Mode tools (call only inside `execute`)",
+        "",
+        "- opencode (8 tools) // session & agent control",
+        "- tools.opencode.session_list(input: {}): Promise<string>",
+        "- tools.opencode.session_get(input: { id: string }): Promise<string>",
+        "- tui (2 tools) // terminal UI notifications",
+        "- tools.tui.show_toast(input: { message: string }): Promise<string>",
+    ].join("\n")
+
+    const skillsSection = [
+        "Skills provide specialized instructions and workflows for specific tasks.",
+        "<available_skills>",
+        "  <skill>",
+        "    <name>OpenCode</name>",
+        "    <description>Built-in OpenCode guide.</description>",
+        "    <location></location>",
+        "  </skill>",
+        "  <skill>",
+        "    <name>qwen-deepseek-zai-session-cleanup</name>",
+        "    <description>Session cleanup workflow.</description>",
+        `    <location>file://${skillFile}</location>`,
+        "  </skill>",
+        "  <skill>",
+        "    <id>peer-worker</id>",
+        "    <name>peer-worker</name>",
+        "    <description>Peer collaboration protocol.</description>",
+        "  </skill>",
+        "</available_skills>",
+    ].join("\n")
+
+    const instructionsSection = "Instructions from: /workspace/AGENTS.md\nFollow rules."
+    const envSection = "<env>\nWorking directory: /workspace\n</env>"
+    const rawSystemParts = [
+        agentPromptBody,
+        [codeModeSection, skillsSection, instructionsSection, envSection].join("\n\n"),
+    ]
+
+    const parsedPrompt = analyzeRawSystemPrompt(rawSystemParts, {
+        agentName: "build_peer",
+        workingDirectory: tempDir,
+    })
+
+    // Issue 3: Agent prompt tokens equal unscaled countTokens(agentPromptBody), with agentName and agentPromptPath
+    const expectedAgentPromptTokens = countTokens(agentPromptBody)
+    const realAgentPromptFile = await realpath(agentPromptFile)
+    assert.equal(parsedPrompt.agentPrompt, expectedAgentPromptTokens)
+    assert.equal(parsedPrompt.agentName, "build_peer")
+    assert.equal(parsedPrompt.agentPromptPath, realAgentPromptFile)
+
+    // Issue 4: Code Mode catalog broken down by namespace + Preamble
+    assert.ok(parsedPrompt.codeModeItems)
+    assert.deepEqual(
+        parsedPrompt.codeModeItems.map((i) => i.label),
+        ["opencode (8 tools)", "tui (2 tools)", "Preamble"],
+    )
+    assert.equal(
+        parsedPrompt.codeModeItems.reduce((sum, i) => sum + i.tokens, 0),
+        parsedPrompt.codeMode,
+    )
+
+    // Issue 5: Skill rows show ID or "id (name)" when they differ
+    assert.ok(parsedPrompt.skillItems)
+    const skillLabels = parsedPrompt.skillItems.map((i) => i.label).sort()
+    assert.deepEqual(
+        skillLabels,
+        [
+            "opencode (OpenCode)",
+            "peer-worker",
+            "session-cleanup (qwen-deepseek-zai-session-cleanup)",
+        ].sort(),
+    )
+
+    // Build session state with Claude 1.5x calibration scale where Turn 1 had a large System total (49,100)
+    // and Turn 1 (u_1, a_1) was later compressed into b1
+    const state = buildState(5)
+    const rawSystemPromptTotal =
+        parsedPrompt.instructions + (parsedPrompt.skills ?? 0) + parsedPrompt.agentAndEnv
+    state.rawSystemPromptTokens = rawSystemPromptTotal
+    state.rawSystemPromptBreakdown = parsedPrompt
+
+    const u1Text = "Initial request before compression"
+    const a1Text = "Initial assistant reply before compression"
+    const u2Text = "Follow-up request after compression"
+    const a2VisibleReply = "Detailed assistant analysis after compression. ".repeat(40)
+    const serenaInput = { memory_name: "core", content: "updated memory body ".repeat(50) }
+    const serenaOutput = "Memory updated successfully ".repeat(60)
+
+    const scale = 1.5
+    const u1ScaledTokens = scaleTokenCount(countTokens(u1Text), scale)
+    const systemTurn1Tokens = 49100
+
+    // Mark u_1 and a_1 as compressed into b1
+    const b1Summary = "Compressed summary of turn 1"
+    const b1SummaryTokens = 2700
+    const b1GrossTokens = 18000
+    state.prune.messages.activeBlockIds.add(1)
+    state.prune.messages.byMessageId.set("u_1", {
+        tokenCount: 100,
+        allBlockIds: [1],
+        activeBlockIds: [1],
+    })
+    state.prune.messages.byMessageId.set("a_1", {
+        tokenCount: 17900,
+        allBlockIds: [1],
+        activeBlockIds: [1],
+    })
+    state.prune.messages.blocksById.set(1, {
+        blockId: 1,
+        runId: 1,
+        active: true,
+        deactivatedByUser: false,
+        compressedTokens: b1GrossTokens,
+        summaryTokens: b1SummaryTokens,
+        durationMs: 250,
+        mode: "range",
+        topic: "turn 1 work",
+        startId: "m0001",
+        endId: "m0002",
+        anchorMessageId: "u_1",
+        compressMessageId: "a_2",
+        includedBlockIds: [],
+        consumedBlockIds: [],
+        parentBlockIds: [],
+        directMessageIds: ["u_1", "a_1"],
+        directToolIds: ["call_old_1"],
+        effectiveMessageIds: ["u_1", "a_1"],
+        effectiveToolIds: ["call_old_1"],
+        createdAt: 1,
+        summary: b1Summary,
+    })
+
+    // Prune output of call_serena_1 (in active turn 2), leaving its large input unpruned
+    const serenaPruneSaved = 400
+    state.prune.tools.set("call_serena_1", serenaPruneSaved)
+    state.prune.netToolIds.add("call_serena_1")
+    state.stats.toolDefaultPruneTokens = serenaPruneSaved
+    state.stats.totalPruneTokens = b1GrossTokens + serenaPruneSaved
+    state.toolParameters.set("call_serena_1", {
+        tool: "serena_edit_memory",
+        parameters: serenaInput,
+        status: "completed",
+        turn: 2,
+        tokenCount: 500,
+    })
+
+    // Right after dcp_compress: provider reported total (49,600) is smaller than System (49,100) + User + Tools (52,400)
+    const reportedCurrentTotal = 49600
+    const messages: WithParts[] = [
+        {
+            info: {
+                id: "u_1",
+                sessionID: state.sessionId!,
+                role: "user",
+                agent: "build_peer",
+                model: { providerID: "github-copilot", modelID: "claude-opus-4.6" },
+                time: { created: 1 },
+            } as any,
+            parts: [{ id: "u_1_t", type: "text", text: u1Text } as any],
+        },
+        {
+            info: {
+                id: "a_1",
+                sessionID: state.sessionId!,
+                role: "assistant",
+                agent: "build_peer",
+                providerID: "github-copilot",
+                modelID: "claude-opus-4.6",
+                time: { created: 2, completed: 3 },
+                tokens: {
+                    input: systemTurn1Tokens + u1ScaledTokens,
+                    output: 200,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                },
+            } as any,
+            parts: [
+                { type: "step-start" } as any,
+                {
+                    id: "call_old_1",
+                    callID: "call_old_1",
+                    type: "tool",
+                    tool: "read",
+                    state: {
+                        status: "completed",
+                        input: { filePath: "old.ts" },
+                        output: "old content",
+                        time: { start: 2, end: 3 },
+                    },
+                } as any,
+                { id: "a_1_t", type: "text", text: a1Text } as any,
+            ],
+        },
+        {
+            info: {
+                id: "u_2",
+                sessionID: state.sessionId!,
+                role: "user",
+                agent: "build_peer",
+                model: { providerID: "github-copilot", modelID: "claude-opus-4.6" },
+                time: { created: 4 },
+            } as any,
+            parts: [{ id: "u_2_t", type: "text", text: u2Text } as any],
+        },
+        {
+            info: {
+                id: "a_2",
+                sessionID: state.sessionId!,
+                role: "assistant",
+                agent: "build_peer",
+                providerID: "github-copilot",
+                modelID: "claude-opus-4.6",
+                time: { created: 5, completed: 6 },
+                tokens: {
+                    input: reportedCurrentTotal - 300,
+                    output: 300,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                },
+            } as any,
+            parts: [
+                { type: "step-start" } as any,
+                {
+                    id: "call_serena_1",
+                    callID: "call_serena_1",
+                    type: "tool",
+                    tool: "serena_edit_memory",
+                    state: {
+                        status: "completed",
+                        // Simulate v2 hydrated tool part where input was omitted on part but cached in state.toolParameters
+                        input: {},
+                        output: serenaOutput,
+                        time: { start: 5, end: 6 },
+                    },
+                } as any,
+                { id: "a_2_t", type: "text", text: a2VisibleReply } as any,
+            ],
+        },
+    ]
+
+    const breakdown = analyzeContextTokens(state, messages, { workingDirectory: tempDir })
+
+    // Issue 1: Assistant Text is counted from visible post-compression assistant replies, never clamped to 0
+    const expectedAssistantText = scaleTokenCount(countTokens(a2VisibleReply), scale)
+    assert.ok(expectedAssistantText > 0)
+    assert.equal(breakdown.assistantText, expectedAssistantText)
+    assert.equal(breakdown.assistant, expectedAssistantText)
+
+    // Issue 3: System prompt uses calibrated basis (min(system, scaleTokenCount(rawSystemPromptTotal, scale))) and agentPrompt is scaled accordingly
+    const expectedScaledSystemPrompt = Math.min(
+        systemTurn1Tokens,
+        scaleTokenCount(rawSystemPromptTotal, scale),
+    )
+    const expectedScaledAgentPrompt = scaleTokenCount(expectedAgentPromptTokens, scale)
+    assert.equal(breakdown.system, systemTurn1Tokens)
+    assert.equal(breakdown.systemPrompt, expectedScaledSystemPrompt)
+    assert.equal(breakdown.toolSchemas, systemTurn1Tokens - expectedScaledSystemPrompt)
+    assert.equal(breakdown.promptBreakdown?.agentPrompt, expectedScaledAgentPrompt)
+    assert.equal(breakdown.promptBreakdown?.agentName, "build_peer")
+    assert.equal(breakdown.promptBreakdown?.agentPromptPath, realAgentPromptFile)
+
+    // Issue 6: Pruned-output tool call (serena_edit_memory) still counts remaining input in toolInputs, toolsInContextCount, and topTools
+    const expectedSerenaInputTokens = scaleTokenCount(
+        countTokens(JSON.stringify(serenaInput)),
+        scale,
+    )
+    const expectedSerenaPrunedOutputTokens = scaleTokenCount(
+        countTokens(PRUNED_TOOL_OUTPUT_REPLACEMENT),
+        scale,
+    )
+    assert.equal(breakdown.toolInputs, expectedSerenaInputTokens)
+    assert.equal(breakdown.toolOutputs, expectedSerenaPrunedOutputTokens)
+    assert.equal(breakdown.toolsInContextCount, 1)
+    assert.equal(breakdown.topTools.length, 1)
+    assert.equal(breakdown.topTools[0]!.tool, "serena_edit_memory")
+    assert.equal(breakdown.topTools[0]!.inputTokens, expectedSerenaInputTokens)
+    assert.equal(breakdown.topTools[0]!.outputTokens, 0)
+
+    // Issue 8: Right after dcp_compress, Compressed (1) immediately counts b1's scaled summary tokens even when System + User + Tools > Current
+    const expectedCompressedTokens = scaleTokenCount(b1SummaryTokens, scale)
+    assert.equal(breakdown.compressed, expectedCompressedTokens)
+
+    // Issue 2: Totals reconcile via explicit estimateGap without clamping any row
+    const attributedSum =
+        breakdown.system +
+        breakdown.user +
+        breakdown.assistant +
+        breakdown.tools +
+        breakdown.compressed
+    assert.equal(breakdown.total, reportedCurrentTotal)
+    assert.equal(breakdown.estimateGap, reportedCurrentTotal - attributedSum)
+    assert.ok(breakdown.estimateGap! < 0)
+    assert.equal(attributedSum + breakdown.estimateGap!, breakdown.total)
+
+    // Issue 7: Pruned counts ONLY tool/reasoning prunes (1 tool, 600 scaled tokens), separate from Compressed (2 messages, 1 tool)
+    const expectedScaledToolPrune = scaleTokenCount(serenaPruneSaved, scale)
+    const expectedScaledGross = scaleTokenCount(b1GrossTokens, scale)
+    const expectedScaledNetCompress = expectedScaledGross - expectedCompressedTokens
+    assert.equal(breakdown.prunedToolCount, 1)
+    assert.equal(breakdown.prunedTokens, expectedScaledToolPrune)
+    assert.equal(breakdown.compressedMessageCount, 2)
+    assert.equal(breakdown.compressedToolCount, 1)
+    assert.equal(breakdown.compressedGrossTokens, expectedScaledGross)
+    assert.equal(breakdown.compressedNetTokens, expectedScaledNetCompress)
+
+    const formatted = formatContextMessage(breakdown, { full: true })
+    assert.match(formatted, /├─ Agent prompt \(build_peer\)/)
+    assert.ok(formatted.includes(`└─ ${realAgentPromptFile}`))
+    assert.match(formatted, /├─ Code Mode catalog/)
+    assert.match(formatted, /├─ opencode \(8 tools\)/)
+    assert.match(formatted, /├─ tui \(2 tools\)/)
+    assert.match(formatted, /└─ Preamble/)
+    assert.match(formatted, /opencode \(OpenCode\)/)
+    assert.match(formatted, /session-cleanup \(qwen-deepseek-zai-session-cleanup\)/)
+    assert.match(formatted, /Unattributed\/estimate gap/)
+    assert.match(formatted, /serena_edit_memory/)
+    assert.match(
+        formatted,
+        /Compressed:\s+1 summary in context \(b1: ~4K tokens replacing 2 messages\), 1 tools — ~27K tokens gross → net ~22\.9K tokens/,
+    )
+    assert.match(formatted, /Pruned:\s+1 tools \(~600 tokens\)/)
+    assert.doesNotMatch(formatted, /Pruned:.*messages/)
+    assert.match(formatted, /Known estimated net tool-payload reduction: ~600 tokens/)
+    assert.match(
+        formatted,
+        /Known estimated net compression reduction: ~22\.9K tokens \(~27K tokens gross → ~4K tokens summaries\)/,
+    )
+    assert.match(formatted, /Known estimated net reduction: ~23\.6K tokens/)
+
+    // Pruned reasoning tokens are scaled on the same 1.5x basis so totalNetReduction adds values on one basis
+    state.prune.reasoning.set("r_1", 200)
+    const breakdownWithReasoning = analyzeContextTokens(state, messages, {
+        workingDirectory: tempDir,
+    })
+    assert.equal(breakdownWithReasoning.prunedReasoningCount, 1)
+    assert.equal(breakdownWithReasoning.prunedReasoningTokens, 300)
+    assert.equal(breakdownWithReasoning.prunedTokens, 900)
+    const formattedWithReasoning = formatContextMessage(breakdownWithReasoning, { full: true })
+    assert.match(formattedWithReasoning, /Pruned:\s+1 tools, 1 reasoning \(~900 tokens\)/)
+    assert.match(formattedWithReasoning, /Known estimated net reduction: ~23\.9K tokens/)
+})
+
+test("resolveAgentPromptSourcePath probes ../../agents only when parent of configDir is profiles", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "dcp-agent-prompt-path-"))
+    const prevConfigDir = process.env.OPENCODE_CONFIG_DIR
+    try {
+        // 1. Standard ~/.config/opencode layout (parent basename is ".config", NOT "profiles"):
+        //    must never probe <tempRoot>/agents/<agent>.md (which would be ~/agents/<agent>.md)
+        const standardConfigDir = join(tempRoot, ".config", "opencode")
+        const strayHomeAgentsDir = join(tempRoot, "agents")
+        await mkdir(standardConfigDir, { recursive: true })
+        await mkdir(strayHomeAgentsDir, { recursive: true })
+        await writeFile(join(strayHomeAgentsDir, "stray_agent.md"), "Prompt body", "utf8")
+
+        process.env.OPENCODE_CONFIG_DIR = standardConfigDir
+        assert.equal(resolveAgentPromptSourcePath("stray_agent"), undefined)
+
+        // 2. Profile layout (<root>/profiles/work, parent basename is "profiles"):
+        //    probes <root>/agents/<agent>.md
+        const profileRoot = join(tempRoot, "opencode-root")
+        const profileConfigDir = join(profileRoot, "profiles", "work")
+        const sharedAgentsDir = join(profileRoot, "agents")
+        await mkdir(profileConfigDir, { recursive: true })
+        await mkdir(sharedAgentsDir, { recursive: true })
+        const sharedAgentFile = join(sharedAgentsDir, "profile_agent.md")
+        await writeFile(sharedAgentFile, "Profile prompt body", "utf8")
+        const realSharedAgentFile = await realpath(sharedAgentFile)
+
+        process.env.OPENCODE_CONFIG_DIR = profileConfigDir
+        assert.equal(resolveAgentPromptSourcePath("profile_agent"), realSharedAgentFile)
+    } finally {
+        if (prevConfigDir === undefined) {
+            delete process.env.OPENCODE_CONFIG_DIR
+        } else {
+            process.env.OPENCODE_CONFIG_DIR = prevConfigDir
+        }
+    }
 })

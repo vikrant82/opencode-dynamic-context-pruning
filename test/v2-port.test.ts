@@ -73,12 +73,15 @@ import {
     DCP_SYNTHETIC_MARKER,
     applyWithPartsToV2Messages,
     convertV2MessagesToWithParts,
+    createV2CompatClient,
     createV2AdapterRuntime,
     filterContextToolsAndSkillsInPlugin,
     handleGenerateHook,
     handleSideGenerateHttpRequest,
 } from "../src/v2-adapter"
 import { DcpToastRpc, emitDcpToast, type DcpToastPayload } from "../src/toast-bus"
+import { getCurrentParams } from "../lib/token-utils"
+import { resolveSessionAgent } from "../lib/messages/query"
 import type { Plugin as ServerPlugin } from "@opencode/plugin"
 import type { Plugin as TuiPluginNs } from "@opencode/plugin/tui"
 
@@ -376,7 +379,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.equal(toolMsg.content[0].result.value, "[Output removed to save context]")
     })
 
-    it("filters SessionContext.tools Record and skills in-plugin based on agent and config permission rules", () => {
+    it("filters only DCP-managed SessionContext.tools and preserves Core-filtered host tools and skills", () => {
         const context = {
             agent: "build",
             tools: {
@@ -386,6 +389,18 @@ describe("07-opencode-dcp v2 port seams", () => {
                 },
                 dcp_prune: {
                     description: "Prune context",
+                    input: { type: "object" as const },
+                },
+                read: {
+                    description: "Read files",
+                    input: { type: "object" as const },
+                },
+                serena_find_symbol: {
+                    description: "Find code symbols",
+                    input: { type: "object" as const },
+                },
+                "codebase-memory-mcp_search_graph": {
+                    description: "Search indexed symbols",
                     input: { type: "object" as const },
                 },
                 skill: {
@@ -416,9 +431,460 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         filterContextToolsAndSkillsInPlugin(context, hostPermissions)
 
-        assert.deepEqual(Object.keys(context.tools), ["dcp_prune", "skill"])
-        assert.equal(context.tools.skill.description.includes("secret-skill"), false)
-        assert.equal(context.tools.skill.description.includes("public-skill"), true)
+        assert.deepEqual(Object.keys(context.tools), [
+            "dcp_prune",
+            "read",
+            "serena_find_symbol",
+            "codebase-memory-mcp_search_graph",
+            "skill",
+        ])
+        assert.equal(
+            context.tools.skill.description,
+            "<available_skills>\n<skill><name>secret-skill</name></skill>\n<skill><name>public-skill</name></skill>\n</available_skills>",
+        )
+        assert.deepEqual(
+            [...hostPermissions.seenToolDefinitions.keys()],
+            [
+                "compress",
+                "dcp_prune",
+                "read",
+                "serena_find_symbol",
+                "codebase-memory-mcp_search_graph",
+                "skill",
+            ],
+        )
+    })
+
+    it("preserves host and MCP tools while inherited primary-session denies hide DCP tools", () => {
+        const context = {
+            agent: "build",
+            tools: {
+                dcp_prune: { description: "Prune", input: {} },
+                dcp_compress: { description: "Compress", input: {} },
+                dcp_opportunity: { description: "Opportunity", input: {} },
+                read: { description: "Read", input: {} },
+                shell: { description: "Run shell", input: {} },
+            },
+        }
+        const hostPermissions = {
+            global: {},
+            agents: {
+                build: { dcp_prune: "deny" as const, dcp_compress: "deny" as const },
+            },
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        }
+
+        filterContextToolsAndSkillsInPlugin(context, hostPermissions)
+
+        assert.deepEqual(Object.keys(context.tools), ["read", "shell"])
+        assert.deepEqual(
+            [...hostPermissions.seenToolDefinitions.keys()],
+            ["dcp_prune", "dcp_compress", "dcp_opportunity", "read", "shell"],
+        )
+    })
+
+    it("applies DCP-only filtering to array-shaped context tools", () => {
+        const skillDescription = "<available_skills><skill><name>hidden</name></skill></available_skills>"
+        const tools = [
+            { name: "compress", description: "Legacy DCP", parameters: {} },
+            { name: "dcp_prune", description: "DCP prune", parameters: {} },
+            { name: "read", description: "Read", parameters: {} },
+            { name: "skill", description: skillDescription, parameters: {} },
+            {
+                name: "serena_find_symbol",
+                description: "Find symbols",
+                parameters: {},
+            },
+        ]
+        const hostPermissions = {
+            global: {},
+            agents: {
+                build: { compress: "deny" as const, dcp_prune: "deny" as const },
+            },
+            seenToolDefinitions: new Map(),
+        }
+
+        filterContextToolsAndSkillsInPlugin({ agent: "build", tools }, hostPermissions)
+
+        assert.deepEqual(
+            tools.map((tool) => tool.name),
+            ["read", "skill", "serena_find_symbol"],
+        )
+        assert.equal(tools[1]?.description, skillDescription)
+        assert.deepEqual([...hostPermissions.seenToolDefinitions.keys()], [
+            "compress",
+            "dcp_prune",
+            "read",
+            "skill",
+            "serena_find_symbol",
+        ])
+    })
+
+    it("refreshes resolved host agents lazily and preserves host/MCP tools in subagent context", async () => {
+        const { resolvePruneHostPermission } = await import("../lib/host-permissions")
+        let contextHookFn: ((input: any) => Promise<void>) | undefined
+        let agentListCalls = 0
+        const stockExplorePermissions = [
+            { action: "*", resource: "*", effect: "deny" },
+            { action: "read", resource: "*", effect: "allow" },
+        ]
+        const resolvedExplorePermissions = [
+            ...stockExplorePermissions,
+            { action: "dcp_prune", resource: "*", effect: "allow" },
+        ]
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                agent: {
+                    list: async () => {
+                        agentListCalls += 1
+                        return [
+                            {
+                                id: "explore",
+                                name: "explore",
+                                permissions:
+                                    agentListCalls === 1
+                                        ? stockExplorePermissions
+                                        : resolvedExplorePermissions,
+                                system:
+                                    agentListCalls === 1
+                                        ? "Stock explore prompt"
+                                        : "Resolved explore prompt",
+                            },
+                        ]
+                    },
+                },
+                session: {
+                    hook: async (hookName: string, fn: any) => {
+                        if (hookName === "context") contextHookFn = fn
+                        return { dispose: async () => {} }
+                    },
+                    get: async (arg: any) => ({
+                        id: typeof arg === "string" ? arg : (arg?.id ?? "ses_explore"),
+                        parentID: "ses_parent_root",
+                    }),
+                    context: async () => [],
+                },
+            }),
+        )
+
+        assert.equal(agentListCalls, 1, "setup performs only the pre-startup discovery")
+        assert.ok(contextHookFn)
+        const hostTools: Record<string, { description: string; input: object }> = {
+            read: { description: "Read files", input: { type: "object" } },
+            grep: { description: "Search text", input: { type: "object" } },
+            glob: { description: "Find paths", input: { type: "object" } },
+            shell: { description: "Run commands", input: { type: "object" } },
+            skill: {
+                description: "<available_skills><skill><name>example</name></skill></available_skills>",
+                input: { type: "object" },
+            },
+            serena_find_symbol: { description: "Find symbols", input: { type: "object" } },
+            "codebase-memory-mcp_search_graph": {
+                description: "Search graph",
+                input: { type: "object" },
+            },
+            dcp_prune: { description: "Prune", input: { type: "object" } },
+            dcp_compress: { description: "Compress", input: { type: "object" } },
+            dcp_opportunity: { description: "Opportunity", input: { type: "object" } },
+        }
+        const skillDescription = hostTools.skill.description
+        await contextHookFn({
+            sessionID: "ses_explore_subagent",
+            agent: "explore",
+            system: [],
+            messages: [],
+            tools: hostTools,
+        })
+
+        assert.equal(agentListCalls, 2, "the first context hook refreshes agents once")
+        assert.deepEqual(
+            Object.keys(hostTools),
+            [
+                "read",
+                "grep",
+                "glob",
+                "shell",
+                "skill",
+                "serena_find_symbol",
+                "codebase-memory-mcp_search_graph",
+                "dcp_prune",
+            ],
+        )
+        assert.equal(hostTools.skill.description, skillDescription)
+        for (const name of [
+            "read",
+            "grep",
+            "glob",
+            "shell",
+            "skill",
+            "serena_find_symbol",
+            "codebase-memory-mcp_search_graph",
+        ]) {
+            assert.ok(res.hostPermissions?.seenToolDefinitions?.has(name), name)
+        }
+        assert.deepEqual(
+            res.hostPermissions?.seenToolDefinitions?.get("serena_find_symbol"),
+            { description: "Find symbols", parameters: { type: "object" } },
+        )
+        assert.deepEqual(
+            res.hostPermissions?.seenToolDefinitions?.get(
+                "codebase-memory-mcp_search_graph",
+            ),
+            { description: "Search graph", parameters: { type: "object" } },
+        )
+        assert.equal(res.hostPermissions?.agentPrompts?.explore, "Resolved explore prompt")
+        assert.equal(resolvePruneHostPermission(res.hostPermissions!, "explore"), "allow")
+        await res.cleanup()
+    })
+
+    it("retains raw agent permissions and prompts when a refreshed agent omits those fields", async () => {
+        let contextHookFn: ((input: any) => Promise<void>) | undefined
+        let agentListCalls = 0
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                options: {
+                    agents: {
+                        build: {
+                            permissions: { dcp_prune: "deny" },
+                            prompt: "Configured build prompt",
+                        },
+                    },
+                },
+                agent: {
+                    list: async () => {
+                        agentListCalls += 1
+                        return agentListCalls === 1 ? [] : [{ name: "build" }]
+                    },
+                },
+                session: {
+                    hook: async (name: string, fn: any) => {
+                        if (name === "context") contextHookFn = fn
+                        return { dispose: async () => {} }
+                    },
+                    get: async (arg: any) => ({
+                        id: typeof arg === "string" ? arg : (arg?.id ?? "ses_build_fallback"),
+                        parentID: null,
+                    }),
+                    context: async () => [],
+                },
+            }),
+        )
+
+        assert.ok(contextHookFn)
+        await contextHookFn({
+            sessionID: "ses_build_fallback",
+            agent: "build",
+            system: [],
+            messages: [],
+            tools: { read: { description: "Read", input: {} } },
+        })
+
+        assert.equal(agentListCalls, 2)
+        assert.deepEqual(res.hostPermissions?.agents.build, { dcp_prune: "deny" })
+        assert.equal(res.hostPermissions?.agentPrompts?.build, "Configured build prompt")
+        await res.cleanup()
+    })
+
+    it("retries resolved-agent discovery after a transient list failure", async () => {
+        let contextHookFn: ((input: any) => Promise<void>) | undefined
+        let agentListCalls = 0
+        const startupPermissions = [
+            { action: "dcp_prune", resource: "*", effect: "deny" },
+        ]
+        const refreshedPermissions = [
+            { action: "dcp_prune", resource: "*", effect: "allow" },
+        ]
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                agent: {
+                    list: async () => {
+                        agentListCalls += 1
+                        if (agentListCalls === 1) {
+                            return [
+                                {
+                                    id: "build",
+                                    name: "build",
+                                    permissions: startupPermissions,
+                                    system: "Startup build prompt",
+                                },
+                            ]
+                        }
+                        if (agentListCalls === 2) throw new Error("transient agent-list failure")
+                        return [
+                            {
+                                id: "build",
+                                name: "build",
+                                permissions: refreshedPermissions,
+                                system: "Refreshed build prompt",
+                            },
+                        ]
+                    },
+                },
+                session: {
+                    hook: async (name: string, fn: any) => {
+                        if (name === "context") contextHookFn = fn
+                        return { dispose: async () => {} }
+                    },
+                    get: async (arg: any) => ({
+                        id: typeof arg === "string" ? arg : (arg?.id ?? "ses_build_retry"),
+                        parentID: null,
+                    }),
+                    context: async () => [],
+                },
+            }),
+        )
+        const { resolvePruneHostPermission } = await import("../lib/host-permissions")
+
+        assert.ok(contextHookFn)
+        await contextHookFn({
+            sessionID: "ses_build_retry_1",
+            agent: "build",
+            system: [],
+            messages: [],
+            tools: { read: { description: "Read", input: {} } },
+        })
+        assert.equal(agentListCalls, 2)
+        assert.equal(resolvePruneHostPermission(res.hostPermissions!, "build"), "deny")
+
+        await contextHookFn({
+            sessionID: "ses_build_retry_2",
+            agent: "build",
+            system: [],
+            messages: [],
+            tools: { read: { description: "Read", input: {} } },
+        })
+        assert.equal(agentListCalls, 3)
+        assert.equal(resolvePruneHostPermission(res.hostPermissions!, "build"), "allow")
+        assert.equal(res.hostPermissions?.agentPrompts?.build, "Refreshed build prompt")
+        await res.cleanup()
+    })
+
+    it("counts Core-supplied host schemas despite an explore wildcard deny", async () => {
+        let contextHookFn: ((input: any) => Promise<void>) | undefined
+        const sessionID = "ses_explore_schema_groups"
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                session: {
+                    hook: async (name: string, fn: any) => {
+                        if (name === "context") contextHookFn = fn
+                        return { dispose: async () => {} }
+                    },
+                    get: async (arg: any) => ({
+                        id: typeof arg === "string" ? arg : (arg?.id ?? sessionID),
+                        parentID: null,
+                    }),
+                    context: async () => [],
+                },
+            }),
+            {
+                hostPermissionsOverride: {
+                    agents: { explore: { "*": "deny" } },
+                    mcpServers: ["serena"],
+                },
+            },
+        )
+        const state = await res.store!.ensureInitialized(sessionID, async (current) => {
+            current.sessionId = sessionID
+        })
+        const tools = {
+            serena_find_symbol: { description: "Find source symbols", input: { type: "object" } },
+            skill: {
+                description:
+                    "<available_skills><skill><name>example</name></skill></available_skills>",
+                input: { type: "object" },
+            },
+        }
+
+        assert.ok(contextHookFn)
+        await contextHookFn({
+            sessionID,
+            agent: "explore",
+            system: [],
+            messages: [],
+            tools,
+        })
+
+        assert.deepEqual(Object.keys(tools), ["serena_find_symbol", "skill"])
+        const groups = state.rawToolSchemaGroups ?? []
+        assert.ok(groups.some((group) => group.label === "MCP: serena" && group.toolCount === 1))
+        assert.ok(groups.some((group) => group.label === "Skills (skill)" && group.toolCount === 1))
+        await res.cleanup()
+    })
+
+    it("preserves exact V2 permission rule order through normalization and resolution", async () => {
+        const { normalizeToPermissionConfig } = await import("../src/v2-adapter")
+        const { isToolDisabledByPermissions, resolvePruneHostPermission } = await import(
+            "../lib/host-permissions"
+        )
+        const lateAllow = {
+            global: normalizeToPermissionConfig([
+                { action: "dcp_prune", resource: "*", effect: "allow" },
+                { action: "*", resource: "*", effect: "deny" },
+                { action: "dcp_prune", resource: "*", effect: "allow" },
+            ]),
+            agents: {},
+        }
+        const wildcardDeny = {
+            global: normalizeToPermissionConfig([
+                { action: "dcp_prune", resource: "*", effect: "allow" },
+                { action: "*", resource: "*", effect: "deny" },
+            ]),
+            agents: {},
+        }
+
+        assert.equal(resolvePruneHostPermission(lateAllow), "allow")
+        assert.equal(isToolDisabledByPermissions("dcp_prune", lateAllow), false)
+        assert.equal(resolvePruneHostPermission(wildcardDeny), "deny")
+        assert.equal(isToolDisabledByPermissions("dcp_prune", wildcardDeny), true)
+
+        const interleavedRules = [
+            { action: "dcp_prune", resource: "*", effect: "allow" },
+            { action: "*", resource: "*", effect: "deny" },
+            { action: "dcp_prune", resource: "specific", effect: "allow" },
+        ] as const
+        const interleaved = {
+            global: {},
+            agents: {
+                build: normalizeToPermissionConfig(interleavedRules),
+            },
+        }
+
+        assert.deepEqual(interleaved.agents.build, [
+            { permission: "dcp_prune", pattern: "*", action: "allow" },
+            { permission: "*", pattern: "*", action: "deny" },
+            { permission: "dcp_prune", pattern: "specific", action: "allow" },
+        ])
+        assert.equal(resolvePruneHostPermission(interleaved, "build", "other"), "deny")
+        assert.equal(resolvePruneHostPermission(interleaved, "build", "specific"), "allow")
+
+        const merged = {
+            global: {},
+            agents: {
+                build: normalizeToPermissionConfig([
+                    { action: "dcp_prune", resource: "*", effect: "allow" },
+                    { action: "*", resource: "*", effect: "deny" },
+                ]),
+            },
+            seenToolDefinitions: new Map(),
+        }
+        filterContextToolsAndSkillsInPlugin(
+            {
+                agent: {
+                    name: "build",
+                    permissions: [
+                        { action: "dcp_prune", resource: "specific", effect: "allow" },
+                    ],
+                },
+                tools: {},
+            },
+            merged,
+        )
+        assert.deepEqual(merged.agents.build, interleaved.agents.build)
+        assert.equal(resolvePruneHostPermission(merged, "build", "other"), "deny")
+        assert.equal(resolvePruneHostPermission(merged, "build", "specific"), "allow")
     })
 
     it("supports single-input SessionGenerate hook and Request-based SessionHttpRequest model rewrite", async () => {
@@ -665,12 +1131,16 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         const pruneTool = addedTools.find((t) => t.name === "dcp_prune")
         const compressTool = addedTools.find((t) => t.name === "dcp_compress")
+        const opportunityTool = addedTools.find((t) => t.name === "dcp_opportunity")
         assert.ok(pruneTool)
         assert.ok(compressTool)
+        assert.ok(opportunityTool)
         assert.deepEqual(pruneTool.options, { codemode: false })
         assert.deepEqual(compressTool.options, { codemode: false })
+        assert.deepEqual(opportunityTool.options, { codemode: false })
         assert.ok(pruneTool.input)
         assert.ok(compressTool.input)
+        assert.ok(opportunityTool.input)
 
         const progressCalls: any[] = []
         await compressTool.execute(
@@ -739,7 +1209,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         await res.cleanup()
     })
 
-    it("wires dcp_compress via editor.add without output key and hides dcp_compress/dcp_prune from subagent tool schemas in context hook", async () => {
+    it("wires dcp_compress and dcp_opportunity and hides primary-only DCP tools from subagent schemas", async () => {
         const addedTools: any[] = []
         let contextHookFn: ((input: any) => Promise<void>) | undefined
         let isSubAgentSession = false
@@ -805,6 +1275,7 @@ describe("07-opencode-dcp v2 port seams", () => {
                     delegatedCompress: {
                         enabled: true,
                         permission: "ask",
+                        llmTopics: true,
                         showCompression: true,
                         summaryBudget: 6000,
                         concurrency: 2,
@@ -823,8 +1294,11 @@ describe("07-opencode-dcp v2 port seams", () => {
         )
 
         const delegatedTool = addedTools.find((t) => t.name === "dcp_compress")
+        const opportunityTool = addedTools.find((t) => t.name === "dcp_opportunity")
         assert.ok(delegatedTool)
+        assert.ok(opportunityTool)
         assert.deepEqual(delegatedTool.options, { codemode: false })
+        assert.deepEqual(opportunityTool.options, { codemode: false })
         assert.ok(delegatedTool.input)
 
         const topicsResult = await delegatedTool.execute(
@@ -848,6 +1322,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         const primaryTools: Record<string, any> = {
             dcp_compress: { description: "delegated" },
             dcp_prune: { description: "prune" },
+            dcp_opportunity: { description: "opportunity" },
             read: { description: "read" },
         }
         await contextHookFn({
@@ -867,11 +1342,13 @@ describe("07-opencode-dcp v2 port seams", () => {
         })
         assert.ok(primaryTools.dcp_compress)
         assert.ok(primaryTools.dcp_prune)
+        assert.ok(primaryTools.dcp_opportunity)
 
         isSubAgentSession = true
         const subagentTools: Record<string, any> = {
             dcp_compress: { description: "delegated" },
             dcp_prune: { description: "prune" },
+            dcp_opportunity: { description: "opportunity" },
             read: { description: "read" },
         }
         await contextHookFn({
@@ -890,7 +1367,8 @@ describe("07-opencode-dcp v2 port seams", () => {
             skills: [],
         })
         assert.equal("dcp_compress" in subagentTools, false)
-        assert.equal("dcp_prune" in subagentTools, false)
+        assert.equal("dcp_prune" in subagentTools, true)
+        assert.equal("dcp_opportunity" in subagentTools, false)
         assert.ok(subagentTools.read)
 
         await res.cleanup()
@@ -3893,8 +4371,8 @@ describe("07-opencode-dcp v2 port seams", () => {
         )
 
         // 1. Default /dcp prune --older-than 1 --dry-run (no explicit --tools):
-        //    `commands.protectedTools: ["task"]` must protect `subagent` calls,
-        //     while `shell` and `patch` are eligible and displayed as `shell` and `patch`.
+        //    `commands.protectedTools: ["task"]` must protect `subagent` calls, and
+        //    protectedFilePatterns must also protect the patch of `src/protected.ts`.
         await dcpCmd.execute({
             sessionID: "ses_alias_1",
             prompt: { text: "prune --older-than 1 --dry-run" },
@@ -3903,7 +4381,8 @@ describe("07-opencode-dcp v2 port seams", () => {
         const defaultDryRunText = syntheticCalls.at(-1)?.text as string
         assert.match(defaultDryRunText, /\bshell\b/)
         assert.doesNotMatch(defaultDryRunText, /\bsubagent\b/)
-        assert.match(defaultDryRunText, /2 protected/)
+        assert.doesNotMatch(defaultDryRunText, /\bpatch\b/)
+        assert.match(defaultDryRunText, /3 protected/)
 
         // 2. `dcp_prune` with `all --tool-arguments`:
         //    `all` adds `--skip-subagents` and `--tools *`, so `subagent` input & output MUST be preserved,
@@ -3935,7 +4414,11 @@ describe("07-opencode-dcp v2 port seams", () => {
             "dcp_prune all --tool-arguments must preserve subagent input via --skip-subagents",
         )
         assert.equal(state1.prune.tools.has("call_sh_1"), true)
-        assert.equal(state1.prune.toolArguments.has("call_sh_1"), true)
+        assert.equal(
+            state1.prune.toolArguments.has("call_sh_1"),
+            false,
+            "dcp_prune all --tool-arguments must preserve shell breadcrumb input",
+        )
 
         // 3. Outbound context hook transform on real 2.1.4 toLLMMessages shapes (no tool.state.metadata on tool-result):
         //    - Completed `subagent` (`call_sub_1`) and background `subagent` (`call_sub_bg`) outputs remain intact
@@ -4030,13 +4513,13 @@ describe("07-opencode-dcp v2 port seams", () => {
         await res.cleanup()
     })
 
-    it("v2 permission aliasing and edit normalization: groupToolSchemas and filterContextToolsAndSkillsInPlugin agree on edit/write/patch/apply_patch and subagent/task and shell/bash rules", async () => {
+    it("v2 permission aliasing and edit normalization preserve Core-owned tools while DCP groups host schemas by permission", async () => {
         const { groupToolSchemas } = await import("../lib/commands/context")
         const { isToolDisabledByPermissions } = await import("../lib/host-permissions")
         const { normalizeToPermissionConfig } = await import("../src/v2-adapter")
 
         // 1. 2.1.4 `edit: "deny"` (including 2.1.4 Permission.Ruleset `{ action: "edit", resource: "*", effect: "deny" }`)
-        //    must disable `edit`, `write`, `patch`, and `apply_patch` in BOTH groupToolSchemas and filterContextToolsAndSkillsInPlugin
+        //    must disable `edit`, `write`, `patch`, and `apply_patch` in permission resolution and schema grouping.
         const editDenyPermissions = {
             global: normalizeToPermissionConfig([
                 { action: "edit", resource: "*", effect: "deny" },
@@ -4083,10 +4566,16 @@ describe("07-opencode-dcp v2 port seams", () => {
             } as Record<string, { description: string; input: any }>,
         }
         filterContextToolsAndSkillsInPlugin(contextUnderEditDeny, editDenyPermissions)
-        assert.deepEqual(Object.keys(contextUnderEditDeny.tools), ["read"])
+        assert.deepEqual(Object.keys(contextUnderEditDeny.tools), [
+            "edit",
+            "write",
+            "patch",
+            "apply_patch",
+            "read",
+        ])
 
-        // 2. Tool-specific write/patch/apply_patch rules in hostPermissions must be honored by BOTH
-        //    filterContextToolsAndSkillsInPlugin and groupToolSchemas (without collapsing everything to "edit")
+        // 2. Tool-specific write/patch/apply_patch rules are honored by permission resolution and
+        //    groupToolSchemas without destructively filtering host tools in the plugin context hook.
         const toolSpecificPermissions = {
             global: {
                 edit: "allow" as const,
@@ -4119,8 +4608,8 @@ describe("07-opencode-dcp v2 port seams", () => {
         filterContextToolsAndSkillsInPlugin(contextToolSpecific, toolSpecificPermissions)
         assert.deepEqual(
             Object.keys(contextToolSpecific.tools),
-            ["edit", "write"],
-            "filterContextToolsAndSkillsInPlugin must honor tool-specific apply_patch/write/task/bash rules and agent overrides",
+            ["edit", "write", "patch", "apply_patch", "subagent", "shell"],
+            "the context hook must preserve tools that OpenCode Core has already filtered",
         )
 
         const schemaGroupsToolSpecific = groupToolSchemas(
@@ -4139,7 +4628,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.equal(
             schemaGroupsToolSpecific[0].toolCount,
             2,
-            "groupToolSchemas must agree with filterContextToolsAndSkillsInPlugin and keep only edit and write",
+            "groupToolSchemas must honor host permission rules and keep only edit and write",
         )
     })
 
@@ -5208,7 +5697,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         await contextHook!(contextInput)
         assert.doesNotMatch(
             JSON.stringify(contextInput.messages),
-            /DCP prune opportunity \(dry-run\)/,
+            /DCP context opportunity \(prompt:/,
             "context hook must not deliver reminders directly",
         )
 
@@ -5227,10 +5716,10 @@ describe("07-opencode-dcp v2 port seams", () => {
 
         assert.match(
             afterEvent.result.output,
-            /DCP prune opportunity \(dry-run\)/,
+            /DCP context opportunity \(prompt:/,
             "expected prune opportunity reminder to fire in execute.after when ctx.session.context has assistant tokens > 200000",
         )
-        assert.match(afterEvent.result.output, /Last reported prompt: 245177 tokens/)
+        assert.match(afterEvent.result.output, /DCP context opportunity \(prompt: 245177 tokens(?:; session: [^)]+)?\)/)
 
         await res.cleanup()
     })
@@ -5516,7 +6005,7 @@ describe("07-opencode-dcp v2 port seams", () => {
         await contextHook!(preAfterCtx)
         assert.doesNotMatch(
             JSON.stringify(preAfterCtx.messages),
-            /DCP prune opportunity|DCP delegated-compress opportunity/,
+            /DCP context opportunity/,
             "context hook must not inject reminders on its own",
         )
 
@@ -5543,8 +6032,8 @@ describe("07-opencode-dcp v2 port seams", () => {
             },
         }
         await toolAfterHook!(afterEvent)
-        assert.match(afterEvent.result.output, /DCP prune opportunity \(dry-run\)/)
-        assert.match(afterEvent.result.output, /DCP delegated-compress opportunity: 1 stale topic\(s\)/)
+        assert.match(afterEvent.result.output, /DCP context opportunity \(prompt:/)
+        assert.match(afterEvent.result.output, /#1 \[STALE · 3t idle\]/)
         assert.equal(afterEvent.result.content[0]!.text, afterEvent.result.output)
 
         // Persist the modified tool result in sessionMessages (as OpenCode v2 projector does in session_message)
@@ -5710,9 +6199,9 @@ describe("07-opencode-dcp v2 port seams", () => {
         const toolMsg1 = ctxReq1.messages.find((m) => m.id === "msg_tr_a4_tools")!
         const tr4 = toolMsg1.content.find((c: any) => c.id === "call_tr_4") as any
         const tr5 = toolMsg1.content.find((c: any) => c.id === "call_tr_5") as any
-        assert.match(tr4.result.value, /DCP prune opportunity \(dry-run\)/)
-        assert.match(tr4.result.value, /DCP delegated-compress opportunity: 1 stale topic\(s\)/)
-        assert.doesNotMatch(tr5.result.value, /DCP prune opportunity/)
+        assert.match(tr4.result.value, /DCP context opportunity \(prompt:/)
+        assert.match(tr4.result.value, /#1 \[STALE · 3t idle\]/)
+        assert.doesNotMatch(tr5.result.value, /DCP context opportunity/)
 
         // 2b. M3: Simulate server restart (fresh setupDcpServer loading persisted session file) -> execute.after must NOT re-fire on the same episode
         res.config!.prune.nudge.enabled = true
@@ -5781,15 +6270,493 @@ describe("07-opencode-dcp v2 port seams", () => {
         await contextHook!(ctxReqPruned)
         const toolMsgPruned = ctxReqPruned.messages.find((m) => m.id === "msg_tr_a4_tools")!
         const tr4Pruned = toolMsgPruned.content.find((c: any) => c.id === "call_tr_4") as any
-        assert.doesNotMatch(tr4Pruned.result.value, /DCP prune opportunity/)
+        assert.doesNotMatch(tr4Pruned.result.value, /DCP context opportunity/)
         assert.doesNotMatch(tr4Pruned.result.value, /DCP delegated-compress opportunity/)
 
         await res.cleanup()
     })
+
+    it("keeps subagent synthetic metadata from poisoning parent identity or execute.after permissions", async () => {
+        const parentModel = { providerID: "github-copilot", id: "gpt-5.5" }
+        const sessionMessages: any[] = [
+            {
+                id: "msg_parent_user",
+                type: "user",
+                time: { created: 100 },
+                text: "Inspect the large file.",
+            },
+            {
+                id: "msg_subagent_completion",
+                type: "synthetic",
+                time: { created: 105 },
+                text: '<subagent name="lite-worker">completed child work</subagent>',
+                metadata: {
+                    agent: "lite-worker",
+                    model: { providerID: "github-copilot", id: "gpt-5-mini" },
+                },
+            },
+            {
+                id: "msg_parent_assistant",
+                type: "assistant",
+                time: { created: 110, completed: 120 },
+                agent: "build_oc_peers",
+                model: parentModel,
+                tokens: {
+                    input: 220000,
+                    output: 120,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                },
+                content: [
+                    {
+                        type: "tool",
+                        id: "call_parent_read",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: { filePath: "/repo/large.ts" },
+                            output: "large stale file output line\n".repeat(500),
+                            time: { created: 111, completed: 115 },
+                        },
+                    },
+                ],
+            },
+            {
+                id: "msg_followup_user",
+                type: "user",
+                time: { created: 200 },
+                text: "Continue with the next step.",
+            },
+            {
+                id: "msg_followup_assistant",
+                type: "assistant",
+                time: { created: 210, completed: 220 },
+                agent: "build_oc_peers",
+                model: parentModel,
+                tokens: {
+                    input: 220000,
+                    output: 120,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                },
+                content: [{ type: "text", text: "Continuing the parent task." }],
+            },
+            {
+                id: "msg_dcp_ignored_notice",
+                type: "synthetic",
+                time: { created: 130 },
+                text: "DCP status notice",
+                metadata: {
+                    dcpIgnored: true,
+                    agent: "reviewer",
+                    model: parentModel,
+                },
+            },
+        ]
+        const runtime = createV2AdapterRuntime()
+        const converted = convertV2MessagesToWithParts("ses_subagent_poison", sessionMessages, runtime)
+        const child = converted.find((message) => message.info.id === "msg_subagent_completion")!
+        assert.equal(child.info.agent, "build_oc_peers")
+        assert.deepEqual((child.info as any).model, {
+            providerID: "github-copilot",
+            modelID: "gpt-5.5",
+        })
+        const ignoredNotice = converted.find((message) => message.info.id === "msg_dcp_ignored_notice")!
+        assert.equal(ignoredNotice.info.agent, "reviewer")
+        assert.equal((ignoredNotice.parts[0] as any).ignored, true)
+
+        const oldModel = { providerID: "github-copilot", id: "gpt-5.5" }
+        const newModel = { providerID: "anthropic", id: "claude-sonnet-4.5", variant: "new-variant" }
+        const switched = convertV2MessagesToWithParts(
+            "ses_switch_then_subagent",
+            [
+                {
+                    id: "msg_switch_assistant",
+                    type: "assistant",
+                    time: { created: 1 },
+                    agent: "build",
+                    model: oldModel,
+                    content: [{ type: "text", text: "Parent response." }],
+                },
+                { id: "switch_agent", type: "agent-switched", agent: "plan" },
+                { id: "switch_model", type: "model-switched", model: newModel },
+                {
+                    id: "msg_switch_subagent",
+                    type: "synthetic",
+                    text: '<subagent name="lite-worker">done</subagent>',
+                    metadata: {
+                        agent: "lite-worker",
+                        model: { providerID: "github-copilot", id: "gpt-5-mini" },
+                    },
+                },
+            ],
+            createV2AdapterRuntime(),
+        )
+        assert.equal(resolveSessionAgent(switched), "plan")
+        assert.deepEqual(
+            (({ providerId, modelId, agent, variant }) => ({ providerId, modelId, agent, variant }))(
+                getCurrentParams({} as any, switched, { debug() {} } as any),
+            ),
+            {
+                providerId: "anthropic",
+                modelId: "claude-sonnet-4.5",
+                agent: "plan",
+                variant: "new-variant",
+            },
+        )
+
+        const trailingSwitches = convertV2MessagesToWithParts(
+            "ses_trailing_switches",
+            [
+                {
+                    id: "msg_trailing_assistant",
+                    type: "assistant",
+                    time: { created: 1 },
+                    agent: "build",
+                    model: oldModel,
+                    content: [{ type: "text", text: "Parent response." }],
+                },
+                { id: "trailing_agent", type: "agent-switched", agent: "plan" },
+                { id: "trailing_model", type: "model-switched", model: newModel },
+            ],
+            createV2AdapterRuntime(),
+        )
+        assert.equal(resolveSessionAgent(trailingSwitches), "plan")
+        assert.equal(
+            getCurrentParams({} as any, trailingSwitches, { debug() {} } as any).modelId,
+            "claude-sonnet-4.5",
+        )
+
+        const peerOnly = convertV2MessagesToWithParts(
+            "ses_peer_only",
+            [
+                { id: "peer_agent_switch", type: "agent-switched", agent: "plan" },
+                {
+                    id: "peer_sender_message",
+                    type: "user",
+                    text: "[Dedicated pair B]\nhello",
+                    metadata: {
+                        agent: "build",
+                        model: { providerID: "openai", id: "sender-model" },
+                    },
+                },
+            ],
+            createV2AdapterRuntime(),
+        )
+        assert.equal(resolveSessionAgent(peerOnly), "plan")
+        assert.deepEqual((peerOnly[0]!.info as any).v2SessionModel, {
+            providerID: "github-copilot",
+            modelID: "claude-sonnet-4",
+        })
+        assert.equal(
+            getCurrentParams({} as any, peerOnly, { debug() {} } as any).modelId,
+            "claude-sonnet-4",
+        )
+
+        const peerLlm = convertV2MessagesToWithParts(
+            "ses_peer_llm_only",
+            [
+                {
+                    id: "peer_llm_sender",
+                    role: "user",
+                    content: [{ type: "text", text: "[Dedicated pair B]\nhello" }],
+                    metadata: {
+                        agent: "build",
+                        model: { providerID: "openai", id: "sender-model" },
+                        variant: "sender-variant",
+                        senderAgent: "build",
+                    },
+                },
+            ],
+            createV2AdapterRuntime(),
+        )
+        assert.equal(peerLlm[0]!.info.agent, "build")
+        assert.deepEqual((peerLlm[0]!.info as any).model, {
+            providerID: "github-copilot",
+            modelID: "claude-sonnet-4",
+        })
+        assert.equal((peerLlm[0]!.info as any).variant, undefined)
+
+        const llmConverted = convertV2MessagesToWithParts(
+            "ses_llm_subagent_poison",
+            [
+                {
+                    id: "msg_llm_subagent",
+                    role: "user",
+                    content: [
+                        {
+                            type: "text",
+                            text: '<subagent name="lite-worker">completed child work</subagent>',
+                            synthetic: true,
+                        },
+                    ],
+                    metadata: {
+                        agent: "lite-worker",
+                        model: { providerID: "github-copilot", id: "gpt-5-mini" },
+                        variant: "child-variant",
+                    },
+                },
+                {
+                    id: "msg_llm_parent",
+                    role: "assistant",
+                    agent: "build_oc_peers",
+                    model: parentModel,
+                    content: [{ type: "text", text: "Parent response." }],
+                },
+            ],
+            createV2AdapterRuntime(),
+            { variant: "parent-variant" },
+        )
+        assert.equal(llmConverted[0]!.info.agent, "build_oc_peers")
+        assert.deepEqual((llmConverted[0]!.info as any).model, {
+            providerID: "github-copilot",
+            modelID: "gpt-5.5",
+        })
+        assert.equal((llmConverted[0]!.info as any).variant, "parent-variant")
+
+        const genuineUser = convertV2MessagesToWithParts(
+            "ses_genuine_user_switch",
+            [
+                {
+                    id: "msg_genuine_assistant",
+                    type: "assistant",
+                    time: { created: 1 },
+                    agent: "build",
+                    model: oldModel,
+                    content: [{ type: "text", text: "Parent response." }],
+                },
+                {
+                    id: "msg_genuine_user",
+                    type: "user",
+                    time: { created: 2 },
+                    text: "Continue in plan mode.",
+                    metadata: { agent: "plan", model: newModel },
+                },
+            ],
+            createV2AdapterRuntime(),
+        )
+        assert.equal(resolveSessionAgent(genuineUser), "plan")
+        assert.deepEqual(
+            (({ providerId, modelId }) => ({ providerId, modelId }))(
+                getCurrentParams({} as any, genuineUser, { debug() {} } as any),
+            ),
+            { providerId: "anthropic", modelId: "claude-sonnet-4.5" },
+        )
+
+        const compactionTail = convertV2MessagesToWithParts(
+            "ses_switch_compaction_tail",
+            [
+                {
+                    id: "msg_compaction_assistant",
+                    type: "assistant",
+                    time: { created: 1 },
+                    agent: "build",
+                    model: oldModel,
+                    content: [{ type: "text", text: "Parent response." }],
+                },
+                { id: "msg_compaction_agent_switch", type: "agent-switched", agent: "plan" },
+                { id: "msg_compaction_model_switch", type: "model-switched", model: newModel },
+                {
+                    id: "msg_compaction_summary",
+                    type: "compaction",
+                    status: "completed",
+                    time: { created: 3, completed: 4 },
+                    summary: "Compacted session.",
+                },
+            ],
+            createV2AdapterRuntime(),
+        )
+        assert.equal(resolveSessionAgent(compactionTail), "plan")
+        assert.deepEqual(
+            (({ providerId, modelId }) => ({ providerId, modelId }))(
+                getCurrentParams({} as any, compactionTail, { debug() {} } as any),
+            ),
+            { providerId: "anthropic", modelId: "claude-sonnet-4.5" },
+        )
+
+        const compat = createV2CompatClient(
+            {
+                location: { directory: tmpDir },
+                session: {
+                    get: async () => ({
+                        id: "ses_compat_recipient",
+                        agent: "plan",
+                        model: { providerID: "host", id: "target" },
+                    }),
+                    context: async () => [
+                        {
+                            id: "msg_compat_peer",
+                            type: "user",
+                            text: "[Dedicated pair p1]\nhello",
+                            metadata: {
+                                agent: "build",
+                                model: { providerID: "openai", id: "sender-model" },
+                            },
+                        },
+                    ],
+                    synthetic: async () => ({}),
+                    generate: async () => ({ text: "" }),
+                },
+            } as any,
+            createV2AdapterRuntime(),
+        )
+        const compatPeer = (await compat.session.messages({
+            path: { id: "ses_compat_recipient" },
+        })).data
+        assert.equal(resolveSessionAgent(compatPeer), "plan")
+        assert.deepEqual(
+            (({ providerId, modelId }) => ({ providerId, modelId }))(
+                getCurrentParams({} as any, compatPeer, { debug() {} } as any),
+            ),
+            { providerId: "host", modelId: "target" },
+        )
+
+        for (const [id, text] of [
+            ["llm_quoted_subagent", '<subagent name="x"> why?'],
+            ["llm_quoted_peer", "[Peer message · pair p1 · from a · deadline 5m]\nwhy?"],
+        ]) {
+            const loweredHuman = convertV2MessagesToWithParts(
+                id,
+                [
+                    {
+                        id: `${id}_assistant`,
+                        role: "assistant",
+                        agent: "build",
+                        model: oldModel,
+                        content: [{ type: "text", text: "Parent response." }],
+                    },
+                    {
+                        id,
+                        role: "user",
+                        content: [{ type: "text", text }],
+                        metadata: { agent: "plan" },
+                    },
+                ],
+                createV2AdapterRuntime(),
+            )
+            assert.equal(resolveSessionAgent(loweredHuman), "plan")
+        }
+
+        const loweredSubagent = convertV2MessagesToWithParts(
+            "ses_lowered_subagent",
+            [
+                {
+                    id: "msg_lowered_parent",
+                    role: "assistant",
+                    agent: "build",
+                    model: oldModel,
+                    content: [{ type: "text", text: "Parent response." }],
+                },
+                {
+                    id: "msg_lowered_human",
+                    role: "user",
+                    content: [{ type: "text", text: "Continue in plan mode." }],
+                    metadata: { agent: "plan", model: newModel },
+                },
+                {
+                    id: "msg_lowered_child",
+                    role: "user",
+                    content: [
+                        {
+                            type: "text",
+                            text: '<subagent name="lite-worker">completed</subagent>',
+                            synthetic: true,
+                        },
+                    ],
+                    metadata: {
+                        sessionID: "ses_child",
+                        agent: "lite-worker",
+                        state: "completed",
+                    },
+                },
+            ],
+            createV2AdapterRuntime(),
+        )
+        const loweredChild = loweredSubagent.find((message) => message.info.id === "msg_lowered_child")!
+        assert.equal((loweredChild.parts[0] as any).synthetic, true)
+        assert.equal(resolveSessionAgent(loweredSubagent), "plan")
+        assert.deepEqual(
+            (({ providerId, modelId }) => ({ providerId, modelId }))(
+                getCurrentParams({} as any, loweredSubagent, { debug() {} } as any),
+            ),
+            { providerId: "anthropic", modelId: "claude-sonnet-4.5" },
+        )
+
+        let executeAfter: ((event: any) => Promise<void>) | undefined
+        const server = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async (name: string, fn: any) => {
+                        if (name === "execute.after") executeAfter = fn
+                        return { dispose: async () => {} }
+                    },
+                    transform: async () => ({ dispose: async () => {} }),
+                },
+                session: {
+                    hook: async () => ({ dispose: async () => {} }),
+                    get: async (opts: any) => ({
+                        id: opts.sessionID,
+                        parentID: null,
+                        permission: [],
+                    }),
+                    context: async () => sessionMessages,
+                },
+            }),
+            {
+                configOverride: {
+                    turnProtection: { enabled: false, turns: 0 },
+                    prune: {
+                        enabled: true,
+                        permission: "allow",
+                        showPrune: true,
+                        protectedTools: [],
+                        nudge: {
+                            enabled: true,
+                            contextThreshold: 10,
+                            minSavingsRatio: 0,
+                            growthTokens: 0,
+                            olderThan: 1,
+                            tools: ["*"],
+                        },
+                    } as any,
+                },
+                hostPermissionsOverride: {
+                    global: {},
+                    agents: {
+                        build_oc_peers: { dcp_prune: "allow", dcp_compress: "allow" },
+                        plan: { dcp_prune: "deny", dcp_compress: "deny" },
+                        "lite-worker": { "*": "deny" },
+                        reviewer: { "*": "deny" },
+                    },
+                } as any,
+            },
+        )
+        assert.ok(executeAfter)
+        const originalOutput = "large stale file output\n".repeat(500)
+        const deniedEvent = {
+            agent: "plan",
+            sessionID: "ses_subagent_poison",
+            id: "call_parent_read",
+            tool: "read",
+            status: "completed",
+            input: { filePath: "/repo/large.ts" },
+            result: { output: originalOutput },
+        }
+        await executeAfter!(deniedEvent)
+        assert.doesNotMatch(deniedEvent.result.output, /DCP context opportunity/)
+        const event = {
+            agent: "build_oc_peers",
+            sessionID: "ses_subagent_poison",
+            id: "call_parent_read",
+            tool: "read",
+            status: "completed",
+            input: { filePath: "/repo/large.ts" },
+            result: { output: originalOutput },
+        }
+        await executeAfter!(event)
+        assert.match(event.result.output, /DCP context opportunity/)
+        assert.match(event.result.output, /Autonomous execution is allowed/)
+        await server.cleanup()
+    })
 })
-
-
-
-
-
-

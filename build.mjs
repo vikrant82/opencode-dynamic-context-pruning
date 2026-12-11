@@ -1,5 +1,6 @@
 import { build } from "esbuild"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { builtinModules } from "node:module"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -37,6 +38,37 @@ await build({
     alias,
 })
 
+const guiExternal = [
+    "effect",
+    "@opencode/plugin/gui",
+    "@opencode/plugin/gui/main",
+    "@opencode/plugin/rpc",
+    "@opencode/schema/rpc",
+    "@opencode/client",
+    "@opencode/client/effect",
+    "solid-js",
+    "solid-js/web",
+    "solid-js/store",
+    "@opencode/plugin/gui/file",
+    "@opencode/plugin/gui/review",
+    "@opencode/plugin/gui/browser",
+    "@opencode/client/solid",
+    "electron",
+    ...builtinModules,
+    ...builtinModules.map((mod) => `node:${mod}`),
+]
+
+await build({
+    entryPoints: [path.join(__dirname, "src/gui.ts")],
+    outfile: path.join(__dirname, "dist/gui-experimental.cjs"),
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node22",
+    sourcemap: true,
+    external: guiExternal,
+})
+
 writeFileSync(
     path.join(__dirname, "dist/server.d.ts"),
     `import type { Plugin } from "@opencode/plugin";\ndeclare const plugin: Plugin.Plugin;\nexport default plugin;\nexport * from "../src/server.js";\n`,
@@ -47,4 +79,4 @@ writeFileSync(
     `import type { Plugin } from "@opencode/plugin/tui";\ndeclare const plugin: Plugin.Definition;\nexport default plugin;\nexport * from "../src/tui.js";\n`,
 )
 
-console.log("Built dist/server.js, dist/tui.js")
+console.log("Built dist/server.js, dist/tui.js, dist/gui-experimental.cjs")

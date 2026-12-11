@@ -2,9 +2,10 @@ import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin"
 import { z } from "zod"
-import { getConfig, type PluginConfig } from "../lib/config"
+import { DEFAULT_SUBAGENT_PRUNE_CONFIG, getConfig, type PluginConfig } from "../lib/config"
 import { createAgentPruneTool } from "../lib/agent-prune"
 import { createDelegatedCompressTool } from "../lib/delegated-compress"
+import { createDcpOpportunityTool } from "../lib/unified-nudge"
 import {
     resolveDelegatedCompressHostPermission,
     resolvePruneHostPermission,
@@ -35,6 +36,7 @@ import {
     handleSideGenerateHttpRequest,
     isWorkProfileEnv,
     normalizeToPermissionConfig,
+    stripIgnoredInstructionsFromContextSystem,
     type V2AdapterRuntime,
 } from "./v2-adapter"
 import {
@@ -103,11 +105,13 @@ export async function setupDcpServer(
 
     const latestContextWithParts = new Map<string, WithParts[]>()
     const sessionActiveProvider = runtime.sessionActiveProvider
+    const sessionActiveAgent = runtime.sessionActiveAgent
 
     const compatClient = createV2CompatClient(ctx, runtime, {
         toastQueuePath: options?.toastQueuePath,
         getLatestContextMessages: (sessionID) => latestContextWithParts.get(sessionID),
         getSessionActiveProvider: (sessionID) => sessionActiveProvider.get(sessionID),
+        getSessionActiveAgent: (sessionID) => sessionActiveAgent.get(sessionID),
     })
 
     // Bridge dynamic XDG_CONFIG_HOME to OPENCODE_CONFIG_DIR so verbatim lib/config.ts
@@ -149,6 +153,24 @@ export async function setupDcpServer(
                       ...(options.configOverride.prune?.protectedSkills ??
                           baseConfig.prune.protectedSkills),
                   ],
+                  ...(baseConfig.prune.subagent || options.configOverride.prune?.subagent
+                      ? {
+                            subagent: {
+                                ...(baseConfig.prune.subagent ?? DEFAULT_SUBAGENT_PRUNE_CONFIG),
+                                ...(options.configOverride.prune?.subagent ?? {}),
+                                agentContextBudgets: {
+                                    ...(baseConfig.prune.subagent?.agentContextBudgets ?? {}),
+                                    ...(options.configOverride.prune?.subagent
+                                        ?.agentContextBudgets ?? {}),
+                                },
+                                nudge: {
+                                    ...(baseConfig.prune.subagent?.nudge ??
+                                        DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge),
+                                    ...(options.configOverride.prune?.subagent?.nudge ?? {}),
+                                },
+                            },
+                        }
+                      : {}),
                   nudge: {
                       ...baseConfig.prune.nudge,
                       ...(options.configOverride.prune?.nudge ?? {}),
@@ -172,6 +194,7 @@ export async function setupDcpServer(
     if (!config.enabled) {
         return { enabled: false, config, runtime, cleanup: noopCleanup }
     }
+    runtime.ignoreInstructionPatterns = config.ignoreInstructionPatterns
 
     const logger = new Logger(config.debug)
     const store = new SessionStateStore()
@@ -310,6 +333,97 @@ export async function setupDcpServer(
             options?.hostPermissionsOverride?.seenToolDefinitions ?? new Map(),
     }
 
+    let hostAgentsRefreshed = false
+    let hostAgentsRefreshInFlight: Promise<void> | undefined
+    const refreshHostAgentsOnce = (): Promise<void> => {
+        if (hostAgentsRefreshed) return Promise.resolve()
+        if (typeof ctx.agent?.list !== "function") {
+            hostAgentsRefreshed = true
+            return Promise.resolve()
+        }
+        if (hostAgentsRefreshInFlight) return hostAgentsRefreshInFlight
+
+        const refresh = (async () => {
+            try {
+                const agentListResult = await ctx.agent.list()
+                const agents = Array.isArray(agentListResult)
+                    ? agentListResult
+                    : Array.isArray((agentListResult as { data?: unknown })?.data)
+                      ? (agentListResult as { data: any[] }).data
+                      : undefined
+                if (!Array.isArray(agents)) return
+
+                const refreshedPermissions: Record<
+                    string,
+                    ReturnType<typeof normalizeToPermissionConfig>
+                > = Object.fromEntries(
+                    Object.entries(rawHostAgents).map(([name, agent]) => [
+                        name,
+                        normalizeToPermissionConfig(
+                            agent?.permission ?? agent?.permissions,
+                        ),
+                    ]),
+                )
+                const refreshedPrompts: Record<string, string> = Object.fromEntries(
+                    Object.entries(rawHostAgents).flatMap(([name, agent]) => {
+                        const prompt =
+                            typeof agent?.prompt === "string"
+                                ? agent.prompt
+                                : typeof agent?.system === "string"
+                                  ? agent.system
+                                  : undefined
+                        return prompt !== undefined ? [[name, prompt]] : []
+                    }),
+                )
+
+                for (const agent of agents) {
+                    if (!agent || typeof agent !== "object") continue
+                    const names = [
+                        typeof (agent as any).id === "string" && (agent as any).id
+                            ? (agent as any).id
+                            : undefined,
+                        typeof agent.name === "string" && agent.name
+                            ? agent.name
+                            : undefined,
+                    ].filter((name): name is string => name !== undefined)
+                    const rawAgentPerm =
+                        (agent as any).permission ?? (agent as any).permissions
+                    const normalized =
+                        rawAgentPerm === undefined
+                            ? undefined
+                            : normalizeToPermissionConfig(rawAgentPerm)
+                    const prompt =
+                        typeof (agent as any).system === "string"
+                            ? (agent as any).system
+                            : typeof (agent as any).prompt === "string"
+                              ? (agent as any).prompt
+                              : undefined
+                    for (const name of names) {
+                        if (normalized !== undefined) refreshedPermissions[name] = normalized
+                        if (prompt !== undefined) refreshedPrompts[name] = prompt
+                    }
+                }
+
+                hostPermissions.agents = {
+                    ...refreshedPermissions,
+                    ...(options?.hostPermissionsOverride?.agents ?? {}),
+                }
+                hostPermissions.agentPrompts = {
+                    ...refreshedPrompts,
+                    ...(options?.hostPermissionsOverride?.agentPrompts ?? {}),
+                }
+                hostAgentsRefreshed = true
+            } catch {
+                // Keep startup permissions when post-startup agent discovery fails.
+            }
+        })()
+        const inFlight = refresh.finally(() => {
+            hostAgentsRefreshInFlight = undefined
+        })
+        hostAgentsRefreshInFlight = inFlight
+        return inFlight
+    }
+
     const preGlobalPrunePermission = resolvePruneHostPermission({
         global: hostPermissions.global,
         agents: {},
@@ -349,6 +463,7 @@ export async function setupDcpServer(
         logger,
         config,
         hostPermissions,
+        directory,
     )
 
     const eventHandler = createEventHandler(store, logger)
@@ -360,7 +475,14 @@ export async function setupDcpServer(
             const rawTool = String(event?.tool ?? "")
             const sessionID = String(event?.sessionID ?? "")
             const callID = String(event?.id ?? event?.callID ?? "")
+            const eventAgent =
+                typeof event?.agent === "string" && event.agent.trim()
+                    ? event.agent.trim()
+                    : typeof event?.agent?.name === "string" && event.agent.name.trim()
+                      ? event.agent.name.trim()
+                      : undefined
             if (!sessionID || !callID || !rawTool) return
+            await refreshHostAgentsOnce()
             const originalText = extractToolResultText(event.result)
             const outputObj = {
                 output: originalText,
@@ -372,6 +494,7 @@ export async function setupDcpServer(
                     sessionID,
                     callID,
                     args: event.input,
+                    agent: eventAgent,
                 },
                 outputObj,
             )
@@ -398,6 +521,7 @@ export async function setupDcpServer(
 
     // 1. Context mutation + host-permission tool/skill filtering via ctx.session.hook("context")
     const contextHookReg = await ctx.session.hook("context", async (input) => {
+        await refreshHostAgentsOnce()
         const sessionID = String(input.sessionID)
         if (input.model?.providerID) {
             sessionActiveProvider.set(sessionID, String(input.model.providerID))
@@ -405,10 +529,23 @@ export async function setupDcpServer(
 
         // Evaluate host-permission tool & skill filtering in-plugin from agent/config rules
         filterContextToolsAndSkillsInPlugin(input, hostPermissions)
+        if (config.ignoreInstructionPatterns.length > 0 && input.system !== undefined) {
+            const strippedSystem = stripIgnoredInstructionsFromContextSystem(
+                input.system,
+                config.ignoreInstructionPatterns,
+            )
+            if (typeof input.system === "string" && typeof strippedSystem === "string") {
+                ;(input as any).system = strippedSystem
+            }
+        }
 
         const rawAgent = input.agent as string | { name?: string } | undefined
-        const agentName =
-            typeof rawAgent === "string" ? rawAgent : (rawAgent?.name ?? "build")
+        const explicitContextAgent =
+            typeof rawAgent === "string" ? rawAgent.trim() : rawAgent?.name?.trim()
+        if (explicitContextAgent) {
+            sessionActiveAgent.set(sessionID, explicitContextAgent)
+        }
+        const agentName = explicitContextAgent || "build"
 
         // Build 1.x WithParts[] from input.messages
         const defaults = {
@@ -417,6 +554,7 @@ export async function setupDcpServer(
             modelID: String(input.model?.id ?? "claude-sonnet-4"),
             variant: input.model?.variant ? String(input.model.variant) : undefined,
             directory,
+            ignoreInstructionPatterns: config.ignoreInstructionPatterns,
         }
 
         const withParts = convertV2MessagesToWithParts(
@@ -466,7 +604,23 @@ export async function setupDcpServer(
                             metadata?: Record<string, unknown>
                         }
                     >()
+                    const rawInstructionSyntheticIds = new Set<string>(
+                        rawSessionContext
+                            .filter(
+                                (rm: any) =>
+                                    rm?.type === "synthetic" &&
+                                    typeof rm?.id === "string" &&
+                                    (Array.isArray(rm?.metadata?.instruction?.paths) ||
+                                        (typeof rm?.text === "string" &&
+                                            /^Instructions from:/m.test(rm.text))),
+                            )
+                            .map((rm: any) => rm.id as string),
+                    )
+                    const sessionInstructionMsgById = new Map<string, WithParts>()
                     for (const sm of sessionWithParts) {
+                        if (sm.info?.id && rawInstructionSyntheticIds.has(sm.info.id)) {
+                            sessionInstructionMsgById.set(sm.info.id, sm)
+                        }
                         if (sm.info?.id && sm.info.time) {
                             sessionMsgTimeById.set(sm.info.id, {
                                 created: sm.info.time.created,
@@ -496,6 +650,29 @@ export async function setupDcpServer(
                         }
                     }
                     for (const wm of withParts) {
+                        const instrSm = wm.info?.id
+                            ? sessionInstructionMsgById.get(wm.info.id)
+                            : undefined
+                        if (instrSm && wm.info.role === "user") {
+                            const smPart = instrSm.parts[0] as
+                                | { text?: string; ignored?: boolean; synthetic?: boolean }
+                                | undefined
+                            if (smPart?.ignored) {
+                                for (const wp of wm.parts) {
+                                    if (wp.type === "text") {
+                                        wp.text = ""
+                                        ;(wp as any).ignored = true
+                                        ;(wp as any).synthetic = true
+                                    }
+                                }
+                            } else if (typeof smPart?.text === "string") {
+                                const firstTextPart = wm.parts.find((wp) => wp.type === "text")
+                                if (firstTextPart && firstTextPart.type === "text") {
+                                    firstTextPart.text = smPart.text
+                                    ;(firstTextPart as any).synthetic = true
+                                }
+                            }
+                        }
                         const msgTime = wm.info?.id
                             ? sessionMsgTimeById.get(wm.info.id)
                             : undefined
@@ -575,12 +752,12 @@ export async function setupDcpServer(
         // filter compressed ranges)
         await chatMessageTransformHandler({ sessionID }, { messages: withParts })
 
-        // Hide primary-only tools (dcp_compress, dcp_prune) from subagent tool schemas on v2
+        // Hide primary-only tools (dcp_compress, dcp_opportunity) from subagent tool schemas on v2
         const initializedState = store.peekInitialized(sessionID)
         const isSubAgent =
             initializedState?.isSubAgent ?? (await isSubAgentSession(compatClient, sessionID))
         if (isSubAgent && input.tools) {
-            const primaryOnlyTools = new Set(["dcp_compress", "dcp_prune"])
+            const primaryOnlyTools = new Set(["dcp_compress", "dcp_opportunity"])
             if (Array.isArray(input.tools)) {
                 const kept = input.tools.filter(
                     (t: any) => !t || !primaryOnlyTools.has(String(t.name ?? "")),
@@ -607,8 +784,10 @@ export async function setupDcpServer(
             const systemText = systemStrings.join("\n")
             if (systemText) {
                 initializedState.rawSystemPromptTokens = countTokens(systemText)
-                initializedState.rawSystemPromptBreakdown =
-                    analyzeRawSystemPrompt(systemStrings)
+                initializedState.rawSystemPromptBreakdown = analyzeRawSystemPrompt(
+                    systemStrings,
+                    { agentName, workingDirectory: directory },
+                )
                 stateDirty = true
             }
             if (input.tools) {
@@ -631,7 +810,9 @@ export async function setupDcpServer(
                               description: def.description ?? "",
                               parameters: def.parameters ?? def.input ?? {},
                           }))
-                const groups = groupToolSchemas(contextTools, hostPermissions, agentName)
+                const groups = groupToolSchemas(contextTools, hostPermissions, agentName, {
+                    alreadyFiltered: true,
+                })
                 if (groups.length > 0) {
                     initializedState.rawToolSchemaGroups = groups
                     stateDirty = true
@@ -691,6 +872,7 @@ export async function setupDcpServer(
                 input: inputSchema,
                 options: { codemode: false },
                 async execute(args: z.infer<typeof inputSchema>, toolCtx) {
+                    await refreshHostAgentsOnce()
                     toolCallSeq += 1
                     const legacyToolCtx = toolCtx as typeof toolCtx & {
                         callID?: string
@@ -704,6 +886,9 @@ export async function setupDcpServer(
                     const callID = String(
                         toolCtx?.id ?? legacyToolCtx?.callID ?? `call_${name}_${toolCallSeq}`,
                     )
+                    if (typeof toolCtx?.agent === "string" && toolCtx.agent.trim()) {
+                        sessionActiveAgent.set(sessionID, toolCtx.agent.trim())
+                    }
                     const agent = String(toolCtx?.agent ?? "build")
                     const signal: AbortSignal =
                         toolCtx?.signal ?? legacyToolCtx?.abort ?? new AbortController().signal
@@ -838,6 +1023,17 @@ export async function setupDcpServer(
             })
             register1xTool("dcp_compress", delegatedCompressDef)
         }
+
+        if (
+            (config.prune.enabled && config.prune.permission !== "deny") ||
+            (config.delegatedCompress.enabled && config.delegatedCompress.permission !== "deny")
+        ) {
+            const opportunityDef = createDcpOpportunityTool({
+                ...compressToolContext,
+                hostPermissions,
+            })
+            register1xTool("dcp_opportunity", opportunityDef)
+        }
     })
     if (typeof toolTransformReg?.dispose === "function") {
         disposers.push(() => toolTransformReg.dispose())
@@ -850,6 +1046,7 @@ export async function setupDcpServer(
                 name: "dcp",
                 description: "Show available DCP commands",
                 async execute(invocation) {
+                    await refreshHostAgentsOnce()
                     const legacyInvocation = invocation as typeof invocation & {
                         args?: string
                     }

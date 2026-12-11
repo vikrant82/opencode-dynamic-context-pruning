@@ -93,6 +93,7 @@ test("agent prune tool description explains component modes and conservative all
     })
     const description = tool.description
     assert.ok(description)
+    assert.ok(description.length <= 800, `dcp_prune description too long: ${description.length}`)
     assert.ok(description.includes("--skip-tool-outputs"))
     assert.ok(description.includes("--skip-subagents"))
     assert.ok(description.includes("--skip-subagents-inputs"))
@@ -103,18 +104,11 @@ test("agent prune tool description explains component modes and conservative all
     )
     assert.match(
         description,
-        /--skip-subagents-inputs.{0,120}error|error.{0,120}--skip-subagents-inputs/i,
-    )
-    assert.match(
-        description,
         /all.{0,120}(?:preserv|retain|keep|leave).{0,100}task|task.{0,100}(?:preserv|retain|keep|leave).{0,100}all/i,
     )
     assert.match(description, /inputs?.{0,80}outputs?|outputs?.{0,80}inputs?/i)
-    assert.match(description, /explicit.{0,80}(?:task|subagent)|(?:task|subagent).{0,80}explicit/i)
-    assert.match(
-        description,
-        /whole arguments?.{0,80}(?:explicit|default)|--tool-arguments.{0,80}(?:each request|default|explicit)/i,
-    )
+    assert.match(description, /--tool-arguments/i)
+    assert.match(description, /Emit in parallel with dcp_compress/i)
 })
 
 test("help, prune usage, and agent prune description document peer_message group", async () => {

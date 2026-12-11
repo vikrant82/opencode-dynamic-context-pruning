@@ -42,7 +42,7 @@ function fixture(flags: string[] = []) {
                 {
                     type: "tool",
                     callID: "ordinary",
-                    tool: "bash",
+                    tool: "webfetch",
                     state: {
                         status: "completed",
                         input: { command: "check" },
@@ -54,7 +54,7 @@ function fixture(flags: string[] = []) {
         } as any,
     ]
     addTool(state, "worker", "task", { turn: 1, tokenCount: 900 })
-    addTool(state, "ordinary", "bash", { turn: 1, tokenCount: 100 })
+    addTool(state, "ordinary", "webfetch", { turn: 1, tokenCount: 100 })
     const sent: string[] = []
     return {
         client: fakeClient(sent),
@@ -333,7 +333,7 @@ test("exclusions remove whole groups before ranking without changing remaining c
         { skipSubagents: true },
     )
     assert.deepEqual(buildOrderedGroups(work), [
-        { tool: "bash", count: 1, tokens: 100, ids: ["ordinary"] },
+        { tool: "webfetch", count: 1, tokens: 100, ids: ["ordinary"] },
         { tool: "read", count: 1, tokens: 50, ids: ["third"] },
     ])
     assert.deepEqual(ctx.messages, source)

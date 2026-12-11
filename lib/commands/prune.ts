@@ -15,14 +15,18 @@ import type {
     WithParts,
     ToolPruneDelta,
     ToolPruneEffects,
+    PruneRowsSpec,
 } from "../state"
 import type { PluginConfig } from "../config"
 import {
     canonicalizeToolName,
     collectProtectedSkillCallIds,
+    isBreadcrumbInputTool,
     isSelfProtectedDcpTool,
     isSubagentToolName,
     isToolNameProtected,
+    getFilePathsFromParameters,
+    isFilePathProtected,
 } from "../protected-patterns"
 import { sendIgnoredMessage } from "../ui/notification"
 import { getCurrentParams } from "../token-utils"
@@ -38,11 +42,13 @@ import {
     estimateToolPruneDelta,
     PRUNED_TOOL_OUTPUT_REPLACEMENT,
 } from "../messages/tool-pruning"
+import { markSupersededOpportunityCalls } from "../messages/prune"
 import type { ToolPart } from "@opencode-ai/sdk/v2"
 import { syncToolCache } from "../state/tool-cache"
 import { isMessageCompacted } from "../state/utils"
 import {
     getLastRealUserMessageIndex,
+    isIgnoredUserMessage,
     PEER_MESSAGE_TOOL_NAME,
     isPeerMessageEnvelopePart,
     splitPeerMessageEnvelope,
@@ -50,6 +56,7 @@ import {
     type PeerMessageEnvelopePart,
 } from "../messages/query"
 import { countTokens, getTokenCalibrationScale, scaleTokenCount } from "../token-utils"
+import { isAnthropicAssistantMessage } from "../messages/utils"
 
 export interface PruneCommandContext {
     client: any
@@ -97,6 +104,106 @@ export interface PruneResolution {
     youngestEligibleAge: number | null
 }
 
+export type { PruneRowsSpec }
+
+export interface PruneResolutionOptions extends Partial<ToolPruneExclusions> {
+    olderThan: number
+    toolGlobs?: string[]
+    toolArguments?: boolean
+    excludeActiveTurnPeerMessages?: boolean
+    workingDirectory?: string
+    allowedMessageIds?: ReadonlySet<string>
+}
+
+export function resolveListingUnlistedMessages(
+    state: SessionState,
+    messages: WithParts[],
+    listing: SessionState["delegatedCompressListing"] = state.delegatedCompressListing,
+): WithParts[] {
+    const listedIds = new Set((listing?.rows ?? []).flatMap((r) => r.messageIds))
+    let maxListedIndex = -1
+    if (listedIds.size > 0) {
+        for (let idx = 0; idx < messages.length; idx++) {
+            if (listedIds.has(messages[idx]!.info.id)) {
+                maxListedIndex = idx
+            }
+        }
+    }
+    if (maxListedIndex < 0) return []
+    return messages
+        .slice(0, maxListedIndex + 1)
+        .filter(
+            (msg) =>
+                !listedIds.has(msg.info.id) &&
+                msg.info.time.created >= state.lastCompaction &&
+                !msg.info.id.startsWith("msg_dcp_summary_") &&
+                !isMessageCompacted(state, msg) &&
+                !isIgnoredUserMessage(msg),
+        )
+}
+
+export function resolveListingTailMessages(
+    state: SessionState,
+    messages: WithParts[],
+    listing: SessionState["delegatedCompressListing"] = state.delegatedCompressListing,
+): WithParts[] {
+    const listedIds = new Set((listing?.rows ?? []).flatMap((r) => r.messageIds))
+    let maxListedIndex = -1
+    if (listedIds.size > 0) {
+        for (let idx = 0; idx < messages.length; idx++) {
+            if (listedIds.has(messages[idx]!.info.id)) {
+                maxListedIndex = idx
+            }
+        }
+    }
+    return messages
+        .slice(maxListedIndex + 1)
+        .filter(
+            (msg) =>
+                msg.info.time.created >= state.lastCompaction &&
+                !msg.info.id.startsWith("msg_dcp_summary_") &&
+                !isMessageCompacted(state, msg) &&
+                !isIgnoredUserMessage(msg),
+        )
+}
+
+export function resolvePruneRowsMessageIds(
+    state: SessionState,
+    messages: WithParts[],
+    rowsSpec: PruneRowsSpec,
+    listing: SessionState["delegatedCompressListing"] = state.delegatedCompressListing,
+): Set<string> {
+    if (!listing || listing.compaction !== state.lastCompaction) {
+        throw new Error(
+            'No active topics listing found for --rows; run dcp_opportunity or dcp_compress({ args: "topics" }) first, or omit --rows.',
+        )
+    }
+    for (const r of rowsSpec.rows) {
+        if (!Number.isInteger(r) || r < 1 || r > listing.rows.length) {
+            throw new Error(
+                `Row #${r} is out of range (listing has ${listing.rows.length} row(s)).`,
+            )
+        }
+    }
+    const allowedMessageIds = new Set<string>()
+    for (const r of rowsSpec.rows) {
+        for (const id of listing.rows[r - 1]!.messageIds) {
+            allowedMessageIds.add(id)
+        }
+    }
+    if (rowsSpec.includeUnlisted) {
+        for (const msg of resolveListingUnlistedMessages(state, messages, listing)) {
+            allowedMessageIds.add(msg.info.id)
+        }
+    }
+    if (rowsSpec.includeTail) {
+        for (const msg of resolveListingTailMessages(state, messages, listing)) {
+            allowedMessageIds.add(msg.info.id)
+        }
+    }
+    return allowedMessageIds
+}
+
 const BUILTIN_SKIP_TOOLS = new Set(["question", "edit", "write"])
 
 export function collectCoveredToolIds(state: SessionState, messages: WithParts[]): Set<string> {
@@ -126,15 +233,21 @@ export function resolvePruneCandidates(
     state: SessionState,
     config: PluginConfig,
     messages: WithParts[],
-    options: {
-        olderThan: number
-        toolGlobs?: string[]
-        toolArguments?: boolean
-        excludeActiveTurnPeerMessages?: boolean
-    } & Partial<ToolPruneExclusions>,
+    options: PruneResolutionOptions,
 ): PruneResolution {
     const explicit = !!options.toolGlobs && options.toolGlobs.length > 0
     const covered = collectCoveredToolIds(state, messages)
+    const inFlightCovered = new Set<string>()
+    if (state.inFlightCompress) {
+        for (const id of state.inFlightCompress.toolIds) inFlightCovered.add(id)
+        for (const msg of messages) {
+            if (!state.inFlightCompress.messageIds.has(msg.info.id)) continue
+            for (const part of msg.parts ?? []) {
+                if (part.type === "tool" && part.callID) inFlightCovered.add(part.callID)
+                else if (isPeerMessageEnvelopePart(part)) inFlightCovered.add(part.id)
+            }
+        }
+    }
     const skips: PruneSkips = { protected: 0, builtinSkip: 0, compressed: 0, alreadyPruned: 0 }
     const candidates: PruneCandidate[] = []
     const hasExclusions =
@@ -143,6 +256,19 @@ export function resolvePruneCandidates(
         options.skipSubagentsInputs ||
         options.skipSubagentsOutputs
     const parts = collectToolPruneParts(state, messages, options.excludeActiveTurnPeerMessages)
+    let partMessageIds: Map<string, string> | undefined
+    if (options.allowedMessageIds) {
+        partMessageIds = new Map<string, string>()
+        for (const msg of messages) {
+            for (const part of msg.parts ?? []) {
+                if (part.type === "tool" && part.callID) {
+                    partMessageIds.set(part.callID, msg.info.id)
+                } else if (msg.info.role === "user" && isPeerMessageEnvelopePart(part)) {
+                    partMessageIds.set(part.id, msg.info.id)
+                }
+            }
+        }
+    }
     const protectedSkillCallIds = collectProtectedSkillCallIds(state, config, messages)
     const excludedToolIds = new Set<string>()
     let globMatched = 0
@@ -150,6 +276,10 @@ export function resolvePruneCandidates(
     for (const [id, entry] of state.toolParameters) {
         if (isSelfProtectedDcpTool(entry.tool) || protectedSkillCallIds.has(id)) continue
         if (entry.tool === PEER_MESSAGE_TOOL_NAME && !parts.has(id)) continue
+        if (options.allowedMessageIds) {
+            const msgId = partMessageIds?.get(id)
+            if (!msgId || !options.allowedMessageIds.has(msgId)) continue
+        }
         const age = state.currentTurn - entry.turn
         if (age < options.olderThan) {
             continue
@@ -165,11 +295,18 @@ export function resolvePruneCandidates(
                 continue
             }
             globMatched++
-        } else {
+        }
+        if (inFlightCovered.has(id)) {
+            skips.compressed++
+            continue
+        }
+        if (!explicit) {
             // Existing prunes take precedence in skip reporting over protection categories.
             if (
                 state.prune.tools.has(id) &&
-                (!options.toolArguments || state.prune.toolArguments.has(id))
+                (!options.toolArguments ||
+                    state.prune.toolArguments.has(id) ||
+                    isBreadcrumbInputTool(entry.tool))
             ) {
                 skips.alreadyPruned++
                 continue
@@ -182,6 +319,27 @@ export function resolvePruneCandidates(
                 skips.protected++
                 continue
             }
+            if (config.protectedFilePatterns.length > 0) {
+                const part = parts.get(id)
+                const partInput =
+                    part && !isPeerMessageEnvelopePart(part) ? part.state?.input : undefined
+                const filePaths = [
+                    ...new Set([
+                        ...getFilePathsFromParameters(entry.tool, partInput),
+                        ...getFilePathsFromParameters(entry.tool, entry.parameters),
+                    ]),
+                ]
+                if (
+                    isFilePathProtected(
+                        filePaths,
+                        config.protectedFilePatterns,
+                        options.workingDirectory,
+                    )
+                ) {
+                    skips.protected++
+                    continue
+                }
+            }
         }
         if (covered.has(id)) {
             skips.compressed++
@@ -190,9 +348,19 @@ export function resolvePruneCandidates(
         if (
             explicit &&
             state.prune.tools.has(id) &&
-            (!options.toolArguments || state.prune.toolArguments.has(id))
+            (!options.toolArguments ||
+                state.prune.toolArguments.has(id) ||
+                isBreadcrumbInputTool(entry.tool))
         ) {
             skips.alreadyPruned++
+            continue
+        }
+        const partForStatus = parts.get(id)
+        const effectiveStatus =
+            partForStatus && !isPeerMessageEnvelopePart(partForStatus)
+                ? (partForStatus.state?.status ?? entry.status)
+                : entry.status
+        if (isBreadcrumbInputTool(entry.tool) && effectiveStatus === "error") {
             continue
         }
         if (hasExclusions) {
@@ -240,6 +408,7 @@ export interface ParsedPruneArgs {
     skipSubagentsOutputs: boolean
     olderThan?: number
     toolGlobs?: string[]
+    rowsSpec?: PruneRowsSpec
     indexes?: number[]
     topN?: number
     reasoning?: boolean
@@ -259,10 +428,19 @@ export interface ToolGroup {
     ids: string[]
 }
 
-interface ReasoningCandidate {
+export interface ReasoningCandidate {
     id: string
     tokenCount: number
     providerReported: boolean
+}
+
+function reasoningStepIsComplete(parts: any[], partIndex: number, laterAssistantMessage: boolean): boolean {
+    return (
+        laterAssistantMessage ||
+        parts.slice(partIndex + 1).some(
+            (part) => part.type === "step-finish" || part.type === "step-start",
+        )
+    )
 }
 
 /** Resolve old reasoning blocks without touching active assistant/tool-loop context. */
@@ -271,9 +449,10 @@ export function resolveReasoningCandidates(
     messages: WithParts[],
     olderThan: number,
     scaleOverride?: number,
+    allowedMessageIds?: ReadonlySet<string>,
 ): ReasoningCandidate[] {
     const lastUserIndex = getLastRealUserMessageIndex(messages)
-    if (lastUserIndex < 0) return []
+    if (lastUserIndex < 0 && !state.isSubAgent) return []
 
     const scale = scaleOverride ?? getTokenCalibrationScale(messages, state)
     let turnCounter = 0
@@ -283,6 +462,10 @@ export function resolveReasoningCandidates(
         const msg = messages[messageIndex]
         if (isMessageCompacted(state, msg)) continue
         const parts = Array.isArray(msg.parts) ? msg.parts : []
+        const subagentNonAnthropic = state.isSubAgent && !isAnthropicAssistantMessage(msg)
+        const laterAssistantMessage = subagentNonAnthropic && messages
+            .slice(messageIndex + 1)
+            .some((later) => later.info.role === "assistant" && !isMessageCompacted(state, later))
         const partTurns = new Map<number, number>()
         const stepReasoning: number[] = []
         const finishTokens = new Map<number, number>()
@@ -308,17 +491,26 @@ export function resolveReasoningCandidates(
                 stepReasoning.length = 0
             }
         }
-        if (msg.info.role !== "assistant" || messageIndex >= lastUserIndex || prefixBlocked)
+        if (
+            msg.info.role !== "assistant" ||
+            (!subagentNonAnthropic && (lastUserIndex < 0 || messageIndex >= lastUserIndex)) ||
+            prefixBlocked ||
+            state.inFlightCompress?.messageIds.has(msg.info.id)
+        )
             continue
         // An open step has no step-finish token count; it uses text fallback below.
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i] as any
             if (part.type !== "reasoning" || typeof part.id !== "string") continue
             if (state.prune.reasoning.has(part.id)) continue
-            if (state.currentTurn - (partTurns.get(i) ?? 0) < olderThan) {
+            const effectiveOlderThan = subagentNonAnthropic ? Math.max(1, olderThan) : olderThan
+            if (state.currentTurn - (partTurns.get(i) ?? 0) < effectiveOlderThan) {
                 prefixBlocked = true
                 break
             }
+            if (subagentNonAnthropic && !reasoningStepIsComplete(parts as any[], i, laterAssistantMessage))
+                continue
+            if (allowedMessageIds && !allowedMessageIds.has(msg.info.id)) continue
             candidates.push({
                 id: part.id,
                 tokenCount: finishTokens.has(i)
@@ -336,10 +528,11 @@ export function resolveEligibleReasoningIds(
     state: SessionState,
     messages: WithParts[],
     olderThan: number,
+    allowedMessageIds?: ReadonlySet<string>,
 ): Set<string> {
     const lastUserIndex = getLastRealUserMessageIndex(messages)
     const eligible = new Set<string>()
-    if (lastUserIndex < 0) return eligible
+    if (lastUserIndex < 0 && !state.isSubAgent) return eligible
 
     let turnCounter = 0
     let prefixBlocked = false
@@ -347,6 +540,10 @@ export function resolveEligibleReasoningIds(
         const msg = messages[messageIndex]
         if (isMessageCompacted(state, msg)) continue
         const parts = Array.isArray(msg.parts) ? msg.parts : []
+        const subagentNonAnthropic = state.isSubAgent && !isAnthropicAssistantMessage(msg)
+        const laterAssistantMessage = subagentNonAnthropic && messages
+            .slice(messageIndex + 1)
+            .some((later) => later.info.role === "assistant" && !isMessageCompacted(state, later))
         const partTurns = new Map<number, number>()
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i] as any
@@ -356,28 +553,59 @@ export function resolveEligibleReasoningIds(
                 partTurns.set(i, turnCounter)
             }
         }
-        if (msg.info.role !== "assistant" || messageIndex >= lastUserIndex || prefixBlocked)
+        if (
+            msg.info.role !== "assistant" ||
+            (!subagentNonAnthropic && (lastUserIndex < 0 || messageIndex >= lastUserIndex)) ||
+            prefixBlocked ||
+            state.inFlightCompress?.messageIds.has(msg.info.id)
+        )
             continue
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i] as any
             if (part.type !== "reasoning" || typeof part.id !== "string") continue
             if (state.prune.reasoning.has(part.id)) continue
-            if (state.currentTurn - (partTurns.get(i) ?? 0) < olderThan) {
+            const effectiveOlderThan = subagentNonAnthropic ? Math.max(1, olderThan) : olderThan
+            if (state.currentTurn - (partTurns.get(i) ?? 0) < effectiveOlderThan) {
                 prefixBlocked = true
                 break
             }
+            if (subagentNonAnthropic && !reasoningStepIsComplete(parts as any[], i, laterAssistantMessage))
+                continue
+            if (allowedMessageIds && !allowedMessageIds.has(msg.info.id)) continue
             eligible.add(part.id)
         }
     }
     return eligible
 }
 
-function reasoningSourceLabel(candidates: ReasoningCandidate[]): string {
+export function reasoningSourceLabel(candidates: ReasoningCandidate[]): string {
     const reported = candidates.filter((candidate) => candidate.providerReported).length
     const estimated = candidates.length - reported
     if (reported === 0) return "estimated"
     if (estimated === 0) return "provider-reported"
     return `${reported} provider-reported + ${estimated} estimated`
+}
+
+function isValidPruneRowsSpec(value: unknown): value is PruneRowsSpec {
+    if (!value || typeof value !== "object") return false
+    const spec = value as PruneRowsSpec
+    return (
+        Array.isArray(spec.rows) &&
+        spec.rows.every((row) => Number.isSafeInteger(row) && row >= 1) &&
+        typeof spec.includeTail === "boolean" &&
+        (spec.includeUnlisted === undefined || typeof spec.includeUnlisted === "boolean")
+    )
+}
+
+function sameRowsSpec(a?: PruneRowsSpec, b?: PruneRowsSpec): boolean {
+    if (!a && !b) return true
+    if (!a || !b) return false
+    return (
+        a.includeTail === b.includeTail &&
+        Boolean(a.includeUnlisted) === Boolean(b.includeUnlisted) &&
+        a.rows.length === b.rows.length &&
+        a.rows.every((row, index) => row === b.rows[index])
+    )
 }
 
 function isValidPrunePreview(
@@ -392,6 +620,8 @@ function isValidPrunePreview(
         (preview.toolGlobs === undefined ||
             (Array.isArray(preview.toolGlobs) &&
                 preview.toolGlobs.every((glob) => typeof glob === "string"))) &&
+        (preview.rowsSpec === undefined || isValidPruneRowsSpec(preview.rowsSpec)) &&
+        (preview.listingId === undefined || typeof preview.listingId === "string") &&
         Array.isArray(preview.groups) &&
         preview.groups.every(
             (group) =>
@@ -439,6 +669,67 @@ export function parseIndexSpec(spec: string): { indexes?: number[]; error?: stri
     return { indexes: [...indexes].sort((a, b) => a - b) }
 }
 
+export function parseRowsSpec(spec: string): { rowsSpec?: PruneRowsSpec; error?: string } {
+    const trimmed = spec.trim()
+    if (!trimmed) {
+        return {
+            error: "--rows requires row numbers, ranges, unlisted, or tail (e.g. 2, 2-4, 4,tail, unlisted,tail)",
+        }
+    }
+    const rowSet = new Set<number>()
+    let includeTail = false
+    let includeUnlisted = false
+    const parts = spec.split(",")
+    for (const rawPart of parts) {
+        const part = rawPart.trim()
+        if (!part) {
+            return {
+                error: "--rows contains an empty token (use e.g. 2, 2-4, 4,tail, unlisted, or tail)",
+            }
+        }
+        const lower = part.toLowerCase()
+        if (lower === "tail") {
+            includeTail = true
+            continue
+        }
+        if (lower === "unlisted") {
+            includeUnlisted = true
+            continue
+        }
+        const rangeMatch = part.match(/^(\d+)-(\d+)$/)
+        if (rangeMatch) {
+            const start = parseInt(rangeMatch[1]!, 10)
+            const end = parseInt(rangeMatch[2]!, 10)
+            if (
+                !Number.isSafeInteger(start) ||
+                !Number.isSafeInteger(end) ||
+                start < 1 ||
+                end < start
+            ) {
+                return { error: `Invalid --rows range: ${part}` }
+            }
+            for (let r = start; r <= end; r++) rowSet.add(r)
+        } else if (/^\d+$/.test(part)) {
+            const n = parseInt(part, 10)
+            if (!Number.isSafeInteger(n) || n < 1) {
+                return { error: `Row number must be >= 1: ${part}` }
+            }
+            rowSet.add(n)
+        } else {
+            return {
+                error: `Invalid --rows spec: ${part} (use positive numbers, ranges like 2-4, unlisted, or tail)`,
+            }
+        }
+    }
+    return {
+        rowsSpec: {
+            rows: [...rowSet].sort((a, b) => a - b),
+            includeTail,
+            ...(includeUnlisted ? { includeUnlisted: true } : {}),
+        },
+    }
+}
+
 export function parsePruneArgs(args: string[]): ParsedPruneArgs {
     const defaults: ParsedPruneArgs = {
         dryRun: false,
@@ -480,6 +771,19 @@ export function parsePruneArgs(args: string[]): ParsedPruneArgs {
                 }
             }
             parsed.toolGlobs = globs
+        } else if (arg === "--rows") {
+            const raw = args[++i]
+            if (raw === undefined) {
+                return {
+                    ...defaults,
+                    error: "--rows requires row numbers, ranges, or tail (e.g. 2, 2-4, 4,tail)",
+                }
+            }
+            const spec = parseRowsSpec(raw)
+            if (spec.error) {
+                return { ...defaults, error: spec.error }
+            }
+            parsed.rowsSpec = spec.rowsSpec
         } else if (arg === "--indexes") {
             const raw = args[++i]
             if (!raw) {
@@ -531,9 +835,10 @@ export function parsePruneArgs(args: string[]): ParsedPruneArgs {
 }
 
 const PRUNE_USAGE = [
-    "Usage: /dcp prune --older-than <steps> [--tools <globs>] [--reasoning] [--tool-arguments] [skip flags] [--indexes <list> | --top-N] [--dry-run]",
+    "Usage: /dcp prune --older-than <steps> [--rows <spec>] [--tools <globs>] [--reasoning] [--tool-arguments] [skip flags] [--indexes <list> | --top-N] [--dry-run]",
     "",
     "  --older-than <steps>  Prune completed/errored tool outputs aged ≥ <steps> LLM steps",
+    "  --rows <spec>         Scope pruning to active topic listing rows / unlisted / tail (e.g. 2, 2-4, 4,tail, unlisted,tail)",
     "  --tools <globs>       Comma-separated tool-name globs; explicit selection overrides protection",
     "  --indexes <list>      Select rows from the last matching dry-run preview (e.g. 1,3-5)",
     "  --top-N               Select the preview's top N rows (e.g. --top-5)",
@@ -553,6 +858,8 @@ const PRUNE_USAGE = [
     "  Omit all/--tools to respect ordinary protections.",
     "  To deliberately prune tasks, use --tools task without all. Use --older-than N --top-5 to select the top 5 groups.",
     "  Answered inbound [Peer message · ...] envelopes are indexed as tool group peer_message (header line preserved on prune).",
+    "  peer_start/peer_send --tool-arguments preserves routing fields while stubbing bulky message payloads as [pruned peer message: <N> chars].",
+    "  write/edit --tool-arguments preserve path/filePath while stubbing bulky file content.",
     "  Reasoning stays eligible only before the latest user message; unprune cannot restore it.",
     "  Reasoning estimates use positive step-finish provider tokens split across that step's parts; zero/missing counts use text estimates.",
     "",
@@ -674,17 +981,22 @@ export function resolveToolPruneTarget(
         }
     }
     const task = isSubagentToolName(part.tool)
-    const skipInputs = task && (exclusions.skipSubagents || exclusions.skipSubagentsInputs)
+    const breadcrumb = isBreadcrumbInputTool(part.tool)
+    const skipTaskInputs = task && (exclusions.skipSubagents || exclusions.skipSubagentsInputs)
     const skipDefaults =
         exclusions.skipToolOutputs ||
         (task && (exclusions.skipSubagents || exclusions.skipSubagentsOutputs)) ||
-        (skipInputs && part.state.status === "error")
+        ((skipTaskInputs || breadcrumb) && part.state.status === "error")
     const hostCleared = part.state.status === "completed" && !!part.state.time?.compacted
     const addDefault =
         !current.defaultPruned &&
         !skipDefaults &&
         (!hostCleared || (part.tool === "question" && part.state.input?.questions !== undefined))
-    const addArguments = !current.argumentsPruned && toolArguments && !skipInputs
+    const addArguments =
+        !current.argumentsPruned &&
+        toolArguments &&
+        !skipTaskInputs &&
+        !breadcrumb
     return {
         defaultPruned: current.defaultPruned || addDefault,
         argumentsPruned: current.argumentsPruned || addArguments,
@@ -937,6 +1249,8 @@ function formatCommitMessage(
     reasoningTokens: number,
     reasoningCandidates: ReasoningCandidate[],
     toolEstimates?: { defaultTokens: number; argumentTokens: number },
+    eligibleReasoningCandidates: ReasoningCandidate[] = [],
+    eligibleReasoningTokens = 0,
 ): string {
     const lines = boxLines("                      DCP Prune")
     if (batchId !== undefined) {
@@ -954,7 +1268,14 @@ function formatCommitMessage(
         lines.push(
             `Pruned ${reasoningCount} reasoning part(s), ~${reasoningTokens.toLocaleString()} tokens (${reasoningSourceLabel(reasoningCandidates)})`,
         )
+        lines.push(
+            "Estimated reasoning reduction (not included in tool savings, and not measured prompt or billing savings).",
+        )
         lines.push("Reasoning pruning is one-way; /dcp unprune cannot restore it.")
+    } else if (eligibleReasoningCandidates.length > 0) {
+        lines.push(
+            `Eligible reasoning separately: ${eligibleReasoningCandidates.length} part(s), ~${eligibleReasoningTokens.toLocaleString()} tokens (${reasoningSourceLabel(eligibleReasoningCandidates)}; estimated, not pruned — add --reasoning; not included in tool savings, not measured prompt or billing savings)`,
+        )
     }
     if (batchId !== undefined) {
         lines.push(
@@ -1033,6 +1354,21 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         )
         return
     }
+    let allowedMessageIds: Set<string> | undefined
+    if (parsed.rowsSpec) {
+        try {
+            allowedMessageIds = resolvePruneRowsMessageIds(state, messages, parsed.rowsSpec)
+        } catch (err: any) {
+            await sendIgnoredMessage(
+                client,
+                sessionId,
+                err?.message ?? String(err),
+                params,
+                logger,
+            )
+            return
+        }
+    }
     const scale = getTokenCalibrationScale(messages, state)
     syncToolCache(state, config, logger, messages, scale)
     // Reusable planning passes are synchronous and finish before any await or
@@ -1044,6 +1380,8 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         olderThan: parsed.olderThan!,
         toolGlobs: parsed.toolGlobs,
         toolArguments: parsed.toolArguments,
+        workingDirectory: ctx.workingDirectory,
+        allowedMessageIds,
     })
     const hasIndexSelection = parsed.indexes !== undefined || parsed.topN !== undefined
     const targetTools = !!parsed.toolGlobs || hasIndexSelection || !parsed.reasoning
@@ -1060,7 +1398,13 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
     )
     const toolCandidates: PruneCandidate[] = toolWork
     const workById = new Map(toolWork.map((item) => [item.id, item]))
-    const reasoningCandidates = resolveReasoningCandidates(state, messages, parsed.olderThan!, scale)
+    const reasoningCandidates = resolveReasoningCandidates(
+        state,
+        messages,
+        parsed.olderThan!,
+        scale,
+        allowedMessageIds,
+    )
     const reasoningTokens = reasoningCandidates.reduce((sum, item) => sum + item.tokenCount, 0)
     // Sort by the original cache weights before replacing displayed estimates.
     const groups = buildOrderedGroups(toolCandidates).map((group) => ({
@@ -1103,9 +1447,20 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
                 return
             }
             if (!ctx.suppressPrunePreview) {
+                const normalizedRowsSpec: PruneRowsSpec | undefined = parsed.rowsSpec
+                    ? {
+                          rows: [...parsed.rowsSpec.rows],
+                          includeTail: parsed.rowsSpec.includeTail,
+                          ...(parsed.rowsSpec.includeUnlisted ? { includeUnlisted: true } : {}),
+                      }
+                    : undefined
                 state.prune.preview = {
                     olderThan: parsed.olderThan!,
                     toolGlobs: parsed.toolGlobs,
+                    ...(normalizedRowsSpec ? { rowsSpec: normalizedRowsSpec } : {}),
+                    ...(parsed.rowsSpec && state.delegatedCompressListing?.id
+                        ? { listingId: state.delegatedCompressListing.id }
+                        : {}),
                     toolArguments: parsed.toolArguments,
                     groups: [],
                 }
@@ -1150,9 +1505,20 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         )
         await sendIgnoredMessage(client, sessionId, message, params, logger)
         if (!ctx.pruneAllSelection) {
+            const normalizedRowsSpec: PruneRowsSpec | undefined = parsed.rowsSpec
+                ? {
+                      rows: [...parsed.rowsSpec.rows],
+                      includeTail: parsed.rowsSpec.includeTail,
+                      ...(parsed.rowsSpec.includeUnlisted ? { includeUnlisted: true } : {}),
+                  }
+                : undefined
             state.prune.preview = {
                 olderThan: parsed.olderThan!,
                 toolGlobs: parsed.toolGlobs ? [...parsed.toolGlobs] : undefined,
+                ...(normalizedRowsSpec ? { rowsSpec: normalizedRowsSpec } : {}),
+                ...(parsed.rowsSpec && state.delegatedCompressListing?.id
+                    ? { listingId: state.delegatedCompressListing.id }
+                    : {}),
                 groups: groups.map(({ tool, ids }) => ({ tool, ids: [...ids] })),
                 toolArguments: parsed.toolArguments,
             }
@@ -1195,12 +1561,18 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
                         canonicalizeToolName(glob) ===
                         canonicalizeToolName(parsed.toolGlobs![index]),
                 ))
-        const matchingPreview = !!preview && preview.olderThan === parsed.olderThan && sameGlobs
+        const sameRows =
+            sameRowsSpec(preview?.rowsSpec, parsed.rowsSpec) &&
+            (parsed.rowsSpec === undefined ||
+                (preview?.listingId !== undefined &&
+                    preview.listingId === state.delegatedCompressListing?.id))
+        const matchingPreview =
+            !!preview && preview.olderThan === parsed.olderThan && sameGlobs && sameRows
         if (parsed.indexes !== undefined && !matchingPreview) {
             await sendIgnoredMessage(
                 client,
                 sessionId,
-                "Prune preview does not match --older-than or --tools. Run --dry-run with those flags again; omit --tools on apply to inherit the preview's selection.",
+                "Prune preview does not match --older-than, --tools, or --rows (or active topics listing changed). Run --dry-run with those flags again; omit --tools on apply to inherit the preview's selection.",
                 params,
                 logger,
             )
@@ -1246,6 +1618,8 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
                       olderThan: parsed.olderThan!,
                       toolGlobs: preview!.toolGlobs,
                       toolArguments: parsed.toolArguments,
+                      workingDirectory: ctx.workingDirectory,
+                      allowedMessageIds,
                   })
                 : resolution
         const currentlyEligible = new Map(
@@ -1347,6 +1721,14 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
             ? (state.prune.batches[state.prune.batches.length - 1]?.id ?? 0) + 1
             : undefined
     const selectorParts = [`older-than ${parsed.olderThan}`]
+    if (parsed.rowsSpec) {
+        const rowTokens = [
+            ...parsed.rowsSpec.rows.map(String),
+            ...(parsed.rowsSpec.includeUnlisted ? ["unlisted"] : []),
+            ...(parsed.rowsSpec.includeTail ? ["tail"] : []),
+        ]
+        selectorParts.push(`rows: ${rowTokens.join(",")}`)
+    }
     if (parsed.toolArguments) selectorParts.push("tool-arguments")
     if (effectiveToolGlobs) selectorParts.push(`tools: ${effectiveToolGlobs.join(",")}`)
     if (parsed.indexes) selectorParts.push(`indexes: ${parsed.indexes.join(",")}`)
@@ -1378,6 +1760,7 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         )
         return
     }
+    markSupersededOpportunityCalls(state, messages, undefined, scale)
     state.prune.preview = null
     const otherPending = state.stats.pruneTokenCounter - state.prune.pendingToolTokens
     adjustOtherPruneTokens(state, otherPending, false)
@@ -1395,6 +1778,8 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
         parsed.reasoning ? reasoningTokens : 0,
         parsed.reasoning ? reasoningCandidates : [],
         parsed.toolArguments ? { defaultTokens, argumentTokens } : undefined,
+        parsed.reasoning ? [] : reasoningCandidates,
+        parsed.reasoning ? 0 : reasoningTokens,
     )
     await sendIgnoredMessage(client, sessionId, message, params, logger)
     logger.info("Prune command completed", {
@@ -1422,7 +1807,10 @@ export async function handleUnpruneCommand(ctx: UnpruneCommandContext): Promise<
         return
     }
     state.prune.preview = null
-    if (state.prune.batches.length === 0) {
+    const revertibleBatches = state.prune.batches.filter(
+        (batch) => batch.toolIds.length > 0 || (batch.argumentToolIds?.length ?? 0) > 0,
+    )
+    if (revertibleBatches.length === 0) {
         try {
             await saveSessionState(state, logger)
         } catch (err: any) {
@@ -1433,8 +1821,8 @@ export async function handleUnpruneCommand(ctx: UnpruneCommandContext): Promise<
     }
     const all = args.includes("--all")
     const batches = all
-        ? [...state.prune.batches]
-        : [state.prune.batches[state.prune.batches.length - 1]]
+        ? [...revertibleBatches]
+        : [revertibleBatches[revertibleBatches.length - 1]!]
     const restoredIds = new Set<string>()
     let restoredTokens = 0
     for (const batch of batches) {
@@ -1449,7 +1837,10 @@ export async function handleUnpruneCommand(ctx: UnpruneCommandContext): Promise<
         restoredTokens += delta.totalTokens
     }
     const restored = restoredIds.size
-    state.prune.batches = all ? [] : state.prune.batches.slice(0, -1)
+    const revertedBatchIds = new Set(batches.map((batch) => batch.id))
+    state.prune.batches = state.prune.batches.filter(
+        (batch) => !revertedBatchIds.has(batch.id),
+    )
     try {
         await saveSessionState(state, logger)
     } catch (err: any) {

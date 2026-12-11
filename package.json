@@ -1,7 +1,7 @@
 {
   "name": "@vikrant82/opencode-dcp",
-  "version": "4.0.0-v2.1.4",
-  "description": "Dynamic Context Pruning & Compression plugin for OpenCode 2.1.4 (server + companion TUI toast plugin)",
+  "version": "4.0.0",
+  "description": "Dynamic Context Pruning & Compression plugin for OpenCode 2.1.4 (server + TUI toast + experimental GUI plugin)",
   "type": "module",
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",
@@ -17,7 +17,8 @@
     "./tui": {
       "types": "./dist/tui.d.ts",
       "default": "./dist/tui.js"
-    }
+    },
+    "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "oc-plugin": {
     "server": "./dist/server.js",
@@ -26,7 +27,8 @@
   "files": [
     "dist",
     "dcp.schema.json",
-    "config-and-prompts",
+    "config",
+    "skills",
     "README.md",
     "PROVENANCE.md",
     "PORT_ORIGIN.json",

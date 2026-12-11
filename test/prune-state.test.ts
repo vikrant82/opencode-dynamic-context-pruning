@@ -406,3 +406,42 @@ test("persisted session files with legacy manualMode/nudges and new files withou
     assert.equal(loadedFresh.prune.tools.get("call_fresh"), 40)
     assert.equal(loadedFresh.stats.totalPruneTokens, 40)
 })
+
+test("strippedReminderCallIds and per-batch reasoning metadata survive persistence, sanitize corrupt values, and clear on compaction", async () => {
+    const source = buildState(13)
+    source.prune.strippedReminderCallIds.add("call_rem_1")
+    source.prune.strippedReminderCallIds.add("call_rem_2")
+    source.prune.batches = [
+        {
+            id: 1,
+            at: "2026-11-20",
+            selector: "--older-than 1 --tools shell --reasoning",
+            toolIds: ["call_shell"],
+            estTokens: 120,
+            accountingVersion: 2,
+            defaultEstTokens: 120,
+            reasoningCount: 4,
+            reasoningTokens: 1850,
+        },
+    ]
+    await saveSessionState(source, testLogger())
+
+    const restored = await initialize(source)
+    assert.deepEqual([...restored.prune.strippedReminderCallIds], ["call_rem_1", "call_rem_2"])
+    assert.equal(restored.prune.batches[0]?.reasoningCount, 4)
+    assert.equal(restored.prune.batches[0]?.reasoningTokens, 1850)
+
+    await rewritePersisted(restored, (raw) => {
+        raw.prune.strippedReminderCallIds = ["call_rem_valid", 99, null]
+        raw.prune.batches[0].reasoningCount = -3
+        raw.prune.batches[0].reasoningTokens = "corrupt"
+    })
+    const sanitized = await initialize(restored)
+    assert.deepEqual([...sanitized.prune.strippedReminderCallIds], [])
+    assert.equal(sanitized.prune.batches[0]?.reasoningCount, undefined)
+    assert.equal(sanitized.prune.batches[0]?.reasoningTokens, undefined)
+
+    sanitized.prune.strippedReminderCallIds.add("call_rem_before_compact")
+    resetOnCompaction(sanitized)
+    assert.deepEqual([...sanitized.prune.strippedReminderCallIds], [])
+})

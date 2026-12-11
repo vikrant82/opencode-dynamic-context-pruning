@@ -1,6 +1,6 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
-    "$id": "https://raw.githubusercontent.com/Opencode-DCP/opencode-dynamic-context-pruning/master/dcp.schema.json",
+    "$id": "https://raw.githubusercontent.com/vikrant82/opencode-dynamic-context-pruning/v2/dcp.schema.json",
     "title": "DCP Plugin Configuration",
     "description": "Configuration schema for the OpenCode Dynamic Context Pruning plugin",
     "type": "object",
@@ -44,6 +44,63 @@
                     "default": [],
                     "description": "Skill names or glob patterns whose latest skill load is protected from pruning (e.g., \"speckit-*\"). \"dcp-pruning\" is always protected."
                 },
+                "subagent": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Subagent context budgets and single-tier DCP pruning nudge settings.",
+                    "properties": {
+                        "contextBudget": {
+                            "type": "number",
+                            "minimum": 0,
+                            "default": 300000,
+                            "description": "Default prompt token budget used to derive the subagent pruning nudge threshold (0 disables subagent nudges)."
+                        },
+                        "agentContextBudgets": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "number",
+                                "minimum": 0
+                            },
+                            "default": {},
+                            "description": "Optional per-agent prompt token budgets overriding contextBudget (0 disables subagent nudges for that agent)."
+                        },
+                        "nudge": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "enabled": { "type": "boolean", "default": true },
+                                "thresholdRatio": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1,
+                                    "default": 0.9
+                                },
+                                "minSavingsRatio": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1,
+                                    "default": 0.2
+                                },
+                                "growthRatio": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1,
+                                    "default": 0.15
+                                },
+                                "olderThan": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "default": 2
+                                },
+                                "tools": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "default": ["*"]
+                                }
+                            }
+                        }
+                    }
+                },
                 "nudge": {
                     "type": "object",
                     "additionalProperties": false,
@@ -82,6 +139,11 @@
                     "type": "string",
                     "description": "Optional side-model override ('provider/model') used for dcp_compress and /dcp topics --llm."
                 },
+                "llmTopics": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Use delegatedCompress.model by default for topic clustering in dcp_compress topics, /dcp topics, and smart nudges (with automatic fallback to local topics)"
+                },
                 "showCompression": {
                     "type": "boolean",
                     "default": false,
@@ -91,7 +153,7 @@
                     "type": "number",
                     "minimum": 0,
                     "default": 0,
-                    "description": "Soft token budget for each compressed summary block (0 = no limit)."
+                    "description": "Soft character ceiling for each compressed summary block (0 = no limit; scales proportionally for smaller ranges)."
                 },
                 "concurrency": { "type": "integer", "minimum": 1, "default": 3 },
                 "protectRecentTurns": { "type": "integer", "minimum": 0, "default": 2 },
@@ -157,6 +219,14 @@
             },
             "default": [],
             "description": "Glob patterns for files that should be protected from pruning (e.g., '**/*.config.ts')"
+        },
+        "ignoreInstructionPatterns": {
+            "type": "array",
+            "items": {
+                "type": "string"
+            },
+            "default": [],
+            "description": "Glob patterns (with optional ! negation, evaluated in order) for instruction files (AGENTS.md, CLAUDE.md) to omit from outbound context"
         }
     }
 }

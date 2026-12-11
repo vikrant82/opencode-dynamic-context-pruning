@@ -6,6 +6,7 @@ import {
     isToolDisabledByPermissions,
     resolveDelegatedCompressHostPermission,
     resolvePruneHostPermission,
+    type PermissionRule,
 } from "../lib/host-permissions"
 
 test("wildcard deny disables tool", () => {
@@ -45,6 +46,35 @@ test("agent explicit allow overrides global wildcard deny", () => {
     }
     assert.equal(resolvePruneHostPermission(snapshot, "build"), "allow")
     assert.equal(resolveDelegatedCompressHostPermission(snapshot, "build"), "allow")
+})
+
+test("dcp_opportunity inherits prune/compress access unless explicitly configured", () => {
+    const build = {
+        global: {},
+        agents: { build: { "*": "deny", dcp_prune: "allow" } },
+    } as const
+    const explore = {
+        global: {},
+        agents: { explore: { "*": "deny" } },
+    } as const
+    const explicitDeny = {
+        global: { dcp_opportunity: "deny" },
+        agents: { build: { "*": "deny", dcp_prune: "allow" } },
+    } as const
+    const bothDenied = {
+        global: {},
+        agents: {
+            build: { dcp_prune: "deny", dcp_compress: "deny" },
+        },
+    } as const
+
+    assert.equal(isToolDisabledByPermissions("dcp_opportunity", build, "build"), false)
+    assert.equal(isToolDisabledByPermissions("dcp_opportunity", explore, "explore"), true)
+    assert.equal(isToolDisabledByPermissions("dcp_opportunity", bothDenied, "build"), true)
+    assert.equal(
+        isToolDisabledByPermissions("dcp_opportunity", explicitDeny, "build"),
+        true,
+    )
 })
 
 test("permission wildcards follow opencode-style matching", () => {
@@ -104,6 +134,20 @@ test("explicit tool permissions are detected", () => {
     assert.equal(hasExplicitToolPermission({ "*": "deny" }, "dcp_compress"), false)
 })
 
+test("ordered PermissionRule arrays resolve in sequence and retain explicit tool identity", () => {
+    const rules: PermissionRule[] = [
+        { permission: "dcp_prune", pattern: "*", action: "allow" },
+        { permission: "*", pattern: "*", action: "deny" },
+        { permission: "dcp_prune", pattern: "specific", action: "allow" },
+    ]
+    const snapshot = { global: [], agents: { build: rules } }
+
+    assert.equal(resolvePruneHostPermission(snapshot, "build", "other"), "deny")
+    assert.equal(resolvePruneHostPermission(snapshot, "build", "specific"), "allow")
+    assert.equal(hasExplicitToolPermission(rules, "dcp_prune"), true)
+    assert.equal(hasExplicitToolPermission(rules, "dcp_compress"), false)
+})
+
 test("explicit permission detection works without Object.hasOwn", () => {
     const originalHasOwn = Object.hasOwn
 
@@ -115,4 +159,41 @@ test("explicit permission detection works without Object.hasOwn", () => {
     } finally {
         Object.hasOwn = originalHasOwn
     }
+})
+
+test("v2 session permission rules ({ action, resource, effect }) do not throw and resolve accurately", () => {
+    const snapshot = {
+        global: {},
+        agents: {
+            runner: [{ permission: "dcp_prune", pattern: "*", action: "allow" as const }],
+        },
+    }
+    const unrelatedV2SessionRules = [
+        { action: "browser", resource: "*", effect: "allow" },
+        { action: "skill", resource: "browser", effect: "allow" },
+    ] as unknown as PermissionRule[]
+
+    assert.equal(
+        resolvePruneHostPermission(snapshot, "runner", "batch:123", unrelatedV2SessionRules),
+        "allow",
+    )
+    assert.equal(
+        resolveDelegatedCompressHostPermission(
+            snapshot,
+            "runner",
+            "compress:123",
+            unrelatedV2SessionRules,
+        ),
+        undefined,
+    )
+
+    const denyV2SessionRules = [
+        ...unrelatedV2SessionRules,
+        { action: "dcp_prune", resource: "*", effect: "deny" },
+    ] as unknown as PermissionRule[]
+
+    assert.equal(
+        resolvePruneHostPermission(snapshot, "runner", "batch:123", denyV2SessionRules),
+        "deny",
+    )
 })

@@ -20,6 +20,7 @@ export interface DelegatedCompressConfig {
     enabled: boolean
     permission: Permission
     model?: string
+    llmTopics: boolean
     showCompression: boolean
     summaryBudget: number
     concurrency: number
@@ -34,10 +35,21 @@ export interface DelegatedCompressConfig {
     }
 }
 
-export interface PruneConfig {
-    enabled: boolean
-    permission: Permission
-    protectedSkills: string[]
+export interface PruneSubagentConfig {
+    contextBudget: number
+    agentContextBudgets: Record<string, number>
+    nudge: {
+        enabled: boolean
+        thresholdRatio: number
+        minSavingsRatio: number
+        growthRatio: number
+        olderThan: number
+        tools: string[]
+    }
+}
+
+export interface ResolvedSubagentPruneConfig {
+    budget: number
     nudge: {
         enabled: boolean
         contextThreshold: number
@@ -45,6 +57,75 @@ export interface PruneConfig {
         growthTokens: number
         olderThan: number
         tools: string[]
+    }
+}
+
+export interface PruneConfig {
+    enabled: boolean
+    permission: Permission
+    protectedSkills: string[]
+    subagent?: PruneSubagentConfig
+    nudge: {
+        enabled: boolean
+        contextThreshold: number
+        minSavingsRatio: number
+        growthTokens: number
+        olderThan: number
+        tools: string[]
+    }
+}
+
+export const DEFAULT_SUBAGENT_PRUNE_CONFIG: PruneSubagentConfig = {
+    contextBudget: 300000,
+    agentContextBudgets: {},
+    nudge: {
+        enabled: true,
+        thresholdRatio: 0.9,
+        minSavingsRatio: 0.2,
+        growthRatio: 0.15,
+        olderThan: 2,
+        tools: ["*"],
+    },
+}
+
+/** Resolve the effective subagent context budget and nudge parameters for an agent. */
+export function resolveSubagentPruneConfig(
+    config: PluginConfig,
+    agentName?: string,
+): ResolvedSubagentPruneConfig {
+    const prune = config.prune
+    const sub = prune?.subagent
+    const agentBudgets = sub?.agentContextBudgets
+    const hasAgentBudget =
+        agentName !== undefined &&
+        agentBudgets !== undefined &&
+        Object.prototype.hasOwnProperty.call(agentBudgets, agentName)
+    const budget = hasAgentBudget
+        ? agentBudgets[agentName]!
+        : (sub?.contextBudget ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.contextBudget)
+
+    const nudgeCfg = sub?.nudge
+    const nudgeEnabled =
+        (nudgeCfg?.enabled ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.enabled) && budget > 0
+    const nudgeThresholdRatio =
+        nudgeCfg?.thresholdRatio ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.thresholdRatio
+    const nudgeMinSavingsRatio =
+        nudgeCfg?.minSavingsRatio ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.minSavingsRatio
+    const nudgeGrowthRatio =
+        nudgeCfg?.growthRatio ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.growthRatio
+    const nudgeOlderThan = nudgeCfg?.olderThan ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.olderThan
+    const nudgeTools = nudgeCfg?.tools ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.tools
+
+    return {
+        budget,
+        nudge: {
+            enabled: nudgeEnabled,
+            contextThreshold: budget > 0 ? Math.round(budget * nudgeThresholdRatio) : 0,
+            minSavingsRatio: nudgeMinSavingsRatio,
+            growthTokens: budget > 0 ? Math.round(budget * nudgeGrowthRatio) : 0,
+            olderThan: nudgeOlderThan,
+            tools: [...nudgeTools],
+        },
     }
 }
 
@@ -58,6 +139,7 @@ export interface PluginConfig {
     commands: Commands
     turnProtection: TurnProtection
     protectedFilePatterns: string[]
+    ignoreInstructionPatterns: string[]
 }
 
 const DEFAULT_PROTECTED_TOOLS = [
@@ -80,6 +162,16 @@ export const VALID_CONFIG_KEYS = new Set([
     "prune.enabled",
     "prune.permission",
     "prune.protectedSkills",
+    "prune.subagent",
+    "prune.subagent.contextBudget",
+    "prune.subagent.agentContextBudgets",
+    "prune.subagent.nudge",
+    "prune.subagent.nudge.enabled",
+    "prune.subagent.nudge.thresholdRatio",
+    "prune.subagent.nudge.minSavingsRatio",
+    "prune.subagent.nudge.growthRatio",
+    "prune.subagent.nudge.olderThan",
+    "prune.subagent.nudge.tools",
     "prune.nudge",
     "prune.nudge.enabled",
     "prune.nudge.contextThreshold",
@@ -91,6 +183,7 @@ export const VALID_CONFIG_KEYS = new Set([
     "delegatedCompress.enabled",
     "delegatedCompress.permission",
     "delegatedCompress.model",
+    "delegatedCompress.llmTopics",
     "delegatedCompress.showCompression",
     "delegatedCompress.summaryBudget",
     "delegatedCompress.concurrency",
@@ -111,9 +204,14 @@ export const VALID_CONFIG_KEYS = new Set([
     "turnProtection.enabled",
     "turnProtection.turns",
     "protectedFilePatterns",
+    "ignoreInstructionPatterns",
     "commands",
     "commands.enabled",
     "commands.protectedTools",
+])
+
+const DYNAMIC_RECORD_CONFIG_KEYS = new Set([
+    "prune.subagent.agentContextBudgets",
 ])
 
 function getConfigKeyPaths(obj: Record<string, any>, prefix = ""): string[] {
@@ -122,7 +220,12 @@ function getConfigKeyPaths(obj: Record<string, any>, prefix = ""): string[] {
         const fullKey = prefix ? `${prefix}.${key}` : key
         keys.push(fullKey)
 
-        if (obj[key] && typeof obj[key] === "object" && !Array.isArray(obj[key])) {
+        if (
+            !DYNAMIC_RECORD_CONFIG_KEYS.has(fullKey) &&
+            obj[key] &&
+            typeof obj[key] === "object" &&
+            !Array.isArray(obj[key])
+        ) {
             keys.push(...getConfigKeyPaths(obj[key], fullKey))
         }
     }
@@ -173,6 +276,130 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
                         ? "non-string entries"
                         : typeof p.protectedSkills,
                 })
+            if (p.subagent !== undefined) {
+                const sub = p.subagent
+                if (!sub || typeof sub !== "object" || Array.isArray(sub)) {
+                    errors.push({
+                        key: "prune.subagent",
+                        expected: "object",
+                        actual: Array.isArray(sub) ? "array" : String(sub),
+                    })
+                } else {
+                    if (
+                        sub.contextBudget !== undefined &&
+                        (typeof sub.contextBudget !== "number" ||
+                            !Number.isFinite(sub.contextBudget) ||
+                            sub.contextBudget < 0)
+                    ) {
+                        errors.push({
+                            key: "prune.subagent.contextBudget",
+                            expected: "non-negative number (>= 0, 0 = disabled)",
+                            actual: String(sub.contextBudget),
+                        })
+                    }
+                    if (sub.agentContextBudgets !== undefined) {
+                        if (
+                            !sub.agentContextBudgets ||
+                            typeof sub.agentContextBudgets !== "object" ||
+                            Array.isArray(sub.agentContextBudgets)
+                        ) {
+                            errors.push({
+                                key: "prune.subagent.agentContextBudgets",
+                                expected: "Record<string, number> (values >= 0, 0 = disabled)",
+                                actual: Array.isArray(sub.agentContextBudgets)
+                                    ? "array"
+                                    : String(sub.agentContextBudgets),
+                            })
+                        } else {
+                            for (const [agentName, budget] of Object.entries(
+                                sub.agentContextBudgets,
+                            )) {
+                                if (
+                                    typeof budget !== "number" ||
+                                    !Number.isFinite(budget) ||
+                                    budget < 0
+                                ) {
+                                    errors.push({
+                                        key: `prune.subagent.agentContextBudgets.${agentName}`,
+                                        expected: "non-negative number (>= 0, 0 = disabled)",
+                                        actual: String(budget),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    if (sub.nudge !== undefined) {
+                        if (
+                            !sub.nudge ||
+                            typeof sub.nudge !== "object" ||
+                            Array.isArray(sub.nudge)
+                        ) {
+                            errors.push({
+                                key: "prune.subagent.nudge",
+                                expected: "object",
+                                actual: Array.isArray(sub.nudge) ? "array" : String(sub.nudge),
+                            })
+                        } else {
+                            if (
+                                sub.nudge.enabled !== undefined &&
+                                typeof sub.nudge.enabled !== "boolean"
+                            ) {
+                                errors.push({
+                                    key: "prune.subagent.nudge.enabled",
+                                    expected: "boolean",
+                                    actual: typeof sub.nudge.enabled,
+                                })
+                            }
+                            for (const key of [
+                                "thresholdRatio",
+                                "minSavingsRatio",
+                                "growthRatio",
+                            ] as const) {
+                                const value = sub.nudge[key]
+                                if (
+                                    value !== undefined &&
+                                    (typeof value !== "number" ||
+                                        !Number.isFinite(value) ||
+                                        value < 0 ||
+                                        value > 1)
+                                ) {
+                                    errors.push({
+                                        key: `prune.subagent.nudge.${key}`,
+                                        expected: "finite number in [0, 1]",
+                                        actual: String(value),
+                                    })
+                                }
+                            }
+                            if (
+                                sub.nudge.olderThan !== undefined &&
+                                (typeof sub.nudge.olderThan !== "number" ||
+                                    !Number.isFinite(sub.nudge.olderThan) ||
+                                    !Number.isSafeInteger(sub.nudge.olderThan) ||
+                                    sub.nudge.olderThan < 0)
+                            ) {
+                                errors.push({
+                                    key: "prune.subagent.nudge.olderThan",
+                                    expected: "non-negative integer (>= 0)",
+                                    actual: String(sub.nudge.olderThan),
+                                })
+                            }
+                            if (
+                                sub.nudge.tools !== undefined &&
+                                (!Array.isArray(sub.nudge.tools) ||
+                                    !sub.nudge.tools.every((v: unknown) => typeof v === "string"))
+                            ) {
+                                errors.push({
+                                    key: "prune.subagent.nudge.tools",
+                                    expected: "string[]",
+                                    actual: Array.isArray(sub.nudge.tools)
+                                        ? "non-string entries"
+                                        : typeof sub.nudge.tools,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
             if (
                 p.nudge !== undefined &&
                 (!p.nudge || typeof p.nudge !== "object" || Array.isArray(p.nudge))
@@ -223,6 +450,7 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
         } else {
             for (const [key, value] of [
                 ["delegatedCompress.enabled", dc.enabled],
+                ["delegatedCompress.llmTopics", dc.llmTopics],
                 ["delegatedCompress.showCompression", dc.showCompression],
                 ["delegatedCompress.nudge.enabled", dc.nudge?.enabled],
             ] as const) {
@@ -354,6 +582,22 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
         }
     }
 
+    if (config.ignoreInstructionPatterns !== undefined) {
+        if (!Array.isArray(config.ignoreInstructionPatterns)) {
+            errors.push({
+                key: "ignoreInstructionPatterns",
+                expected: "string[]",
+                actual: typeof config.ignoreInstructionPatterns,
+            })
+        } else if (!config.ignoreInstructionPatterns.every((v: unknown) => typeof v === "string")) {
+            errors.push({
+                key: "ignoreInstructionPatterns",
+                expected: "string[]",
+                actual: "non-string entries",
+            })
+        }
+    }
+
     if (config.turnProtection) {
         if (
             config.turnProtection.enabled !== undefined &&
@@ -464,6 +708,14 @@ const defaultConfig: PluginConfig = {
         enabled: false,
         permission: "ask",
         protectedSkills: [],
+        subagent: {
+            contextBudget: DEFAULT_SUBAGENT_PRUNE_CONFIG.contextBudget,
+            agentContextBudgets: {},
+            nudge: {
+                ...DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge,
+                tools: [...DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.tools],
+            },
+        },
         nudge: {
             enabled: true,
             contextThreshold: 200000,
@@ -476,6 +728,7 @@ const defaultConfig: PluginConfig = {
     delegatedCompress: {
         enabled: false,
         permission: "ask",
+        llmTopics: true,
         showCompression: false,
         summaryBudget: 0,
         concurrency: 3,
@@ -502,6 +755,7 @@ const defaultConfig: PluginConfig = {
         turns: 4,
     },
     protectedFilePatterns: [],
+    ignoreInstructionPatterns: [],
 }
 
 const GLOBAL_CONFIG_DIR = process.env.XDG_CONFIG_HOME
@@ -619,12 +873,26 @@ function mergeCommands(
     }
 }
 
+function cloneSubagentConfig(sub?: PruneSubagentConfig): PruneSubagentConfig {
+    const base = sub ?? DEFAULT_SUBAGENT_PRUNE_CONFIG
+    return {
+        contextBudget: base.contextBudget,
+        agentContextBudgets: { ...(base.agentContextBudgets ?? {}) },
+        nudge: {
+            ...DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge,
+            ...(base.nudge ?? {}),
+            tools: [...(base.nudge?.tools ?? DEFAULT_SUBAGENT_PRUNE_CONFIG.nudge.tools)],
+        },
+    }
+}
+
 function deepCloneConfig(config: PluginConfig): PluginConfig {
     return {
         ...config,
         prune: {
             ...config.prune,
             protectedSkills: [...(config.prune.protectedSkills ?? [])],
+            subagent: cloneSubagentConfig(config.prune.subagent),
             nudge: { ...config.prune.nudge, tools: [...config.prune.nudge.tools] },
         },
         delegatedCompress: {
@@ -637,10 +905,30 @@ function deepCloneConfig(config: PluginConfig): PluginConfig {
         },
         turnProtection: { ...config.turnProtection },
         protectedFilePatterns: [...config.protectedFilePatterns],
+        ignoreInstructionPatterns: [...(config.ignoreInstructionPatterns ?? [])],
     }
 }
 
 function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConfig {
+    const baseSubagent = cloneSubagentConfig(config.prune.subagent)
+    const incomingSubagent = data.prune?.subagent
+    const mergedSubagent: PruneSubagentConfig = incomingSubagent
+        ? {
+              contextBudget: incomingSubagent.contextBudget ?? baseSubagent.contextBudget,
+              agentContextBudgets: {
+                  ...baseSubagent.agentContextBudgets,
+                  ...(incomingSubagent.agentContextBudgets ?? {}),
+              },
+              nudge: {
+                  ...baseSubagent.nudge,
+                  ...(incomingSubagent.nudge ?? {}),
+                  tools:
+                      incomingSubagent.nudge?.tools !== undefined
+                          ? [...incomingSubagent.nudge.tools]
+                          : [...baseSubagent.nudge.tools],
+              },
+          }
+        : baseSubagent
     return {
         prune: validateConfigTypes({ prune: data.prune }).length
             ? config.prune
@@ -651,6 +939,7 @@ function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConf
                       data.prune?.protectedSkills !== undefined
                           ? [...new Set(data.prune.protectedSkills)]
                           : config.prune.protectedSkills,
+                  subagent: mergedSubagent,
                   nudge: { ...config.prune.nudge, ...data.prune?.nudge },
               },
         delegatedCompress: validateConfigTypes({ delegatedCompress: data.delegatedCompress }).length
@@ -680,6 +969,11 @@ function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConf
         protectedFilePatterns: [
             ...new Set([...config.protectedFilePatterns, ...(data.protectedFilePatterns ?? [])]),
         ],
+        ignoreInstructionPatterns:
+            validateConfigTypes({ ignoreInstructionPatterns: data.ignoreInstructionPatterns })
+                .length === 0 && Array.isArray(data.ignoreInstructionPatterns)
+                ? [...(config.ignoreInstructionPatterns ?? []), ...data.ignoreInstructionPatterns]
+                : [...(config.ignoreInstructionPatterns ?? [])],
     }
 }
 

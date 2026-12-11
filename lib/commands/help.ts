@@ -22,13 +22,14 @@ const COMMANDS: [string, string][] = [
     ["/dcp context", "Show token usage breakdown for current session"],
     ["/dcp stats", "Show DCP pruning statistics"],
     [
-        "/dcp topics [--llm]",
-        "List high-level compressible topics and token counts (instant local default; --llm uses side model)",
+        "/dcp topics [--llm|--local]",
+        "List compressible topics; LLM clustering defaults on with a configured model, --local uses local topics",
     ],
+    ["/dcp opportunity [--local|--llm]", "Inspect current compression and pruning opportunities"],
     ["/dcp decompress <bN>", "Restore a compressed block (e.g. /dcp decompress b1)"],
     [
         "/dcp prune --older-than <n> [--top-N] [--tools …] [--reasoning] [--tool-arguments] [skip flags] [--dry-run]",
-        "Prune old tools; all ignores ordinary protections (top-5 + reasoning for all) while all preserves task inputs and outputs even with --tool-arguments. Omit all/--tools to respect ordinary protections. Arguments stay intact unless explicitly opted in; legacy question/error input scrubs are a separate default effect. Skip flags: --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs. Repeat desired argument/skip flags on apply; they do not restore earlier prunes. Answered [Peer message · ...] envelopes are indexed as peer_message (header preserved)",
+        "Prune old tools; all ignores ordinary protections (top-5 + reasoning for all) while all preserves task inputs and outputs even with --tool-arguments. Omit all/--tools to respect ordinary protections. Arguments stay intact unless explicitly opted in; legacy question/error input scrubs are a separate default effect. peer_start/peer_send --tool-arguments preserves routing fields while stubbing bulky message payloads as [pruned peer message: <N> chars]. write/edit preserve path/filePath while stubbing bulky file content. Skip flags: --skip-tool-outputs, --skip-subagents, --skip-subagents-inputs, --skip-subagents-outputs. Repeat desired argument/skip flags on apply; they do not restore earlier prunes. Answered [Peer message · ...] envelopes are indexed as peer_message (header preserved)",
     ],
     ["/dcp unprune [--all]", "Revert manual prune batches"],
     ["/dcp", "Show this help"],

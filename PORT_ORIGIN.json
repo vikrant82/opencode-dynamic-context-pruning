@@ -4,17 +4,18 @@
   "packageName": "@vikrant82/opencode-dcp",
   "targetOpenCodeVersion": "2.1.4",
   "pinnedSourceCommit": "74f8d4860f49c563909e6b039b0cc8b454ebce72",
-  "sourceSnapshot": "/Users/chauv/.local/share/opencode-v2-pilot/2.1.4/plugins/07-opencode-dcp-r2",
+  "sourceSnapshot": "opencode-v2-pilot/2.1.4/plugins/07-opencode-dcp-r2",
   "entrypoints": {
     "server": "./dist/server.js",
-    "tui": "./dist/tui.js"
+    "tui": "./dist/tui.js",
+    "gui": "./dist/gui-experimental.cjs"
   },
   "verbatimDirectories": [
     "lib",
-    "tests",
-    "config-and-prompts",
-    "dcp.schema.json",
-    "index.ts"
+    "test",
+    "config",
+    "skills",
+    "dcp.schema.json"
   ],
   "adaptedFiles": [
     "src/server.ts",

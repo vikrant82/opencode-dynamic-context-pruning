@@ -55,6 +55,57 @@ export const isIgnoredUserMessage = (message: WithParts): boolean => {
     return true
 }
 
+export function isSyntheticInjectedUserMessage(message: WithParts): boolean {
+    if (
+        !isMessageWithInfo(message) ||
+        message.info.role !== "user" ||
+        isIgnoredUserMessage(message)
+    ) {
+        return false
+    }
+
+    const parts = Array.isArray(message.parts) ? message.parts : []
+    const visibleParts = parts.filter((part) => !(part as any).ignored)
+    return (
+        visibleParts.length > 0 &&
+        visibleParts.every((part) => (part as any).synthetic === true)
+    )
+}
+
+export function resolveSessionAgent(
+    messages: WithParts[],
+    explicitAgent?: string,
+): string | undefined {
+    if (typeof explicitAgent === "string" && explicitAgent.trim()) return explicitAgent.trim()
+
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i]
+        if (!isMessageWithInfo(msg) || isIgnoredUserMessage(msg)) continue
+        const info = msg.info as any
+        if (typeof info.v2SessionAgent === "string" && info.v2SessionAgent.trim()) {
+            return info.v2SessionAgent.trim()
+        }
+        if (msg.info.role === "assistant" && info.summary === true) continue
+        if (msg.info.role === "assistant") {
+            const agent = typeof info.agent === "string" && info.agent.trim()
+                ? info.agent.trim()
+                : typeof info.mode === "string"
+                  ? info.mode.trim()
+                  : ""
+            if (agent) return agent
+        } else if (msg.info.role === "user") {
+            if (isSyntheticInjectedUserMessage(msg)) continue
+            const agent = (msg.info as any).agent
+            if (typeof agent === "string" && agent.trim()) return agent.trim()
+        }
+    }
+
+    const fallbackAgent = getLastUserMessage(messages)?.info.agent
+    return typeof fallbackAgent === "string" && fallbackAgent.trim()
+        ? fallbackAgent.trim()
+        : undefined
+}
+
 export const PEER_MESSAGE_TOOL_NAME = "peer_message"
 
 const PEER_MESSAGE_ENVELOPE_RE = /^\[(?:Peer message · pair |Dedicated pair )[^\n]*\]\n/
@@ -139,6 +190,7 @@ export function isAnsweredPeerMessage(
             if (
                 part.type === "tool" &&
                 part.tool !== "dcp_prune" &&
+                part.tool !== "dcp_opportunity" &&
                 (part.state?.status === "completed" || part.state?.status === "error")
             ) {
                 return true

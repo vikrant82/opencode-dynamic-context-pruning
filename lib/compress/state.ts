@@ -50,9 +50,17 @@ export function attachCompressionDuration(
     return updates
 }
 
-export function wrapCompressedSummary(blockId: number, summary: string): string {
-    const header = COMPRESSED_BLOCK_HEADER
-    const footer = formatMessageIdTag(formatBlockRef(blockId))
+export function wrapCompressedSummary(
+    blockId: number,
+    summary: string,
+    topic?: string,
+): string {
+    const ref = formatBlockRef(blockId)
+    const cleanTopic = topic?.replace(/\s+/g, " ").trim()
+    const header = cleanTopic
+        ? `${COMPRESSED_BLOCK_HEADER} (${ref} — ${cleanTopic})`
+        : `${COMPRESSED_BLOCK_HEADER} (${ref})`
+    const footer = formatMessageIdTag(ref)
     const body = summary.trim()
     if (body.length === 0) {
         return `${header}\n${footer}`

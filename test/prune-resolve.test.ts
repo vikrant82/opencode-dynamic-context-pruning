@@ -18,15 +18,16 @@ test("age boundary: age == N eligible, N-1 not", () => {
     )
 })
 
-test("status filter: completed and error in; running and pending out (even explicit)", () => {
+test("status filter: completed and non-breadcrumb error in; failed breadcrumb, running, and pending out (even explicit)", () => {
     const state = buildState(200)
-    addTool(state, "call_ok", "bash", { turn: 10, status: "completed" })
-    addTool(state, "call_err", "bash", { turn: 10, status: "error" })
-    addTool(state, "call_run", "bash", { turn: 10, status: "running" })
-    addTool(state, "call_pen", "bash", { turn: 10, status: "pending" })
+    addTool(state, "call_ok", "webfetch", { turn: 10, status: "completed" })
+    addTool(state, "call_err", "webfetch", { turn: 10, status: "error" })
+    addTool(state, "call_err_bc", "bash", { turn: 10, status: "error" })
+    addTool(state, "call_run", "webfetch", { turn: 10, status: "running" })
+    addTool(state, "call_pen", "webfetch", { turn: 10, status: "pending" })
     const res = resolvePruneCandidates(state, buildPruneConfig(), noMessages, {
         olderThan: 100,
-        toolGlobs: ["bash"],
+        toolGlobs: ["webfetch", "bash"],
     })
     assert.deepEqual(res.candidates.map((c) => c.id).sort(), ["call_err", "call_ok"])
 })
@@ -99,7 +100,7 @@ test("already-pruned tools are skipped and reported", () => {
 
 test("argument upgrades remain subject to existing protections unless explicitly selected", () => {
     const state = buildState(200)
-    addTool(state, "base", "bash", { turn: 10 })
+    addTool(state, "base", "webfetch", { turn: 10 })
     addTool(state, "protected", "edit", { turn: 10 })
     state.prune.tools.set("base", 100)
     state.prune.tools.set("protected", 100)
@@ -251,14 +252,14 @@ test("partial task exclusions keep only real remaining components eligible", () 
 
 test("skip flags preserve default protections while explicit globs still select identities", () => {
     const state = buildState(10)
-    addTool(state, "protected", "skill", { turn: 1 })
+    addTool(state, "protected", "webfetch", { turn: 1 })
     addTool(state, "task", "task", { turn: 1 })
     const messages = [
-        toolMessage("protected", "skill", "answer"),
+        toolMessage("protected", "webfetch", "answer"),
         toolMessage("task", "task", "finding"),
     ]
-    ;(messages[0].parts[0] as any).state.input = { name: "brief" }
-    const config = buildPruneConfig({ protectedTools: ["skill"] })
+    ;(messages[0].parts[0] as any).state.input = { url: "https://example.com" }
+    const config = buildPruneConfig({ protectedTools: ["webfetch"] })
     const ordinary = resolvePruneCandidates(state, config, messages, {
         olderThan: 1,
         toolArguments: true,
@@ -269,7 +270,7 @@ test("skip flags preserve default protections while explicit globs still select 
     const explicit = resolvePruneCandidates(state, config, messages, {
         olderThan: 1,
         toolArguments: true,
-        toolGlobs: ["skill"],
+        toolGlobs: ["webfetch"],
         skipToolOutputs: true,
     })
     assert.deepEqual(

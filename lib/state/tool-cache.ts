@@ -137,7 +137,7 @@ export function syncToolCache(
 
                 state.toolParameters.set(part.callID, {
                     tool: part.tool,
-                    parameters: part.state?.input ?? {},
+                    parameters: structuredClone(part.state?.input ?? {}),
                     status: part.state.status as ToolStatus | undefined,
                     error: part.state.status === "error" ? part.state.error : undefined,
                     turn: turnCounter,
