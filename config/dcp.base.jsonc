@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/vikrant82/opencode-dynamic-context-pruning/v2/dcp.schema.json",
 
-  // Cache-aware DCP (OpenCode 2.1.4 v2-only): nothing mutates the outbound prompt
+  // Cache-aware DCP (OpenCode v2): nothing mutates the outbound prompt
   // automatically. Cleanup is deliberate via dcp_opportunity / dcp_prune / dcp_compress
   // (prompted by tool-result reminders) or /dcp commands.
   "enabled": true,

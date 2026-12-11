@@ -1,6 +1,6 @@
-# `@vikrant82/opencode-dcp` — OpenCode 2.1.4 v2-Only Plugin Provenance
+# `@vikrant82/opencode-dcp` — OpenCode v2 Plugin Provenance
 
-v2-only context management plugin (`v4.0.0`) targeting `@opencode/plugin@2.1.4` and `@opencode/client@2.1.4`.
+v2-only context management plugin (`v4.0.0`) for **OpenCode v2** (built and typechecked against `@opencode/plugin@2.1.4` and `@opencode/client@2.1.4`).
 
 ## Architecture Overview
 
