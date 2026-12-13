@@ -164,7 +164,12 @@ test("global output skip allows independently selected reasoning without tool ch
     assert.equal(ctx.state.prune.tools.size, 0)
     assert.equal(ctx.state.prune.toolArguments.size, 0)
     assert.deepEqual(ctx.state.prune.batches, [])
-    assert.deepEqual(ctx.state.stats, before)
+    const reasoningTokens = ctx.state.prune.reasoning.get("r_old") ?? 0
+    assert.ok(reasoningTokens > 0)
+    assert.deepEqual(ctx.state.stats, {
+        ...before,
+        totalPruneTokens: before.totalPruneTokens + reasoningTokens,
+    })
 })
 
 for (const selector of [["--indexes", "1,2"], ["--top-2"]]) {

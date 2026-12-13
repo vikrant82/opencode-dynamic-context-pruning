@@ -143,6 +143,7 @@ export function applyCompressionState(
         effectiveToolIds: [...effectiveToolIds],
         createdAt,
         summary,
+        ...(input.artifacts ? { artifacts: input.artifacts } : {}),
     }
 
     messagesState.blocksById.set(blockId, block)

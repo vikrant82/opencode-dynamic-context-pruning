@@ -3,7 +3,12 @@ import type { Logger } from "../logger"
 import { applyPendingCompressionDurations } from "../compress/timing"
 import { loadSessionState, saveSessionState } from "./persistence"
 import {
-    isSubAgentSession,
+    inheritForkSessionState,
+    parseSessionForkMetadata,
+    type SessionForkMetadata,
+} from "./fork"
+import { syncCompressionBlocks } from "../messages/sync"
+import {
     findLastCompactionTimestamp,
     countTurns,
     resetOnCompaction,
@@ -165,6 +170,22 @@ export function resetSessionState(state: SessionState): void {
     state.rawToolSchemaGroups = undefined
 }
 
+async function fetchSessionMeta(
+    client: any,
+    sessionId: string,
+): Promise<{ isSubAgent: boolean; fork: SessionForkMetadata | null }> {
+    try {
+        const result = await client.session.get({ path: { id: sessionId } })
+        const data = result?.data
+        return {
+            isSubAgent: !!data?.parentID,
+            fork: parseSessionForkMetadata(data?.fork),
+        }
+    } catch {
+        return { isSubAgent: false, fork: null }
+    }
+}
+
 export async function ensureSessionInitialized(
     client: any,
     state: SessionState,
@@ -185,14 +206,28 @@ export async function ensureSessionInitialized(
     state.inFlightCompress = inFlightCompress
     state.sessionId = sessionId
 
-    const isSubAgent = await isSubAgentSession(client, sessionId)
-    state.isSubAgent = isSubAgent
-    // logger.info("isSubAgent = " + isSubAgent)
+    const sessionMeta = await fetchSessionMeta(client, sessionId)
+    state.isSubAgent = sessionMeta.isSubAgent
+    // logger.info("isSubAgent = " + sessionMeta.isSubAgent)
 
     state.lastCompaction = findLastCompactionTimestamp(messages)
     state.currentTurn = countTurns(state, messages)
 
-    const persisted = await loadSessionState(sessionId, logger)
+    let persisted = await loadSessionState(sessionId, logger)
+    let inheritedSyncMessages: WithParts[] | null = null
+    if (persisted === null && sessionMeta.fork) {
+        const inherited = await inheritForkSessionState(
+            client,
+            sessionId,
+            sessionMeta.fork,
+            messages,
+            logger,
+        )
+        if (inherited) {
+            persisted = inherited.persisted
+            inheritedSyncMessages = inherited.syncMessages
+        }
+    }
     if (persisted === null) {
         return
     }
@@ -304,6 +339,20 @@ export async function ensureSessionInitialized(
                     ...(tools !== undefined ? { tools } : {}),
                 }
             })
+    }
+
+    if (inheritedSyncMessages !== null) {
+        syncCompressionBlocks(state, logger, inheritedSyncMessages)
+        logger.info("Inherited DCP state from forked parent session", {
+            sessionId,
+            parentSessionId: sessionMeta.fork?.sessionID,
+            tools: state.prune.tools.size,
+            toolArguments: state.prune.toolArguments.size,
+            reasoning: state.prune.reasoning.size,
+            activeBlocks: state.prune.messages.activeBlockIds.size,
+        })
+        await saveSessionState(state, logger)
+        return
     }
 
     const applied = applyPendingCompressionDurations(state)

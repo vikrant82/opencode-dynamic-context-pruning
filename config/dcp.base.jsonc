@@ -11,8 +11,7 @@
   "pruneNotificationType": "toast",
 
   "commands": {
-    "enabled": true,
-    "protectedTools": []
+    "enabled": true
   },
 
   "turnProtection": {

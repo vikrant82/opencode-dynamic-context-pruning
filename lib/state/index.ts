@@ -1,4 +1,5 @@
 export * from "./persistence"
+export * from "./fork"
 export * from "./types"
 export * from "./state"
 export * from "./tool-cache"

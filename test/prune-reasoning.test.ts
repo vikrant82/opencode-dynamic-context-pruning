@@ -201,7 +201,15 @@ test("reasoning-only commit is persisted and fresh outbound copies lose only sel
     }
     await handlePruneCommand(ctx)
     assert.equal(state.prune.reasoning.get("r1"), 27)
+    assert.equal(state.stats.totalPruneTokens, 27)
+    assert.equal(state.stats.pruneTokenCounter, 0)
     assert.ok(sent.join("\n").includes("Pruned 1 reasoning part(s)"))
+
+    const { analyzeContextTokens } = await import("../lib/commands/context")
+    const breakdown = analyzeContextTokens(state, messages, { workingDirectory: "/tmp" })
+    assert.equal(breakdown.prunedReasoningCount, 1)
+    assert.equal(breakdown.prunedReasoningTokens, 27)
+    assert.equal(breakdown.prunedTokens, 27)
 
     const fresh = messages.map((msg) => ({ ...msg, parts: msg.parts.map((part) => ({ ...part })) }))
     const text = fresh[0].parts[2]

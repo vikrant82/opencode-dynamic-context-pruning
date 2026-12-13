@@ -1,4 +1,9 @@
 import type {
+    ArtifactCommandOutcome,
+    ArtifactFileOp,
+    ArtifactModifiedFile,
+    ArtifactPinnedConstraint,
+    BlockArtifacts,
     CompressionBlock,
     PruneMessagesState,
     PrunedMessageEntry,
@@ -114,6 +119,152 @@ export function createPruneMessagesState(): PruneMessagesState {
     }
 }
 
+const VALID_ARTIFACT_FILE_OPS: ReadonlySet<ArtifactFileOp> = new Set([
+    "write",
+    "edit",
+    "patch",
+    "delete",
+    "move",
+])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isNonEmptyString(value: unknown): value is string {
+    return typeof value === "string" && value.trim().length > 0
+}
+
+/**
+ * Validate and deep-clone persisted `BlockArtifacts` fail-closed.
+ * Returns `undefined` if `raw` is absent, empty across all five arrays, or
+ * contains any malformed field or item, without throwing or invalidating the
+ * parent `CompressionBlock`. Synchronous and side-effect-free.
+ */
+export function sanitizeBlockArtifacts(raw: unknown): BlockArtifacts | undefined {
+    if (!isPlainObject(raw)) {
+        return undefined
+    }
+
+    const { modifiedFiles, inspectedFiles, symbols, commands, constraints } = raw
+    if (
+        !Array.isArray(modifiedFiles) ||
+        !Array.isArray(inspectedFiles) ||
+        !Array.isArray(symbols) ||
+        !Array.isArray(commands) ||
+        !Array.isArray(constraints)
+    ) {
+        return undefined
+    }
+
+    const cleanModified: ArtifactModifiedFile[] = []
+    for (const item of modifiedFiles) {
+        if (!isPlainObject(item)) return undefined
+        if (!isNonEmptyString(item.path)) return undefined
+        if (
+            typeof item.count !== "number" ||
+            !Number.isInteger(item.count) ||
+            item.count <= 0
+        ) {
+            return undefined
+        }
+        if (!Array.isArray(item.ops) || item.ops.length === 0) return undefined
+        const ops: ArtifactFileOp[] = []
+        for (const op of item.ops) {
+            if (typeof op !== "string" || !VALID_ARTIFACT_FILE_OPS.has(op as ArtifactFileOp)) {
+                return undefined
+            }
+            if (!ops.includes(op as ArtifactFileOp)) {
+                ops.push(op as ArtifactFileOp)
+            }
+        }
+        cleanModified.push({
+            path: item.path,
+            ops,
+            count: item.count,
+        })
+    }
+
+    const cleanInspected: string[] = []
+    for (const item of inspectedFiles) {
+        if (!isNonEmptyString(item)) return undefined
+        cleanInspected.push(item)
+    }
+
+    const cleanSymbols: string[] = []
+    for (const item of symbols) {
+        if (!isNonEmptyString(item)) return undefined
+        cleanSymbols.push(item)
+    }
+
+    const cleanCommands: ArtifactCommandOutcome[] = []
+    for (const item of commands) {
+        if (!isPlainObject(item)) return undefined
+        if (!isNonEmptyString(item.command)) return undefined
+        if (item.lastStatus !== "ok" && item.lastStatus !== "error") return undefined
+        if (item.summaryLine !== undefined && typeof item.summaryLine !== "string") {
+            return undefined
+        }
+        if (
+            typeof item.failCount !== "number" ||
+            !Number.isInteger(item.failCount) ||
+            item.failCount < 0
+        ) {
+            return undefined
+        }
+        if (
+            typeof item.runCount !== "number" ||
+            !Number.isInteger(item.runCount) ||
+            item.runCount <= 0
+        ) {
+            return undefined
+        }
+        if (item.failCount > item.runCount) {
+            return undefined
+        }
+        cleanCommands.push({
+            command: item.command,
+            lastStatus: item.lastStatus,
+            ...(item.summaryLine !== undefined ? { summaryLine: item.summaryLine } : {}),
+            failCount: item.failCount,
+            runCount: item.runCount,
+        })
+    }
+
+    const cleanConstraints: ArtifactPinnedConstraint[] = []
+    for (const item of constraints) {
+        if (!isPlainObject(item)) return undefined
+        if (!isNonEmptyString(item.messageRef)) return undefined
+        if (item.messageId !== undefined && !isNonEmptyString(item.messageId)) {
+            return undefined
+        }
+        if (!isNonEmptyString(item.text)) return undefined
+        cleanConstraints.push({
+            messageRef: item.messageRef,
+            ...(item.messageId !== undefined ? { messageId: item.messageId } : {}),
+            text: item.text,
+        })
+    }
+
+    if (
+        cleanModified.length === 0 &&
+        cleanInspected.length === 0 &&
+        cleanSymbols.length === 0 &&
+        cleanCommands.length === 0 &&
+        cleanConstraints.length === 0
+    ) {
+        return undefined
+    }
+
+    return {
+        modifiedFiles: cleanModified,
+        inspectedFiles: cleanInspected,
+        symbols: cleanSymbols,
+        commands: cleanCommands,
+        constraints: cleanConstraints,
+    }
+}
+
 export function loadPruneMessagesState(
     persisted?: PersistedPruneMessagesState,
 ): PruneMessagesState {
@@ -185,6 +336,8 @@ export function loadPruneMessagesState(
                     ? [...new Set(value.filter((item): item is string => typeof item === "string"))]
                     : []
 
+            const artifacts = sanitizeBlockArtifacts((block as any).artifacts)
+
             state.blocksById.set(blockId, {
                 blockId,
                 runId:
@@ -242,6 +395,7 @@ export function loadPruneMessagesState(
                         ? block.deactivatedByBlockId
                         : undefined,
                 summary: typeof block.summary === "string" ? block.summary : "",
+                ...(artifacts ? { artifacts } : {}),
             })
         }
     }

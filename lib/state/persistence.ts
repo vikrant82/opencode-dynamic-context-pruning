@@ -6,6 +6,7 @@
  * may discard component metadata on save; downgrades do not preserve argument marks.
  */
 
+import { randomUUID } from "node:crypto"
 import * as fs from "fs/promises"
 import { existsSync } from "fs"
 import { homedir } from "os"
@@ -64,39 +65,71 @@ export interface PersistedSessionState {
     lastUpdated: string
 }
 
-const STORAGE_DIR = join(
-    process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
-    "opencode",
-    "storage",
-    "plugin",
-    "dcp",
-)
+/**
+ * Resolves `<XDG_DATA_HOME || ~/.local/share>/opencode/storage/plugin/dcp`
+ * dynamically on each call so runtime or per-test `XDG_DATA_HOME` overrides
+ * are always honored.
+ */
+function getStorageDir(): string {
+    return join(
+        process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
+        "opencode",
+        "storage",
+        "plugin",
+        "dcp",
+    )
+}
 
-async function ensureStorageDir(): Promise<void> {
-    if (!existsSync(STORAGE_DIR)) {
-        await fs.mkdir(STORAGE_DIR, { recursive: true })
+async function ensureStorageDir(storageDir: string = getStorageDir()): Promise<void> {
+    if (!existsSync(storageDir)) {
+        await fs.mkdir(storageDir, { recursive: true })
     }
 }
 
 function getSessionFilePath(sessionId: string): string {
-    return join(STORAGE_DIR, `${sessionId}.json`)
+    return join(getStorageDir(), `${sessionId}.json`)
 }
+
+const pendingWritesByFile = new Map<string, Promise<void>>()
 
 async function writePersistedSessionState(
     sessionId: string,
     state: PersistedSessionState,
     logger: Logger,
 ): Promise<void> {
-    await ensureStorageDir()
-
-    const filePath = getSessionFilePath(sessionId)
+    const storageDir = getStorageDir()
+    const filePath = join(storageDir, `${sessionId}.json`)
     const content = JSON.stringify(state, null, 2)
-    await fs.writeFile(filePath, content, "utf-8")
+    const previous = pendingWritesByFile.get(filePath) ?? Promise.resolve()
 
-    logger.info("Saved session state to disk", {
-        sessionId,
-        totalTokensSaved: state.stats.totalPruneTokens,
-    })
+    const current = previous
+        .catch(() => {})
+        .then(async () => {
+            await ensureStorageDir(storageDir)
+            const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+            try {
+                await fs.writeFile(tempPath, content, "utf-8")
+                await fs.rename(tempPath, filePath)
+            } catch (error) {
+                await fs.unlink(tempPath).catch(() => {})
+                throw error
+            }
+
+            logger.info("Saved session state to disk", {
+                sessionId,
+                totalTokensSaved: state.stats.totalPruneTokens,
+            })
+        })
+
+    const tracked = current
+        .catch(() => {})
+        .finally(() => {
+            if (pendingWritesByFile.get(filePath) === tracked) {
+                pendingWritesByFile.delete(filePath)
+            }
+        })
+    pendingWritesByFile.set(filePath, tracked)
+    await current
 }
 
 export async function saveSessionState(
@@ -166,6 +199,10 @@ export async function loadSessionState(
 ): Promise<PersistedSessionState | null> {
     try {
         const filePath = getSessionFilePath(sessionId)
+        const pending = pendingWritesByFile.get(filePath)
+        if (pending) {
+            await pending.catch(() => {})
+        }
 
         if (!existsSync(filePath)) {
             return null
@@ -360,16 +397,17 @@ export async function loadAllSessionStats(logger: Logger): Promise<AggregatedSta
     }
 
     try {
-        if (!existsSync(STORAGE_DIR)) {
+        const storageDir = getStorageDir()
+        if (!existsSync(storageDir)) {
             return result
         }
 
-        const files = await fs.readdir(STORAGE_DIR)
+        const files = await fs.readdir(storageDir)
         const jsonFiles = files.filter((f) => f.endsWith(".json"))
 
         for (const file of jsonFiles) {
             try {
-                const filePath = join(STORAGE_DIR, file)
+                const filePath = join(storageDir, file)
                 const content = await fs.readFile(filePath, "utf-8")
                 const state = JSON.parse(content) as PersistedSessionState
 

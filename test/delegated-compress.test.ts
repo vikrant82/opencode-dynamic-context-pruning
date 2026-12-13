@@ -11,6 +11,7 @@ import {
 import { appendPruneNudge, createAgentPruneTool } from "../lib/agent-prune"
 import { applyCompressionState } from "../lib/compress/state"
 import { prune } from "../lib/messages/prune"
+import { appendReminderToToolPart } from "../lib/messages/utils"
 import {
     SessionStateStore,
     checkSession,
@@ -1061,15 +1062,16 @@ test("aborting parallel chunk calls leaves no block or merge and cleans up side 
     )
 })
 
-test("summarization retains tool output past 2000 characters up to the 3200-character cap", async () => {
+test("summarization retains head (<1400) and tail (last 1800) of tool output within the 3200-character cap", async () => {
     const f = buildDelegatedFixture()
     ;(f.messages[1]!.parts[1] as any).state.output =
-        `${"x".repeat(2200)}DETAIL_WITHIN_CAP${"x".repeat(1000)}DETAIL_AFTER_CAP`
+        `HEAD_MARKER_${"h".repeat(1300)}${"m".repeat(600)}MIDDLE_OMITTED${"m".repeat(600)}${"t".repeat(1700)}_TAIL_VERDICT`
     await f.tool.execute({ args: '--older-than 4 --keep "details"' }, f.toolCtx)
     const prompt = f.sidePrompts[0]!.text
-    assert.match(prompt, /DETAIL_WITHIN_CAP/)
-    assert.doesNotMatch(prompt, /DETAIL_AFTER_CAP/)
-    assert.match(prompt, /\[truncated \d+ chars\]/)
+    assert.match(prompt, /HEAD_MARKER_/)
+    assert.doesNotMatch(prompt, /MIDDLE_OMITTED/)
+    assert.match(prompt, /_TAIL_VERDICT/)
+    assert.match(prompt, /\.\.\. \[truncated \d+ chars\] \.\.\./)
 })
 
 test("parallel side calls respect concurrency cap, clean up ephemeral sessions, and support /dcp decompress", async () => {
@@ -3145,4 +3147,559 @@ test("side summarization and merge prompts enforce character-for-character verba
         "- Copy file paths, directory names, session/call/commit IDs, hashes, and random path segments character-for-character from the source; never retype from memory, abbreviate, or transpose characters."
     assert.ok(chunkPrompt.includes(verbatimRule))
     assert.ok(mergePrompt.includes(verbatimRule))
+})
+
+test("dcp_compress strips injected <dcp-runtime-reminder> from uncompressed tail tool outputs on commit but not on dry-run or failure", async () => {
+    const f = buildDelegatedFixture()
+    const tailToolPart = f.messages
+        .flatMap((m) => m.parts as any[])
+        .reverse()
+        .find((p) => p?.type === "tool" && p.state?.status === "completed")
+    assert.ok(tailToolPart, "fixture must contain a completed tail tool part")
+
+    const originalStdout = String(tailToolPart.state.output)
+    const reminderText = [
+        `<dcp-runtime-reminder session="${f.id}">`,
+        `DCP context opportunity (prompt: 270000 tokens; session: ${f.id}):`,
+        "Rows 1-2 stale.",
+        "Autonomous execution is allowed for this turn.",
+        "</dcp-runtime-reminder>",
+    ].join("\n")
+    assert.equal(appendReminderToToolPart(tailToolPart, reminderText), true)
+    assert.ok(tailToolPart.state.output.includes("<dcp-runtime-reminder"))
+
+    // 1. --dry-run must NOT strip the reminder
+    await f.tool.execute({ args: '--older-than 3 --keep "preserve auth" --dry-run' }, f.toolCtx)
+    const state = f.stateStore.get(f.id)!
+    assert.equal(state.prune.strippedReminderCallIds.has(tailToolPart.callID), false)
+
+    // 2. Failed summarization (0 committed) must NOT strip the reminder
+    f.setSideHandler(async () => {
+        throw new Error("side model timeout")
+    })
+    await f.tool.execute({ args: '--older-than 3 --keep "preserve auth"' }, f.toolCtx)
+    assert.equal(state.prune.strippedReminderCallIds.has(tailToolPart.callID), false)
+
+    // 3. Successful commit marks the reminder callID and outbound prune strips only the reminder
+    f.setSideHandler(async () => "Concise compressed summary for earlier auth work.")
+    await f.tool.execute({ args: '--older-than 3 --keep "preserve auth"' }, f.toolCtx)
+    assert.equal(state.prune.strippedReminderCallIds.has(tailToolPart.callID), true)
+
+    const outbound = structuredClone(f.messages)
+    prune(state, f.logger, f.config, outbound)
+    const outboundTail = outbound
+        .flatMap((m) => m.parts as any[])
+        .find((p) => p?.type === "tool" && p.callID === tailToolPart.callID)
+    assert.ok(outboundTail, "tail tool call must remain uncompressed in outbound history")
+    assert.equal(outboundTail.state.output, originalStdout)
+})
+
+test("partial failure preserves delegatedCompressListing so timed-out rows can be retried directly without re-running topics", async () => {
+    const f = buildDelegatedFixture()
+    await f.tool.execute({ args: "topics" }, f.toolCtx)
+    const state = f.stateStore.get(f.id)!
+    assert.ok(state.delegatedCompressListing, "topics should populate delegatedCompressListing")
+
+    // Row 1 times out while row 3 commits
+    f.setSideHandler(async ({ callIndex }) => {
+        if (callIndex === 0) {
+            throw new Error("MAI Code 2 request timed out")
+        }
+        return "Summary for row 3"
+    })
+    const partialOut = await f.tool.execute(
+        { args: '--rows 1,3 --keep "preserve auth and db"' },
+        f.toolCtx,
+    )
+    assert.match(partialOut, /row #3 → b1/)
+    assert.match(partialOut, /row #1 → failed \(MAI Code 2 request timed out\)/)
+    assert.match(partialOut, /Saved topics listing was preserved/)
+    assert.ok(state.delegatedCompressListing, "listing must remain active after partial failure")
+
+    // Re-selecting already-committed row #3 must fail closed
+    await assert.rejects(
+        () => f.tool.execute({ args: '--rows 3 --keep "retry committed row"' }, f.toolCtx),
+        /Topics listing is stale \(messages were compacted or compressed\)/,
+    )
+
+    // Retrying timed-out row #1 succeeds immediately without calling topics again
+    f.setSideHandler(async () => "Summary for row 1 on retry")
+    const retryOut = await f.tool.execute(
+        { args: '--rows 1 --keep "preserve auth"' },
+        f.toolCtx,
+    )
+    assert.match(retryOut, /row #1 → b2/)
+    assert.match(retryOut, /1 compressed\)/)
+    assert.equal(
+        state.delegatedCompressListing,
+        undefined,
+        "listing clears once a compress call finishes with zero failures",
+    )
+})
+
+test("dcp_compress preserves multi-file patch headers past 600 chars, tail test verdicts past 3200 chars, verified [mNNNN] constraints, and bakes canonical Artifact Trail once", async () => {
+    const f = buildDelegatedFixture()
+    ;(f.messages[0]!.parts[0] as any).text =
+        "Keep backward compatibility with v1 JSON files and investigate auth token skew."
+    const largePatchBody = [
+        "*** Begin Patch",
+        "*** Update File: /repo/src/auth.ts",
+        "@@ -1,3 +1,3 @@",
+        `-${"old_line_".repeat(90)}`,
+        `+${"new_line_".repeat(90)}`,
+        "*** Add File: ./src/jwt.ts",
+        "+export const verifyClockSkew = true",
+        "*** End Patch",
+    ].join("\n")
+    ;(f.messages[1]!.parts as any[]) = [
+        { type: "step-start" },
+        {
+            type: "tool",
+            id: "part_patch_1",
+            callID: "call_patch_1",
+            tool: "apply_patch",
+            state: {
+                status: "completed",
+                input: { patchText: largePatchBody },
+                output: "Applied patch cleanly",
+                time: { start: 11, end: 12 },
+            },
+        },
+        {
+            type: "tool",
+            id: "part_bash_1",
+            callID: "call_bash_1",
+            tool: "bash",
+            state: {
+                status: "completed",
+                input: { command: "npm test" },
+                output: `${"compile noise line\n".repeat(220)}619 passed, 0 failed\n`,
+                time: { start: 13, end: 14 },
+            },
+        },
+        {
+            type: "text",
+            id: "part_text_1",
+            text: "Patched auth clock skew and added jwt helper.",
+        },
+    ]
+
+    f.setSideHandler(async () =>
+        [
+            "## Auth Clock Skew Fix",
+            "- Updated JWT verification tolerance and added helper.",
+            "",
+            "### Pinned Human Constraints",
+            '- [m0001] "Keep backward compatibility with v1 JSON files"',
+            '- [m0001] "Never use TypeScript anywhere"',
+            "",
+            "### Artifact Trail",
+            "- Modified: `hallucinated/file.ts` (edit x9)",
+        ].join("\n"),
+    )
+
+    await f.tool.execute(
+        { args: '--older-than 4 --keep "auth clock skew fix"' },
+        { ...f.toolCtx, worktree: "/repo", directory: "/repo" },
+    )
+
+    const sidePrompt = f.sidePrompts[0]!.text
+    assert.match(sidePrompt, /\[patch files: \/repo\/src\/auth\.ts, \.\/src\/jwt\.ts\]/)
+    assert.match(sidePrompt, /619 passed, 0 failed/)
+    assert.match(sidePrompt, /VERIFIED ARTIFACTS IN THIS RANGE/)
+    assert.match(sidePrompt, /src\/auth\.ts \(edit x1\), src\/jwt\.ts \(write x1\)/)
+    assert.match(sidePrompt, /### Pinned Human Constraints/)
+
+    const state = f.stateStore.get(f.id)!
+    const b1 = state.prune.messages.blocksById.get(1)!
+    assert.ok(b1)
+    assert.equal(b1.summaryTokens, countTokens(b1.summary))
+    assert.equal(b1.summary.match(/### Pinned Human Constraints/g)?.length, 1)
+    assert.equal(b1.summary.match(/### Artifact Trail/g)?.length, 1)
+    assert.match(b1.summary, /- \[m0001\] "Keep backward compatibility with v1 JSON files"/)
+    assert.doesNotMatch(b1.summary, /Never use TypeScript/)
+    assert.doesNotMatch(b1.summary, /hallucinated\/file\.ts/)
+    assert.match(b1.summary, /`src\/auth\.ts` \(edit x1\), `src\/jwt\.ts` \(write x1\)/)
+    assert.match(b1.summary, /`npm test` — ok \(619 passed, 0 failed\)/)
+
+    assert.deepEqual(b1.artifacts, {
+        modifiedFiles: [
+            { path: "src/auth.ts", ops: ["edit"], count: 1 },
+            { path: "src/jwt.ts", ops: ["write"], count: 1 },
+        ],
+        inspectedFiles: [],
+        symbols: [],
+        commands: [
+            {
+                command: "npm test",
+                lastStatus: "ok",
+                summaryLine: "619 passed, 0 failed",
+                failCount: 0,
+                runCount: 1,
+            },
+        ],
+        constraints: [
+            {
+                messageRef: "m0001",
+                messageId: "u_1",
+                text: "Keep backward compatibility with v1 JSON files",
+            },
+        ],
+    })
+})
+
+test("dcp_compress --blocks merges typed BlockArtifacts losslessly, handles mixed legacy + typed blocks, strips typed footers before side prompt, and honors conservative --drop", async () => {
+    const f = buildDelegatedFixture()
+    const state = (await checkSession(f.client, f.stateStore, f.logger, f.messages))!
+
+    // b1: legacy block without artifacts (its body must NOT be stripped before side prompt)
+    applyCompressionState(
+        state,
+        {
+            topic: "Legacy Auth",
+            startId: "m0001",
+            endId: "m0002",
+            mode: "range",
+            runId: 1,
+            compressMessageId: "a_5",
+            summaryTokens: 60,
+        },
+        {
+            startReference: { kind: "message", rawIndex: 0, messageId: "u_1" },
+            endReference: { kind: "message", rawIndex: 1, messageId: "a_1" },
+            messageIds: ["u_1", "a_1"],
+            messageTokenById: new Map([
+                ["u_1", 100],
+                ["a_1", 400],
+            ]),
+            toolIds: ["call_1"],
+            requiredBlockIds: [],
+        },
+        "u_1",
+        1,
+        [
+            "[Compressed conversation section] (b1 — Legacy Auth)",
+            "Legacy narrative prose.",
+            "",
+            "### Artifact Trail",
+            "- Legacy hand-written note must stay untouched",
+            "",
+            "<dcp-message-id>b1</dcp-message-id>",
+        ].join("\n"),
+        [],
+    )
+
+    // b2: typed block inspecting src/billing.ts with failing npm test + 2 constraints
+    applyCompressionState(
+        state,
+        {
+            topic: "Billing Recon",
+            startId: "m0003",
+            endId: "m0004",
+            mode: "range",
+            runId: 2,
+            compressMessageId: "a_5",
+            summaryTokens: 90,
+            artifacts: {
+                modifiedFiles: [],
+                inspectedFiles: ["src/billing.ts"],
+                symbols: ["retryWebhook"],
+                commands: [
+                    {
+                        command: "npm test",
+                        lastStatus: "error",
+                        summaryLine: "1 failed",
+                        failCount: 1,
+                        runCount: 1,
+                    },
+                ],
+                constraints: [
+                    {
+                        messageRef: "m0001",
+                        messageId: "u_1",
+                        text: "Keep backward compatibility with v1 JSON",
+                    },
+                    {
+                        messageRef: "m0003",
+                        messageId: "u_2",
+                        text: "Preserve prompt cache prefix stability",
+                    },
+                ],
+            },
+        },
+        {
+            startReference: { kind: "message", rawIndex: 2, messageId: "u_2" },
+            endReference: { kind: "message", rawIndex: 3, messageId: "a_2" },
+            messageIds: ["u_2", "a_2"],
+            messageTokenById: new Map([
+                ["u_2", 100],
+                ["a_2", 400],
+            ]),
+            toolIds: ["call_2"],
+            requiredBlockIds: [],
+        },
+        "u_2",
+        2,
+        [
+            "[Compressed conversation section] (b2 — Billing Recon)",
+            "Typed b2 narrative only.",
+            "",
+            "### Pinned Human Constraints",
+            '- [m0001] "Keep backward compatibility with v1 JSON"',
+            "",
+            "### Artifact Trail",
+            "- Inspected: `src/billing.ts` (B2_FOOTER_SHOULD_BE_STRIPPED)",
+            "",
+            "<dcp-message-id>b2</dcp-message-id>",
+        ].join("\n"),
+        [],
+    )
+
+    // b3: typed block modifying src/billing.ts with passing npm test
+    applyCompressionState(
+        state,
+        {
+            topic: "Billing Fix",
+            startId: "m0005",
+            endId: "m0006",
+            mode: "range",
+            runId: 3,
+            compressMessageId: "a_5",
+            summaryTokens: 90,
+            artifacts: {
+                modifiedFiles: [{ path: "src/billing.ts", ops: ["edit"], count: 2 }],
+                inspectedFiles: ["src/db.ts"],
+                symbols: ["handleStripeEvent"],
+                commands: [
+                    {
+                        command: "npm test",
+                        lastStatus: "ok",
+                        summaryLine: "42 passed, 0 failed",
+                        failCount: 0,
+                        runCount: 1,
+                    },
+                ],
+                constraints: [],
+            },
+        },
+        {
+            startReference: { kind: "message", rawIndex: 4, messageId: "u_3" },
+            endReference: { kind: "message", rawIndex: 5, messageId: "a_3" },
+            messageIds: ["u_3", "a_3"],
+            messageTokenById: new Map([
+                ["u_3", 100],
+                ["a_3", 400],
+            ]),
+            toolIds: ["call_3"],
+            requiredBlockIds: [],
+        },
+        "u_3",
+        3,
+        [
+            "[Compressed conversation section] (b3 — Billing Fix)",
+            "Typed b3 narrative only.",
+            "",
+            "### Artifact Trail",
+            "- Modified: `src/billing.ts` (B3_FOOTER_SHOULD_BE_STRIPPED)",
+            "",
+            "<dcp-message-id>b3</dcp-message-id>",
+        ].join("\n"),
+        [],
+    )
+    state.prune.messages.nextBlockId = 4
+    state.prune.messages.nextRunId = 4
+
+    f.setSideHandler(async () => "Consolidated billing and auth narrative.")
+
+    await f.tool.execute(
+        { args: '--blocks b1-b3 --keep "billing fix and legacy auth" --drop "m0001"' },
+        f.toolCtx,
+    )
+
+    const sidePrompt = f.sidePrompts[0]!.text
+    // Legacy b1 prose stays untouched; typed b2/b3 footers are stripped from side prompt
+    assert.match(sidePrompt, /Legacy hand-written note must stay untouched/)
+    assert.doesNotMatch(sidePrompt, /B2_FOOTER_SHOULD_BE_STRIPPED/)
+    assert.doesNotMatch(sidePrompt, /B3_FOOTER_SHOULD_BE_STRIPPED/)
+    assert.match(sidePrompt, /VERIFIED ARTIFACTS IN THIS RANGE/)
+    assert.match(sidePrompt, /Modified \(1\): src\/billing\.ts \(edit x2\)/)
+
+    const b4 = state.prune.messages.blocksById.get(4)!
+    assert.ok(b4?.active)
+    assert.deepEqual(b4.artifacts, {
+        modifiedFiles: [{ path: "src/billing.ts", ops: ["edit"], count: 2 }],
+        inspectedFiles: ["src/db.ts"],
+        symbols: ["retryWebhook", "handleStripeEvent"],
+        commands: [
+            {
+                command: "npm test",
+                lastStatus: "ok",
+                summaryLine: "42 passed, 0 failed",
+                failCount: 1,
+                runCount: 2,
+            },
+        ],
+        constraints: [
+            {
+                messageRef: "m0003",
+                messageId: "u_2",
+                text: "Preserve prompt cache prefix stability",
+            },
+        ],
+    })
+    assert.match(b4.summary, /### Pinned Human Constraints/)
+    assert.match(b4.summary, /Preserve prompt cache prefix stability/)
+    assert.doesNotMatch(b4.summary, /Keep backward compatibility with v1 JSON/)
+    assert.match(b4.summary, /`npm test` — ok \(1\/2 failed; 42 passed, 0 failed\)/)
+})
+
+test("chunked dcp_compress (> maxRangeTokens) preserves verified human constraint emitted in chunk 1 through final merge", async () => {
+    const f = buildDelegatedFixture()
+    f.config.delegatedCompress.maxRangeTokens = 1
+    ;(f.messages[0]!.parts[0] as any).text =
+        "Never mutate persisted OpenCode session messages while investigating auth."
+
+    let callNum = 0
+    f.setSideHandler(async ({ text }) => {
+        callNum += 1
+        if (text.includes("Partial summaries to merge:")) {
+            // Final merge omits the Pinned Human Constraints section completely
+            return "## Merged Narrative\nCombined chunks 1..N without repeating constraints."
+        }
+        if (callNum === 1) {
+            return [
+                "Chunk 1 narrative.",
+                "",
+                "### Pinned Human Constraints",
+                '- [m0001] "Never mutate persisted OpenCode session messages"',
+            ].join("\n")
+        }
+        return `Chunk ${callNum} narrative.`
+    })
+
+    await f.tool.execute(
+        { args: '--older-than 3 --keep "auth and billing"' },
+        f.toolCtx,
+    )
+
+    assert.ok(f.sidePrompts.length >= 3, `expected chunked + merge calls, got ${f.sidePrompts.length}`)
+    const state = f.stateStore.get(f.id)!
+    const b1 = state.prune.messages.blocksById.get(1)!
+    assert.ok(b1?.active)
+    assert.deepEqual(b1.artifacts?.constraints, [
+        {
+            messageRef: "m0001",
+            messageId: "u_1",
+            text: "Never mutate persisted OpenCode session messages",
+        },
+    ])
+    assert.match(b1.summary, /### Pinned Human Constraints/)
+    assert.match(b1.summary, /- \[m0001\] "Never mutate persisted OpenCode session messages"/)
+})
+
+test("pure-text range where side model emits only ungrounded Pinned Human Constraints does not leak rejected section into block.summary", async () => {
+    const f = buildDelegatedFixture()
+    ;(f.messages[0]!.parts[0] as any).text = "Explain how JWT expiration works."
+    ;(f.messages[1]!.parts as any[]) = [
+        { type: "step-start" },
+        { type: "text", id: "part_pure_text", text: "JWT exp claim is validated against UTC clock." },
+    ]
+
+    f.setSideHandler(async () =>
+        [
+            "### Pinned Human Constraints",
+            '- [m0001] "Hallucinated constraint never stated by the user"',
+        ].join("\n"),
+    )
+
+    await f.tool.execute({ args: '--older-than 4 --keep "jwt explanation"' }, f.toolCtx)
+    const state = f.stateStore.get(f.id)!
+    const b1 = state.prune.messages.blocksById.get(1)!
+    assert.ok(b1?.active)
+    assert.equal(b1.artifacts, undefined)
+    assert.doesNotMatch(b1.summary, /### Pinned Human Constraints/)
+    assert.doesNotMatch(b1.summary, /Hallucinated constraint/)
+})
+
+test("range compression absorbing a typed block with --drop filters dropped constraint before side-prompt manifest", async () => {
+    const f = buildDelegatedFixture()
+    const state = (await checkSession(f.client, f.stateStore, f.logger, f.messages))!
+
+    applyCompressionState(
+        state,
+        {
+            topic: "Billing Recon",
+            startId: "m0003",
+            endId: "m0004",
+            mode: "range",
+            runId: 1,
+            compressMessageId: "a_5",
+            summaryTokens: 80,
+            artifacts: {
+                modifiedFiles: [{ path: "src/billing.ts", ops: ["edit"], count: 1 }],
+                inspectedFiles: [],
+                symbols: [],
+                commands: [],
+                constraints: [
+                    {
+                        messageRef: "m0003",
+                        messageId: "u_2",
+                        text: "Keep backward compatibility with v1 JSON",
+                    },
+                    {
+                        messageRef: "m0004",
+                        messageId: "u_2",
+                        text: "Preserve prompt cache prefix stability",
+                    },
+                ],
+            },
+        },
+        {
+            startReference: { kind: "message", rawIndex: 2, messageId: "u_2" },
+            endReference: { kind: "message", rawIndex: 3, messageId: "a_2" },
+            messageIds: ["u_2", "a_2"],
+            messageTokenById: new Map([
+                ["u_2", 100],
+                ["a_2", 400],
+            ]),
+            toolIds: ["call_2"],
+            requiredBlockIds: [],
+        },
+        "u_2",
+        1,
+        [
+            "[Compressed conversation section] (b1 — Billing Recon)",
+            "Billing recon narrative.",
+            "",
+            "### Pinned Human Constraints",
+            '- [m0003] "Keep backward compatibility with v1 JSON"',
+            '- [m0004] "Preserve prompt cache prefix stability"',
+            "",
+            "<dcp-message-id>b1</dcp-message-id>",
+        ].join("\n"),
+        [],
+    )
+    state.prune.messages.nextBlockId = 2
+    state.prune.messages.nextRunId = 2
+
+    f.setSideHandler(async () => "Merged auth, billing, and db narrative.")
+
+    await f.tool.execute(
+        { args: '--older-than 2 --keep "auth, billing, and db" --drop "m0003"' },
+        f.toolCtx,
+    )
+
+    const sidePrompt = f.sidePrompts[0]!.text
+    assert.match(sidePrompt, /VERIFIED ARTIFACTS IN THIS RANGE/)
+    assert.match(sidePrompt, /Preserve prompt cache prefix stability/)
+    assert.doesNotMatch(sidePrompt, /Keep backward compatibility with v1 JSON/)
+
+    const b2 = state.prune.messages.blocksById.get(2)!
+    assert.deepEqual(b2.artifacts?.constraints, [
+        {
+            messageRef: "m0004",
+            messageId: "u_2",
+            text: "Preserve prompt cache prefix stability",
+        },
+    ])
 })

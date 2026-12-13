@@ -988,14 +988,18 @@ test("parallel prune commits only outside selected compression rows before summa
     assert.deepEqual([...f.state().prune.reasoning.keys()], ["r3"])
     assert.deepEqual(f.state().prune.batches[0]!.toolIds, ["c3"])
     const pruneTokens = f.state().stats.totalPruneTokens
+    const toolPruneTokens = f.state().stats.toolDefaultPruneTokens
+    const reasoningTokens = f.state().prune.batches[0]!.reasoningTokens ?? 0
+    assert.ok(reasoningTokens > 0)
     const retainedInput = JSON.stringify({ filePath: "other/auth.ts" })
     const originalOutput = "ROW_3_UNPRUNED_OUTPUT " + "result 3 ".repeat(700)
     assert.equal(
-        pruneTokens,
+        toolPruneTokens,
         countTokens(`${retainedInput} ${originalOutput}`) -
             countTokens(`${retainedInput} ${PRUNED_TOOL_OUTPUT_REPLACEMENT}`),
     )
-    assert.equal(pruneTokens, f.state().prune.batches[0]!.estTokens)
+    assert.equal(toolPruneTokens, f.state().prune.batches[0]!.estTokens)
+    assert.equal(pruneTokens, toolPruneTokens + reasoningTokens)
     releaseSide.resolve()
     const [compressed] = await bothResults
     assert.match(compressed, /b1/)
@@ -1006,7 +1010,7 @@ test("parallel prune commits only outside selected compression rows before summa
     assert.doesNotMatch(transcript, /\[output pruned\]|\[pruned peer message body\]/)
     const block = f.state().prune.messages.blocksById.get(1)!
     assert.ok(block.compressedTokens > 0)
-    assert.equal(f.state().stats.toolDefaultPruneTokens, pruneTokens)
+    assert.equal(f.state().stats.toolDefaultPruneTokens, toolPruneTokens)
     assert.equal(f.state().stats.totalPruneTokens, pruneTokens + block.compressedTokens)
     assert.equal(f.state().inFlightCompress, undefined)
 })
@@ -2362,7 +2366,7 @@ test("chunk and merge prompts both receive a scaled budget for a small range", a
     assert.match(f.sidePrompts.at(-1)!.text, /Merge the following chronological partial summaries/)
     assert.match(
         f.sidePrompts.at(-1)!.text,
-        /Target approximately 1251–2502 characters \(scaled for ~782 distilled transcript tokens/,
+        /Target approximately 1256–2512 characters \(scaled for ~785 distilled transcript tokens/,
     )
 })
 

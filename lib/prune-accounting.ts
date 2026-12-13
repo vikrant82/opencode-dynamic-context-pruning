@@ -81,6 +81,22 @@ export function adjustOtherPruneTokens(
 }
 
 /**
+ * Synchronously add newly pruned one-way reasoning tokens to cumulative session
+ * savings without modifying pending tool-notification counters.
+ * Non-finite or negative estimates throw RangeError before state changes. No I/O.
+ */
+export function commitReasoningPruneTokens(state: SessionState, reasoningTokens: number): void {
+    finite(reasoningTokens)
+    if (reasoningTokens < 0) {
+        throw new RangeError("Reasoning prune estimate must be non-negative")
+    }
+    if (reasoningTokens === 0) return
+    const nextTotal = state.stats.totalPruneTokens + reasoningTokens
+    finite(nextTotal)
+    state.stats.totalPruneTokens = nextTotal
+}
+
+/**
  * Settle the pending counter and its ownership synchronously at existing flush
  * sites. Cumulative counters are untouched; callers retain their flush arithmetic
  * and order. Per-session serialized mutation, no I/O or expected errors.

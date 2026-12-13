@@ -437,7 +437,8 @@ test("agent output skip without arguments rejects no-op tools but can select rea
     assert.deepEqual(reasoningBatch.toolIds, [])
     assert.equal(reasoningBatch.reasoningCount, 1)
     assert.ok(reasoningBatch.reasoningTokens > 0)
-    assert.equal(state.stats.totalPruneTokens, 0)
+    assert.equal(state.stats.totalPruneTokens, reasoningBatch.reasoningTokens)
+    assert.equal(state.stats.pruneTokenCounter, 0)
     const unpruneNotice: string[] = []
     await handleUnpruneCommand({
         client: fakeClient(unpruneNotice),
@@ -451,6 +452,7 @@ test("agent output skip without arguments rejects no-op tools but can select rea
     assert.match(unpruneNotice.join("\n"), /No manual prunes to revert/)
     assert.equal(state.prune.batches.length, 1)
     assert.equal(state.prune.reasoning.has("reason1"), true)
+    assert.equal(state.stats.totalPruneTokens, reasoningBatch.reasoningTokens)
 })
 
 test("agent parser rejects the unapproved positive output flag", async () => {
@@ -727,7 +729,9 @@ test("agent all requires explicit argument opt-in and records signed component t
     assert.deepEqual(state.prune.batches[0].argumentToolIds, ["call1"])
     assert.equal(state.prune.batches[0].defaultEstTokens, expectedDefault)
     assert.equal(state.prune.batches[0].argumentEstTokens, expectedArguments)
-    assert.equal(state.stats.totalPruneTokens, expectedDefault + expectedArguments)
+    const reasoningTokens = state.prune.batches[0].reasoningTokens ?? 0
+    assert.ok(reasoningTokens > 0)
+    assert.equal(state.stats.totalPruneTokens, expectedDefault + expectedArguments + reasoningTokens)
     assert.equal(state.stats.toolDefaultPruneTokens, expectedDefault)
     assert.equal(state.stats.toolArgumentPruneTokens, expectedArguments)
 })

@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createSessionState } from "../lib/state/state"
 import {
+    commitReasoningPruneTokens,
     commitToolPruneDelta,
     undoToolPruneBatch,
     adjustOtherPruneTokens,
@@ -257,4 +258,26 @@ test("invalid estimates reject atomically and partial undo refunds only retained
         defaultChanged: false,
         argumentsChanged: false,
     })
+})
+
+test("commitReasoningPruneTokens adds one-way reasoning savings to totalPruneTokens without altering pending tool counters", () => {
+    const state = createSessionState()
+    assert.throws(() => commitReasoningPruneTokens(state, -1), RangeError)
+    assert.throws(() => commitReasoningPruneTokens(state, Number.NaN), RangeError)
+    assert.deepEqual(state, createSessionState())
+
+    commitReasoningPruneTokens(state, 0)
+    assert.equal(state.stats.totalPruneTokens, 0)
+
+    commitToolPruneDelta(state, "call", { ...delta, defaultTokens: 100, argumentTokens: 20, totalTokens: 120 }, both)
+    commitReasoningPruneTokens(state, 500)
+    assert.equal(state.stats.totalPruneTokens, 620)
+    assert.equal(state.stats.pruneTokenCounter, 120)
+    assert.equal(state.prune.pendingToolTokens, 120)
+
+    // Undoing the tool batch refunds only the tool tokens; one-way reasoning savings stay intact.
+    undoToolPruneBatch(state, { ...batch, defaultEstTokens: 100, argumentEstTokens: 20, estTokens: 120 })
+    assert.equal(state.stats.totalPruneTokens, 500)
+    assert.equal(state.stats.pruneTokenCounter, 0)
+    assert.equal(state.prune.pendingToolTokens, 0)
 })

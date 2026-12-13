@@ -100,6 +100,7 @@ test("Contract 1: subagent nudge age defaults to 2 across config, schema, and js
     )
     assert.equal(dcpBase.prune.subagent.nudge.olderThan, 2)
     assert.equal(dcpBase.prune.nudge.olderThan, 1)
+    assert.equal(dcpBase.commands.protectedTools, undefined)
 
     const dcpWork = parseJsonc(
         readFileSync(join(repoRoot, "config/dcp.work.jsonc"), "utf8"),
@@ -1789,7 +1790,9 @@ test("Contract 3: applied prune result separately reports reasoning part count a
             out,
             /Reasoning removed separately: 2 part\(s\), ~180 tokens \(.*estimated.*not included in tool savings.*not measured prompt/,
         )
-        assert.equal(f.stateStore.get(f.sessionID).stats.totalPruneTokens, 0)
+        assert.equal(f.stateStore.get(f.sessionID).stats.toolDefaultPruneTokens, 0)
+        assert.equal(f.stateStore.get(f.sessionID).stats.toolArgumentPruneTokens, 0)
+        assert.equal(f.stateStore.get(f.sessionID).stats.totalPruneTokens, 180)
     }
 
     // 2. Mixed without --reasoning when eligible reasoning IS present: reports eligible reasoning part count + estimated tokens separately
@@ -1841,7 +1844,9 @@ test("Contract 3: applied prune result separately reports reasoning part count a
             /Reasoning removed separately: 2 part\(s\), ~180 tokens \(.*estimated.*not included in tool savings.*not measured prompt/,
         )
         assert.doesNotMatch(out, /Reasoning potential separately:/)
-        assert.equal(f.stateStore.get(f.sessionID).stats.totalPruneTokens, f.expectedToolDelta)
+        assert.equal(f.stateStore.get(f.sessionID).stats.toolDefaultPruneTokens, f.expectedToolDelta)
+        assert.equal(f.stateStore.get(f.sessionID).stats.toolArgumentPruneTokens, 0)
+        assert.equal(f.stateStore.get(f.sessionID).stats.totalPruneTokens, f.expectedToolDelta + 180)
     }
 
     // 4. Zero-reasoning case: omits reasoning removed/potential token claims even when --reasoning is passed

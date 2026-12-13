@@ -1,4 +1,10 @@
-import type { CompressionBlock, CompressionMode, SessionState, WithParts } from "../state"
+import type {
+    BlockArtifacts,
+    CompressionBlock,
+    CompressionMode,
+    SessionState,
+    WithParts,
+} from "../state"
 
 export interface BoundaryReference {
     kind: "message" | "compressed-block"
@@ -54,4 +60,5 @@ export interface CompressionStateInput {
     compressMessageId: string
     compressCallId?: string
     summaryTokens: number
+    artifacts?: BlockArtifacts
 }

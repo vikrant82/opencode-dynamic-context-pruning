@@ -33,6 +33,7 @@ import { getCurrentParams } from "../token-utils"
 import { saveSessionState } from "../state/persistence"
 import {
     flushPruneTokenCounter,
+    commitReasoningPruneTokens,
     commitToolPruneDelta,
     undoToolPruneBatch,
     adjustOtherPruneTokens,
@@ -1712,9 +1713,14 @@ export async function handlePruneCommand(ctx: PruneCommandContext): Promise<void
     }
     const totalTokens = defaultTokens + argumentTokens
     if (parsed.reasoning) {
+        let newlyPrunedReasoningTokens = 0
         for (const candidate of reasoningCandidates) {
+            if (!state.prune.reasoning.has(candidate.id)) {
+                newlyPrunedReasoningTokens += candidate.tokenCount
+            }
             state.prune.reasoning.set(candidate.id, candidate.tokenCount)
         }
+        commitReasoningPruneTokens(state, newlyPrunedReasoningTokens)
     }
     const batchId =
         candidateIds.length > 0

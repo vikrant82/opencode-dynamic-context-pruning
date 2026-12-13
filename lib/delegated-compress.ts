@@ -7,6 +7,7 @@ import {
     checkSession,
     saveSessionState,
     syncToolCache,
+    type BlockArtifacts,
     type CompressionBlock,
     type DelegatedCompressListing,
     type DelegatedCompressListingRow,
@@ -18,6 +19,7 @@ import { isMessageCompacted } from "./state/utils"
 import { filterMessages } from "./messages/shape"
 import {
     appendReminderToToolPart,
+    DCP_REMINDER_MARKER,
     findAnchorToolPart,
     stripDcpToolReminders,
 } from "./messages/utils"
@@ -63,7 +65,20 @@ import {
     applyCompressionState,
     wrapCompressedSummary,
 } from "./compress/state"
+import {
+    collectHumanUserMessagesInRange,
+    extractAndVerifyConstraints,
+    extractPatchFileOperations,
+    extractRangeArtifacts,
+    formatPromptArtifactManifest,
+    isEmptyBlockArtifacts,
+    mergeBlockArtifacts,
+    renderArtifactsFooter,
+    stripRenderedArtifactsFooter,
+    type HumanUserMessageEntry,
+} from "./compress/artifacts"
 import { restoreSummary } from "./compress/range-utils"
+import { isPatchToolName } from "./protected-patterns"
 import { sendCompressNotification, type CompressionNotificationEntry } from "./ui/notification"
 import type { BoundaryReference, SearchContext, SelectionResolution } from "./compress/types"
 
@@ -157,6 +172,7 @@ export type ParsedDelegatedCompressArgs =
 
 const MAX_TOOL_INPUT_CHARS = 600
 const MAX_TOOL_OUTPUT_CHARS = 3200
+const MAX_TOOL_OUTPUT_HEAD_CHARS = 1400
 const MAX_REASONING_CHARS = 1200
 const MAX_MERGED_RAW_TOKENS = 35000
 
@@ -175,6 +191,17 @@ function truncateText(text: string, maxChars: number): string {
     const trimmed = text.trim()
     if (trimmed.length <= maxChars) return trimmed
     return `${trimmed.slice(0, maxChars)}... [truncated ${trimmed.length - maxChars} chars]`
+}
+
+function truncateTextHeadTail(text: string, maxChars: number, headChars: number): string {
+    const trimmed = text.trim()
+    if (trimmed.length <= maxChars) return trimmed
+    const safeHead = Math.max(0, Math.min(headChars, maxChars))
+    const tailChars = Math.max(0, maxChars - safeHead)
+    const omitted = trimmed.length - safeHead - tailChars
+    const head = trimmed.slice(0, safeHead)
+    const tail = tailChars > 0 ? trimmed.slice(trimmed.length - tailChars) : ""
+    return `${head}\n... [truncated ${omitted} chars] ...\n${tail}`
 }
 
 /**
@@ -857,7 +884,10 @@ export function renderRangeTranscriptSegments(
             for (const blockId of anchoredBlocks) {
                 const block = searchContext.summaryByBlockId.get(blockId)
                 if (!block) continue
-                const restoredBody = restoreSummary(block.summary).trim()
+                const rawRestoredBody = restoreSummary(block.summary).trim()
+                const restoredBody = block.artifacts
+                    ? stripRenderedArtifactsFooter(rawRestoredBody)
+                    : rawRestoredBody
                 const blockText = `[Compressed conversation section (b${block.blockId})]\nTopic: ${block.topic}${restoredBody ? `\n${restoredBody}` : ""}`
                 segments.push({ text: blockText, tokens: countTokens(blockText) })
             }
@@ -922,21 +952,39 @@ export function renderRangeTranscriptSegments(
                     lines.push(`[tool ${part.tool}: input & output pruned]`)
                     continue
                 }
-                const inputStr = argPruned && !retainedInput
-                    ? "[arguments pruned]"
-                    : truncateText(JSON.stringify(effectiveInput ?? {}), MAX_TOOL_INPUT_CHARS)
+                const rawInputJson = JSON.stringify(effectiveInput ?? {})
+                let inputStr: string
+                if (argPruned && !retainedInput) {
+                    inputStr = "[arguments pruned]"
+                } else if (isPatchToolName(part.tool) && rawInputJson.length > MAX_TOOL_INPUT_CHARS) {
+                    const patchText =
+                        typeof (effectiveInput as any)?.patchText === "string"
+                            ? (effectiveInput as any).patchText
+                            : typeof (effectiveInput as any)?.patch === "string"
+                              ? (effectiveInput as any).patch
+                              : ""
+                    const patchOps = patchText ? extractPatchFileOperations(patchText) : []
+                    const uniquePaths = [...new Set(patchOps.map((entry) => entry.path))]
+                    const headerPrefix =
+                        uniquePaths.length > 0 ? `[patch files: ${uniquePaths.join(", ")}] ` : ""
+                    inputStr = `${headerPrefix}${truncateText(rawInputJson, MAX_TOOL_INPUT_CHARS)}`
+                } else {
+                    inputStr = truncateText(rawInputJson, MAX_TOOL_INPUT_CHARS)
+                }
                 let outputStr = ""
                 if (defaultPruned) {
                     outputStr = "[output pruned]"
                 } else if (status === "error") {
-                    outputStr = truncateText(
+                    outputStr = truncateTextHeadTail(
                         String(part.state?.error ?? part.state?.output ?? "error"),
                         MAX_TOOL_OUTPUT_CHARS,
+                        MAX_TOOL_OUTPUT_HEAD_CHARS,
                     )
                 } else if (typeof part.state?.output === "string") {
-                    outputStr = truncateText(
+                    outputStr = truncateTextHeadTail(
                         stripDcpToolReminders(part.state.output),
                         MAX_TOOL_OUTPUT_CHARS,
+                        MAX_TOOL_OUTPUT_HEAD_CHARS,
                     )
                 }
                 lines.push(
@@ -963,8 +1011,11 @@ function buildSideSummarizationPrompt(options: {
     sourceTokens?: number
     requiredBlockIds: number[]
     chunkLabel?: string
+    artifactManifest?: string
+    hasHumanTurns?: boolean
 }): string {
     const drop = options.drop?.trim() || undefined
+    const artifactManifest = options.artifactManifest?.trim() || undefined
     const budgetExt = buildSummaryBudgetExtension(
         options.summaryBudget,
         options.sourceTokens,
@@ -983,6 +1034,13 @@ function buildSideSummarizationPrompt(options: {
         options.keep,
         "",
         ...(drop ? [`EXCLUSION / OMISSION HINT (--drop):`, drop, ""] : []),
+        ...(artifactManifest
+            ? [
+                  "VERIFIED ARTIFACTS IN THIS RANGE (attached automatically — do NOT mechanically re-list every file/command):",
+                  artifactManifest,
+                  "",
+              ]
+            : []),
         "Strict factual & summarization rules:",
         "- The transcript below is the ONLY source of facts. State only what the transcript shows; never add, infer, or reconcile facts from the --keep hint.",
         "- The --keep hint only selects what to preserve and how much detail to retain when present in the transcript; it may mention things outside this range — ignore those rather than connecting them to the transcript.",
@@ -996,6 +1054,16 @@ function buildSideSummarizationPrompt(options: {
         "- Copy file paths, directory names, session/call/commit IDs, hashes, and random path segments character-for-character from the source; never retype from memory, abbreviate, or transpose characters.",
         "- Preserve temporal ordering, sequence, and causal relationships stated in the transcript between preserved events, runs, and artifacts (especially any relationships or orderings named in --keep, e.g., \"run X started before Edits 1–3\") rather than flattening chronology when grouping by topic.",
         "- Capture what was done, key technical findings, decisions/constraints, files created or modified, and errors resolved.",
+        ...(artifactManifest
+            ? [
+                  "- The verified artifact trail above is attached automatically to the final block; do NOT mechanically re-list every file or command — spend your narrative budget on decisions, rationale, root causes, contracts, and open items.",
+              ]
+            : []),
+        ...(options.hasHumanTurns
+            ? [
+                  '- If any `[mNNNN] USER:` turn states a durable standing constraint, scope boundary, or prohibition, add an optional `### Pinned Human Constraints` section quoting each verbatim as `- [mNNNN] "<exact quote>"`; omit the section if none exist.',
+              ]
+            : []),
         '- Phrase any in-progress, pending, blocker, or next-step items strictly as "as of the end of this range" rather than as current/live status, so they do not read as still pending in later turns.',
         "- Be structured, specific, and technical: prioritize complete fidelity on all --keep items, exact file/symbol anchors, decisions and rationale, test counts, and subtle caveats. Output ONLY the replacement summary markdown (no preamble, no surrounding code fences, no meta-commentary).",
         ...(blockInstruction ? [blockInstruction] : []),
@@ -1014,8 +1082,11 @@ function buildSideMergePrompt(options: {
     summaryBudget: number
     sourceTokens?: number
     requiredBlockIds: number[]
+    artifactManifest?: string
+    hasHumanTurns?: boolean
 }): string {
     const drop = options.drop?.trim() || undefined
+    const artifactManifest = options.artifactManifest?.trim() || undefined
     const budgetExt = buildSummaryBudgetExtension(
         options.summaryBudget,
         options.sourceTokens,
@@ -1034,6 +1105,13 @@ function buildSideMergePrompt(options: {
         options.keep,
         "",
         ...(drop ? [`EXCLUSION / OMISSION HINT (--drop):`, drop, ""] : []),
+        ...(artifactManifest
+            ? [
+                  "VERIFIED ARTIFACTS IN THIS RANGE (attached automatically — do NOT mechanically re-list every file/command):",
+                  artifactManifest,
+                  "",
+              ]
+            : []),
         "Strict factual & merge rules:",
         "- The partial summaries below are the ONLY source of facts. Combine only the chunk summaries' content; never add, infer, or reconcile facts from the --keep hint.",
         "- The --keep hint only selects what to preserve and how much detail to retain; ignore any hint items absent from the chunk summaries and omit them silently (no \"not discussed\" notes).",
@@ -1046,6 +1124,16 @@ function buildSideMergePrompt(options: {
         "- Copy file paths, directory names, session/call/commit IDs, hashes, and random path segments character-for-character from the source; never retype from memory, abbreviate, or transpose characters.",
         "- Preserve temporal ordering, sequence, and causal relationships across and within the chronological partial summaries between preserved events, runs, and artifacts (especially any relationships or orderings named in --keep, e.g., \"run X started before Edits 1–3\") rather than flattening chronology when grouping by topic.",
         "- Combine all file paths, architectural decisions, findings, and state changes into one coherent structure without duplicate headings, with a single current-state / next-steps section where later facts supersede earlier ones.",
+        ...(artifactManifest
+            ? [
+                  "- The verified artifact trail above is attached automatically to the final block; do NOT mechanically re-list every file or command — focus narrative prose on decisions, rationale, root causes, contracts, and open items.",
+              ]
+            : []),
+        ...(options.hasHumanTurns
+            ? [
+                  '- If any partial summary includes a `### Pinned Human Constraints` section quoting `[mNNNN]` human turns verbatim (`- [mNNNN] "<exact quote>"`), preserve those bullets; omit the section if none exist.',
+              ]
+            : []),
         '- Phrase any in-progress, pending, blocker, or next-step items strictly as "as of the end of this range" rather than as current/live status.',
         "- Output ONLY the final merged summary markdown (no preamble or meta-commentary).",
         ...(blockInstruction ? [blockInstruction] : []),
@@ -1131,6 +1219,7 @@ function computeBlockConsolidationHash(block: CompressionBlock): string {
         anchorMessageId: block.anchorMessageId,
         summary: block.summary,
         effectiveMessageIds: block.effectiveMessageIds,
+        artifacts: block.artifacts,
     })
 }
 
@@ -1319,11 +1408,19 @@ function renderBlockConsolidationSegments(
     for (const blockId of blockIds) {
         const block = state.prune.messages.blocksById.get(blockId)
         if (!block || !block.active) continue
-        const restoredBody = restoreSummary(block.summary).trim()
+        const rawRestoredBody = restoreSummary(block.summary).trim()
+        const restoredBody = block.artifacts
+            ? stripRenderedArtifactsFooter(rawRestoredBody)
+            : rawRestoredBody
         const blockText = `[Compressed conversation section (b${block.blockId})]\nTopic: ${block.topic}${restoredBody ? `\n${restoredBody}` : ""}`
         segments.push({ text: blockText, tokens: countTokens(blockText) })
     }
     return segments
+}
+
+interface SummarizedRangeResult {
+    finalSummary: string
+    artifacts?: BlockArtifacts
 }
 
 async function summarizeMergedRange(options: {
@@ -1336,11 +1433,12 @@ async function summarizeMergedRange(options: {
     resolvedModel: { providerID: string; modelID: string }
     keep: string
     drop?: string
+    workingDirectory?: string
     abortSignal?: AbortSignal
     runLimited: <T>(fn: () => Promise<T>, laneKey?: number) => Promise<T>
     planIndex: number
     pruneSnapshot: { tools: Set<string>; toolArguments: Set<string>; reasoning: Set<string> }
-}): Promise<string> {
+}): Promise<SummarizedRangeResult> {
     const segments = options.plan.isBlockConsolidation
         ? renderBlockConsolidationSegments(options.plan.consolidatedBlockIds ?? [], options.state)
         : renderRangeTranscriptSegments(
@@ -1353,8 +1451,42 @@ async function summarizeMergedRange(options: {
         throw new Error("Range contains no summarizable content")
     }
 
+    let preArtifacts: BlockArtifacts
+    let humanMessages: Map<string, HumanUserMessageEntry>
+    if (options.plan.isBlockConsolidation) {
+        const consolidatedBlocks = (options.plan.consolidatedBlockIds ?? [])
+            .map((id) => options.state.prune.messages.blocksById.get(id))
+            .filter((b): b is CompressionBlock => Boolean(b && b.active))
+        const sourceArtifacts = consolidatedBlocks
+            .map((b) => b.artifacts)
+            .filter((a): a is BlockArtifacts => Boolean(a))
+        preArtifacts = mergeBlockArtifacts(sourceArtifacts, { drop: options.drop })
+        humanMessages = new Map()
+    } else {
+        const rangeMessages = options.searchContext.rawMessages.slice(
+            options.plan.startReference.rawIndex,
+            options.plan.endReference.rawIndex + 1,
+        )
+        const absorbedBlocks = options.plan.selection.requiredBlockIds
+            .map((id) => options.state.prune.messages.blocksById.get(id))
+            .filter((b): b is CompressionBlock => Boolean(b))
+        const rawPreArtifacts = extractRangeArtifacts(rangeMessages, options.state, absorbedBlocks, {
+            workingDirectory: options.workingDirectory,
+        })
+        preArtifacts = options.drop
+            ? mergeBlockArtifacts([rawPreArtifacts], { drop: options.drop })
+            : rawPreArtifacts
+        humanMessages = collectHumanUserMessagesInRange(rangeMessages, options.state)
+    }
+
+    const artifactManifest = formatPromptArtifactManifest(preArtifacts)
+    const hasHumanTurns = humanMessages.size > 0
+
     const maxRangeTokens = Math.max(1, options.config.delegatedCompress.maxRangeTokens || 60000)
     const totalTranscriptTokens = segments.reduce((sum, s) => sum + s.tokens, 0)
+
+    let rawOutputs: string[]
+    let finalRawNarrative: string
 
     if (totalTranscriptTokens <= maxRangeTokens || segments.length === 1) {
         const promptText = buildSideSummarizationPrompt({
@@ -1365,8 +1497,10 @@ async function summarizeMergedRange(options: {
             summaryBudget: options.config.delegatedCompress.summaryBudget,
             sourceTokens: totalTranscriptTokens,
             requiredBlockIds: options.plan.selection.requiredBlockIds,
+            artifactManifest,
+            hasHumanTurns,
         })
-        return options.runLimited(
+        const singleOutput = await options.runLimited(
             () =>
                 runEphemeralSidePrompt({
                     client: options.client,
@@ -1377,80 +1511,115 @@ async function summarizeMergedRange(options: {
                 }),
             options.planIndex,
         )
-    }
+        rawOutputs = [singleOutput]
+        finalRawNarrative = singleOutput
+    } else {
+        const chunks: Array<{ text: string; tokens: number }> = []
+        let currentChunkLines: string[] = []
+        let currentChunkTokens = 0
 
-    const chunks: Array<{ text: string; tokens: number }> = []
-    let currentChunkLines: string[] = []
-    let currentChunkTokens = 0
-
-    for (const seg of segments) {
-        if (currentChunkLines.length > 0 && currentChunkTokens + seg.tokens > maxRangeTokens) {
-            chunks.push({ text: currentChunkLines.join("\n\n"), tokens: currentChunkTokens })
-            currentChunkLines = [seg.text]
-            currentChunkTokens = seg.tokens
-        } else {
-            currentChunkLines.push(seg.text)
-            currentChunkTokens += seg.tokens
+        for (const seg of segments) {
+            if (currentChunkLines.length > 0 && currentChunkTokens + seg.tokens > maxRangeTokens) {
+                chunks.push({ text: currentChunkLines.join("\n\n"), tokens: currentChunkTokens })
+                currentChunkLines = [seg.text]
+                currentChunkTokens = seg.tokens
+            } else {
+                currentChunkLines.push(seg.text)
+                currentChunkTokens += seg.tokens
+            }
         }
-    }
-    if (currentChunkLines.length > 0) {
-        chunks.push({ text: currentChunkLines.join("\n\n"), tokens: currentChunkTokens })
+        if (currentChunkLines.length > 0) {
+            chunks.push({ text: currentChunkLines.join("\n\n"), tokens: currentChunkTokens })
+        }
+
+        const chunkResults = await mapWithConcurrency(
+            chunks,
+            chunks.length,
+            async (chunk, idx) => {
+                const chunkPrompt = buildSideSummarizationPrompt({
+                    transcript: chunk.text,
+                    keep: options.keep,
+                    drop: options.drop,
+                    topic: options.plan.topic,
+                    summaryBudget: options.config.delegatedCompress.summaryBudget,
+                    sourceTokens: chunk.tokens,
+                    requiredBlockIds: options.plan.selection.requiredBlockIds,
+                    chunkLabel: `${options.plan.label} (chunk ${idx + 1} of ${chunks.length})`,
+                    artifactManifest,
+                    hasHumanTurns,
+                })
+                return options.runLimited(
+                    () =>
+                        runEphemeralSidePrompt({
+                            client: options.client,
+                            sessionID: options.sessionID,
+                            resolvedModel: options.resolvedModel,
+                            promptText: chunkPrompt,
+                            abortSignal: options.abortSignal,
+                        }),
+                    options.planIndex,
+                )
+            },
+        )
+        const chunkSummaries: string[] = []
+        for (const result of chunkResults) {
+            if (result.status === "rejected") throw result.reason
+            chunkSummaries.push(result.value)
+        }
+
+        const mergePrompt = buildSideMergePrompt({
+            chunkSummaries,
+            keep: options.keep,
+            drop: options.drop,
+            topic: options.plan.topic,
+            summaryBudget: options.config.delegatedCompress.summaryBudget,
+            sourceTokens: totalTranscriptTokens,
+            requiredBlockIds: options.plan.selection.requiredBlockIds,
+            artifactManifest,
+            hasHumanTurns,
+        })
+
+        const mergedOutput = await options.runLimited(
+            () =>
+                runEphemeralSidePrompt({
+                    client: options.client,
+                    sessionID: options.sessionID,
+                    resolvedModel: options.resolvedModel,
+                    promptText: mergePrompt,
+                    abortSignal: options.abortSignal,
+                }),
+            options.planIndex,
+        )
+        rawOutputs = [...chunkSummaries, mergedOutput]
+        finalRawNarrative = mergedOutput
     }
 
-    const chunkResults = await mapWithConcurrency(
-        chunks,
-        chunks.length,
-        async (chunk, idx) => {
-            const chunkPrompt = buildSideSummarizationPrompt({
-                transcript: chunk.text,
-                keep: options.keep,
-                drop: options.drop,
-                topic: options.plan.topic,
-                summaryBudget: options.config.delegatedCompress.summaryBudget,
-                sourceTokens: chunk.tokens,
-                requiredBlockIds: options.plan.selection.requiredBlockIds,
-                chunkLabel: `${options.plan.label} (chunk ${idx + 1} of ${chunks.length})`,
-            })
-            return options.runLimited(
-                () =>
-                    runEphemeralSidePrompt({
-                        client: options.client,
-                        sessionID: options.sessionID,
-                        resolvedModel: options.resolvedModel,
-                        promptText: chunkPrompt,
-                        abortSignal: options.abortSignal,
-                    }),
-                options.planIndex,
-            )
-        },
+    const verifiedConstraints = extractAndVerifyConstraints(rawOutputs, humanMessages)
+    const finalArtifacts = mergeBlockArtifacts(
+        [
+            preArtifacts,
+            {
+                modifiedFiles: [],
+                inspectedFiles: [],
+                symbols: [],
+                commands: [],
+                constraints: verifiedConstraints,
+            },
+        ],
+        { drop: options.drop },
     )
-    const chunkSummaries: string[] = []
-    for (const result of chunkResults) {
-        if (result.status === "rejected") throw result.reason
-        chunkSummaries.push(result.value)
+    const cleanNarrative = stripRenderedArtifactsFooter(finalRawNarrative)
+    const footer = renderArtifactsFooter(finalArtifacts)
+    const combinedBody = footer
+        ? cleanNarrative
+            ? `${cleanNarrative}\n\n${footer}`
+            : footer
+        : cleanNarrative
+
+    return {
+        finalSummary: combinedBody,
+        artifacts: isEmptyBlockArtifacts(finalArtifacts) ? undefined : finalArtifacts,
     }
-
-    const mergePrompt = buildSideMergePrompt({
-        chunkSummaries,
-        keep: options.keep,
-        drop: options.drop,
-        topic: options.plan.topic,
-        summaryBudget: options.config.delegatedCompress.summaryBudget,
-        sourceTokens: totalTranscriptTokens,
-        requiredBlockIds: options.plan.selection.requiredBlockIds,
-    })
-
-    return options.runLimited(
-        () =>
-            runEphemeralSidePrompt({
-                client: options.client,
-                sessionID: options.sessionID,
-                resolvedModel: options.resolvedModel,
-                promptText: mergePrompt,
-                abortSignal: options.abortSignal,
-            }),
-        options.planIndex,
-    )
 }
 
 function createConcurrencyLimiter(
@@ -2004,6 +2173,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         title: `Delegated Compress (${mergedPlans.length} range${mergedPlans.length === 1 ? "" : "s"})`,
                     })
 
+                    const workingDirectory = toolCtx.worktree || toolCtx.directory
                     const concurrency = Math.max(1, ctx.config.delegatedCompress.concurrency || 3)
                     const runLimited = createConcurrencyLimiter(concurrency)
                     const sideResults = await mapWithConcurrency(
@@ -2021,6 +2191,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                                 resolvedModel,
                                 keep: parsed.keep,
                                 drop: parsed.drop,
+                                workingDirectory,
                                 abortSignal: toolCtx.abort,
                                 runLimited,
                                 pruneSnapshot: preCompressPruneSnapshot,
@@ -2060,6 +2231,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         startRef: string
                         endRef: string
                         finalSummary: string
+                        artifacts?: BlockArtifacts
                         consumedBlockIds: number[]
                     }> = []
                     const failureReports: string[] = []
@@ -2107,7 +2279,8 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                                 anchorMessageId: plan.anchorMessageId,
                                 startRef: plan.startRef,
                                 endRef: plan.endRef,
-                                finalSummary: outcome.value,
+                                finalSummary: outcome.value.finalSummary,
+                                artifacts: outcome.value.artifacts,
                                 consumedBlockIds: [...(plan.consolidatedBlockIds ?? [])],
                             })
                             continue
@@ -2152,7 +2325,8 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         )
                         const anchorMessageId = resolveAnchorMessageId(startReference)
 
-                        const finalSummary = outcome.value
+                        const finalSummary = outcome.value.finalSummary
+                        const artifacts = outcome.value.artifacts
                         const consumedBlockIds = Array.from(new Set(selection.requiredBlockIds))
 
                         preparedSuccesses.push({
@@ -2162,6 +2336,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                             startRef,
                             endRef,
                             finalSummary,
+                            artifacts,
                             consumedBlockIds,
                         })
                     }
@@ -2204,6 +2379,7 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                                     runId,
                                     compressMessageId,
                                     summaryTokens,
+                                    ...(item.artifacts ? { artifacts: item.artifacts } : {}),
                                 },
                                 item.selection,
                                 item.anchorMessageId,
@@ -2241,7 +2417,21 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         if (supersededOpportunityIds.length > 0) {
                             flushPruneTokenCounter(state)
                         }
-                        state.delegatedCompressListing = undefined
+                        for (const message of currentMessages) {
+                            for (const part of message.parts ?? []) {
+                                if (
+                                    part.type === "tool" &&
+                                    part.state?.status === "completed" &&
+                                    typeof part.state.output === "string" &&
+                                    part.state.output.includes(DCP_REMINDER_MARKER)
+                                ) {
+                                    state.prune.strippedReminderCallIds.add(part.callID)
+                                }
+                            }
+                        }
+                        if (failureReports.length === 0) {
+                            state.delegatedCompressListing = undefined
+                        }
                         state.delegatedCompressEpisode = {
                             compaction: state.lastCompaction,
                             awaitingReportAfter: reportedPrompt(state, currentMessages)?.key ?? "",
@@ -2272,6 +2462,11 @@ export function createDelegatedCompressTool(ctx: DelegatedCompressContext): Tool
                         ...(createdBlockRefs.length > 0
                             ? [
                                   `Replacement block(s) (${createdBlockRefs.join(", ")}) are now active in-place earlier in your context under "[Compressed conversation section] (bN — <topic>)".`,
+                              ]
+                            : []),
+                        ...(failureReports.length > 0 && state.delegatedCompressListing
+                            ? [
+                                  "Saved topics listing was preserved for uncommitted rows; you can retry failed row(s) directly with --rows without re-running topics.",
                               ]
                             : []),
                     ].join("\n")

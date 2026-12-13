@@ -75,7 +75,7 @@ import {
     isSelfProtectedDcpTool,
 } from "./protected-patterns"
 import type { PermissionRuleset } from "@opencode-ai/sdk/v2"
-import { commitToolPruneDelta } from "./prune-accounting"
+import { commitReasoningPruneTokens, commitToolPruneDelta } from "./prune-accounting"
 
 interface Context {
     client: any
@@ -1213,7 +1213,14 @@ export function createAgentPruneTool(ctx: Context): ToolDefinition {
                             state.prune.notifiedArgumentIds.add(c.id)
                         }
                     }
-                    for (const c of verified.reasoning) state.prune.reasoning.set(c.id, c.tokenCount)
+                    let newlyPrunedReasoningTokens = 0
+                    for (const c of verified.reasoning) {
+                        if (!state.prune.reasoning.has(c.id)) {
+                            newlyPrunedReasoningTokens += c.tokenCount
+                        }
+                        state.prune.reasoning.set(c.id, c.tokenCount)
+                    }
+                    commitReasoningPruneTokens(state, newlyPrunedReasoningTokens)
                     if (
                         defaultIds.length > 0 ||
                         argumentIds.length > 0 ||

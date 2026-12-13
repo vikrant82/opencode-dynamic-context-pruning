@@ -1384,10 +1384,12 @@ export function analyzeContextTokens(
         (state.stats.toolDefaultPruneTokens || 0) + (state.stats.toolArgumentPruneTokens || 0)
     const nonCompressionTotalPrune = Math.max(
         0,
-        (state.stats.totalPruneTokens || 0) - unscaledCompressedGrossTotal,
+        (state.stats.totalPruneTokens || 0) - unscaledCompressedGrossTotal - prunedReasoningTokens,
     )
     const baseToolPruneTokens =
-        knownToolPruneTokens > 0 || state.prune.messages.activeBlockIds.size > 0
+        knownToolPruneTokens > 0 ||
+        state.prune.messages.activeBlockIds.size > 0 ||
+        state.prune.reasoning.size > 0
             ? Math.max(knownToolPruneTokens, nonCompressionTotalPrune)
             : state.stats.totalPruneTokens || 0
     breakdown.toolDefaultPruneTokens = scaleTokenCount(

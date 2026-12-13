@@ -38,8 +38,8 @@
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:pinned": "tsc --noEmit -p tsconfig.pinned.json",
-    "test": "node --import tsx --test test/*.test.ts",
-    "test:v2": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --import ./test/prune-env.ts --test test/*.test.ts",
+    "test:v2": "node --import tsx --import ./test/prune-env.ts --test test/*.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/tokenizer": "^0.0.4",

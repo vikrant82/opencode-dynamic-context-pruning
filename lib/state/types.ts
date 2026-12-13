@@ -51,6 +51,36 @@ export interface PrunedMessageEntry {
 
 export type CompressionMode = "range"
 
+export type ArtifactFileOp = "write" | "edit" | "patch" | "delete" | "move"
+
+export interface ArtifactModifiedFile {
+    path: string
+    ops: ArtifactFileOp[]
+    count: number
+}
+
+export interface ArtifactCommandOutcome {
+    command: string
+    lastStatus: "ok" | "error"
+    summaryLine?: string
+    failCount: number
+    runCount: number
+}
+
+export interface ArtifactPinnedConstraint {
+    messageRef: string
+    messageId?: string
+    text: string
+}
+
+export interface BlockArtifacts {
+    modifiedFiles: ArtifactModifiedFile[]
+    inspectedFiles: string[]
+    symbols: string[]
+    commands: ArtifactCommandOutcome[]
+    constraints: ArtifactPinnedConstraint[]
+}
+
 export interface CompressionBlock {
     blockId: number
     runId: number
@@ -78,6 +108,7 @@ export interface CompressionBlock {
     deactivatedAt?: number
     deactivatedByBlockId?: number
     summary: string
+    artifacts?: BlockArtifacts
 }
 
 export interface PruneMessagesState {
