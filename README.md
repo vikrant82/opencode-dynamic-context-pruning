@@ -2,7 +2,7 @@
 
 **Give your coding agent deliberate control over its own context window — without thrashing your prompt cache or suffering black-box auto-compaction.**
 
-`@vikrant82/opencode-dcp` (`v4.0.0`) is a context management plugin for **OpenCode v2** (`@opencode/plugin` + `@opencode/plugin/tui`, compatible across OpenCode v2 releases), forked and re-architected from [`Opencode-DCP/opencode-dynamic-context-pruning`](https://github.com/Opencode-DCP/opencode-dynamic-context-pruning).
+[`@vikrant82/opencode-dcp`](https://www.npmjs.com/package/@vikrant82/opencode-dcp) (`v4.1.1`) is a context management plugin for **OpenCode v2** (`@opencode/plugin` + `@opencode/plugin/tui`, compatible across OpenCode v2 releases), forked and re-architected from [`Opencode-DCP/opencode-dynamic-context-pruning`](https://github.com/Opencode-DCP/opencode-dynamic-context-pruning).
 
 ---
 
@@ -63,6 +63,7 @@ Armed with the semantic map, the agent combines two complementary tools **in a s
    - Targets only the rows the agent chooses (`--rows 1,3,5` or `--older-than N`), leaving skipped rows untouched verbatim.
    - An out-of-band side model summarizes each selected span into a compact `[Compressed conversation section] (bN — <topic>)` block in-place.
    - **Agent-steered fidelity**: The main agent directs the summarizer via `--keep` (decisions, exact file paths, symbols, numbers, open blockers) and `--drop` (dead ends, failed retries, verbose logs).
+   - **Deterministic Artifact Trail & Pinned Human Constraints**: Every `bN` block automatically preserves verified modified/inspected files, symbols, latest command verdicts, and verbatim `[mNNNN]` standing human constraints extracted from raw unpruned history — and merges them losslessly across `--blocks` roll-ups.
    - **Block roll-ups (`--blocks`)**: On marathon sessions, older `b1..bN` summary blocks can be consolidated into rolled-up blocks in the same call.
 
 2. **`dcp_prune` — Payload Surgery (for kept/active layers & tail)**
@@ -70,6 +71,10 @@ Armed with the semantic map, the agent combines two complementary tools **in a s
    - Targets transient churn first (`shell` logs, `grep`/`glob` sweeps, prior `--reasoning`) while **preserving active `read` / symbol outputs** so the agent avoids cold re-reads.
    - **Smart `--tool-arguments` stubbing**: Strips bulky `write`/`edit`/`patch` file contents and `peer_start`/`peer_send` message bodies while preserving file paths, patch headers, and routing metadata.
    - **Multi-clause `;` batches**: Combine different tool/row/argument rules in one atomic call (and one undoable batch).
+
+3. **`dcp_recall` — Cache-Safe Lossless Tail Recall (primary & subagents)**
+   - Strictly read-only, 3-parameter tool (`ref?`, `query?`, `lines?`) that retrieves exact details from compressed `(bN)` blocks, `[mNNNN]` messages, pruned tool outputs/arguments, or pruned `peer_message` envelopes straight from OpenCode's untouched raw history.
+   - Appends a bounded (`<= 12,000` chars) excerpt at the **tail** with **zero prompt-cache prefix invalidation**, ranks conversation/provenance hits above workspace tools and skill/doc loads, leads multi-item searches with a compact `Matches:` index, and stays prunable by later `dcp_prune` sweeps.
 
 > **Why parallel matters**: Dispatching `dcp_compress` (on irrelevant/finished rows) and `dcp_prune` (on kept/active rows or `tail`) in the **same turn** pays **one** prompt-cache prefix rebuild instead of two, feeds full transcripts (not pruned stubs) to the summarizer, and automatically skips any rows claimed by `dcp_compress`.
 
@@ -84,7 +89,7 @@ Tools alone aren't enough — an agent needs judgment on *which* semantic layers
 ## Built-In Safety, Subagents & Guardrails
 
 - **Non-destructive & reversible**: Persisted OpenCode session history is **never modified**. All pruning and compression apply only to the outbound LLM request view and can be reverted anytime via `/dcp unprune` or `/dcp decompress <bN>`.
-- **Subagent self-preservation**: Primary-only tools (`dcp_opportunity`, `dcp_compress`) are automatically hidden from subagent schemas. Instead, subagents receive a single-tier budget nudge (default `90%` of `prune.subagent.contextBudget`, overridable per role via `agentContextBudgets`) so they can run a focused `dcp_prune` pass and finish cleanly without hitting context limits.
+- **Subagent self-preservation**: Primary-only tools (`dcp_opportunity`, `dcp_compress`) are automatically hidden from subagent schemas, while `dcp_prune` and read-only `dcp_recall` remain available to both primary sessions and subagents. Subagents receive a single-tier budget nudge (default `90%` of `prune.subagent.contextBudget`, overridable per role via `agentContextBudgets`) so they can run a focused `dcp_prune` pass and finish cleanly without hitting context limits.
 - **Permission control**: Configure `prune.permission` and `delegatedCompress.permission` as `"ask"` (fail-closed native approval with target re-verification), `"allow"` (autonomous execution), or `"deny"`.
 - **Protections**:
   - `prune.protectedSkills` — latest load of listed skills (plus built-in `dcp-pruning`) survives both `dcp_prune` and `dcp_compress`.
@@ -96,24 +101,14 @@ Tools alone aren't enough — an agent needs judgment on *which* semantic layers
 
 ## Quick Start (OpenCode v2)
 
-### 1. Build the Plugin
-```bash
-npm install
-npm run build
-```
-This builds:
-- `dist/server.js` — OpenCode v2 server plugin (`oc-plugin.server`)
-- `dist/tui.js` — Companion TUI toast plugin (`oc-plugin.tui`)
-- `dist/gui-experimental.cjs` — Experimental browser-safe `@opencode/plugin/gui` companion (`./gui-experimental`)
-
-### 2. Register in OpenCode
-Add the repo path (or installed package) to your OpenCode profile's server config (`opencode.json`) and TUI config (`cli.json`):
+### 1. Register the Published npm Package in OpenCode
+Add `@vikrant82/opencode-dcp` directly to your OpenCode profile's server config (`opencode.json`) and TUI config (`cli.json`) — OpenCode fetches the published npm package automatically (no local clone or build required):
 
 ```jsonc
 // opencode.json (server)
 {
   "plugins": [
-    "/path/to/opencode-dynamic-context-pruning-v2"
+    "@vikrant82/opencode-dcp"
   ]
 }
 ```
@@ -122,20 +117,23 @@ Add the repo path (or installed package) to your OpenCode profile's server confi
 // cli.json (TUI toast companion)
 {
   "plugins": [
-    "/path/to/opencode-dynamic-context-pruning-v2"
+    "@vikrant82/opencode-dcp"
   ]
 }
 ```
 
-### 3. Link the Core Agent Skill
-Symlink [`skills/dcp-pruning`](skills/dcp-pruning) into the OpenCode profile where DCP is enabled (so the skill loads only where DCP tools exist):
+*(Pin a specific version with `"@vikrant82/opencode-dcp@4.1.1"` if desired. For local development from a source checkout, run `npm install && npm run build` and point `"plugins"` at your local directory path `"/path/to/opencode-dynamic-context-pruning-v2"` instead.)*
+
+### 2. Link or Copy the Core Agent Skill
+Install [`skills/dcp-pruning/SKILL.md`](skills/dcp-pruning/SKILL.md) (bundled inside `@vikrant82/opencode-dcp/skills/dcp-pruning`) into the OpenCode profile where DCP is enabled so the skill loads only where DCP tools exist:
 
 ```bash
-ln -s /path/to/opencode-dynamic-context-pruning-v2/skills/dcp-pruning \
+# Example: copy from a local npm install or symlink from a local checkout
+ln -s /path/to/node_modules/@vikrant82/opencode-dcp/skills/dcp-pruning \
       ~/.config/opencode/profiles/work/skills/dcp-pruning
 ```
 
-### 4. Configure `dcp.jsonc` (Layered)
+### 3. Configure `dcp.jsonc` (Layered)
 DCP merges up to three configuration layers in order (later layers override earlier ones):
 1. `~/.config/opencode/dcp.jsonc` — global defaults (template: [`config/dcp.base.jsonc`](config/dcp.base.jsonc))
 2. `$OPENCODE_CONFIG_DIR/dcp.jsonc` — active profile overrides (template: [`config/dcp.work.jsonc`](config/dcp.work.jsonc))
@@ -167,6 +165,12 @@ dcp_compress({
 dcp_prune({
   "args": "--rows 6 --tools shell,grep --reasoning ; --rows 6 --tools write,edit,patch --tool-arguments --skip-tool-outputs"
 })
+
+# Cache-safe lossless recall from compressed (bN) blocks or pruned tool calls (read-only; primary & subagents)
+dcp_recall({})                                            # Overview of active bN blocks and standalone pruned refs
+dcp_recall({ "query": "AssertionError" })                 # 1-hop search across all pruned/compressed items
+dcp_recall({ "ref": "b1", "query": "/foo|bar/" })         # Scoped regex search inside b1 (ranked conversation first)
+dcp_recall({ "ref": "call_...", "lines": "tail:40" })     # Read an exact or tail line slice without cache bust
 ```
 
 ### Human Slash Commands (`/dcp`)
