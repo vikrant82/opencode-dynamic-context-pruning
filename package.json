@@ -1,7 +1,11 @@
 {
   "name": "@vikrant82/opencode-dcp",
-  "version": "4.1.0",
+  "version": "4.1.1",
   "description": "Dynamic Context Pruning & Compression plugin for OpenCode v2 (server + TUI toast + experimental GUI plugin)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vikrant82/opencode-dynamic-context-pruning"
+  },
   "type": "module",
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",
