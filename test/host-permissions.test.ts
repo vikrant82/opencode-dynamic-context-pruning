@@ -5,9 +5,15 @@ import {
     isSkillDisabledByPermissions,
     isToolDisabledByPermissions,
     resolveDelegatedCompressHostPermission,
+    resolveExplicitRecallPermission,
     resolvePruneHostPermission,
     type PermissionRule,
 } from "../lib/host-permissions"
+import {
+    BREADCRUMB_INPUT_TOOLS,
+    SELF_PROTECTED_DCP_TOOLS,
+    WORKING_SET_OUTPUT_TOOLS,
+} from "../lib/protected-patterns"
 
 test("wildcard deny disables tool", () => {
     assert.equal(isToolDisabledByPermissions("dcp_compress", { global: { "*": "deny" }, agents: {} }), true)
@@ -196,4 +202,78 @@ test("v2 session permission rules ({ action, resource, effect }) do not throw an
         resolvePruneHostPermission(snapshot, "runner", "batch:123", denyV2SessionRules),
         "deny",
     )
+})
+
+test("dcp_recall stays enabled for subagents with dcp_prune allow and dcp_compress/dcp_opportunity deny", () => {
+    const subagentSnapshot = {
+        global: {},
+        agents: {
+            runner: {
+                dcp_compress: "deny",
+                dcp_opportunity: "deny",
+                dcp_prune: "allow",
+            },
+        },
+    } as const
+
+    assert.equal(isToolDisabledByPermissions("dcp_recall", subagentSnapshot, "runner"), false)
+    assert.equal(isToolDisabledByPermissions("dcp_opportunity", subagentSnapshot, "runner"), true)
+})
+
+test("dcp_recall disables on dual deny or wildcard deny and honors explicit allow/deny overrides", () => {
+    const bothDenied = {
+        global: {},
+        agents: { build: { dcp_prune: "deny", dcp_compress: "deny" } },
+    } as const
+    const wildcardDenied = {
+        global: { "*": "deny" },
+        agents: {},
+    } as const
+    const prefixDenied = {
+        global: { "dcp_*": "deny" },
+        agents: {},
+    } as const
+    const explicitDeny = {
+        global: { dcp_recall: "deny" },
+        agents: { runner: { dcp_prune: "allow" } },
+    } as const
+    const explicitAllowOverDualDeny = {
+        global: { dcp_prune: "deny", dcp_compress: "deny" },
+        agents: { runner: { dcp_recall: "allow" } },
+    } as const
+
+    assert.equal(isToolDisabledByPermissions("dcp_recall", bothDenied, "build"), true)
+    assert.equal(isToolDisabledByPermissions("dcp_recall", wildcardDenied, "build"), true)
+    assert.equal(isToolDisabledByPermissions("dcp_recall", prefixDenied, "build"), true)
+    assert.equal(isToolDisabledByPermissions("dcp_recall", explicitDeny, "runner"), true)
+    assert.equal(
+        isToolDisabledByPermissions("dcp_recall", explicitAllowOverDualDeny, "runner"),
+        false,
+    )
+})
+
+test("resolveExplicitRecallPermission follows global -> agent -> session precedence", () => {
+    const snapshot = {
+        global: { dcp_recall: "deny" as const },
+        agents: { runner: { dcp_recall: "allow" as const } },
+    }
+
+    assert.equal(resolveExplicitRecallPermission(snapshot, "other"), "deny")
+    assert.equal(resolveExplicitRecallPermission(snapshot, "runner"), "allow")
+    assert.equal(
+        resolveExplicitRecallPermission(snapshot, "runner", [
+            { permission: "dcp_recall", pattern: "*", action: "deny" },
+        ]),
+        "deny",
+    )
+    assert.equal(
+        resolveExplicitRecallPermission({ global: {}, agents: {} }, "runner"),
+        undefined,
+    )
+})
+
+test("dcp_recall is a breadcrumb input tool but neither self-protected nor working-set output", () => {
+    assert.equal(BREADCRUMB_INPUT_TOOLS.has("dcp_recall"), true)
+    assert.equal(SELF_PROTECTED_DCP_TOOLS.has("dcp_recall"), false)
+    assert.equal(WORKING_SET_OUTPUT_TOOLS.has("dcp_recall"), false)
 })

@@ -5,6 +5,7 @@ import { z } from "zod"
 import { DEFAULT_SUBAGENT_PRUNE_CONFIG, getConfig, type PluginConfig } from "../lib/config"
 import { createAgentPruneTool } from "../lib/agent-prune"
 import { createDelegatedCompressTool } from "../lib/delegated-compress"
+import { createDcpRecallTool } from "../lib/recall"
 import { createDcpOpportunityTool } from "../lib/unified-nudge"
 import {
     resolveDelegatedCompressHostPermission,
@@ -1033,6 +1034,12 @@ export async function setupDcpServer(
                 hostPermissions,
             })
             register1xTool("dcp_opportunity", opportunityDef)
+
+            const recallDef = createDcpRecallTool({
+                ...compressToolContext,
+                hostPermissions,
+            })
+            register1xTool("dcp_recall", recallDef)
         }
     })
     if (typeof toolTransformReg?.dispose === "function") {

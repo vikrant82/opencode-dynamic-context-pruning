@@ -2064,6 +2064,7 @@ const DCP_MANAGED_CONTEXT_TOOLS = new Set([
     "dcp_prune",
     "dcp_compress",
     "dcp_opportunity",
+    "dcp_recall",
     "compress",
 ])
 

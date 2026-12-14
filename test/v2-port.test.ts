@@ -6759,4 +6759,238 @@ describe("07-opencode-dcp v2 port seams", () => {
         assert.match(event.result.output, /Autonomous execution is allowed/)
         await server.cleanup()
     })
+
+    it("registers dcp_recall with codemode:false when prune or compress is enabled, omits when both disabled/denied, and keeps dcp_recall visible to subagents", async () => {
+        const addedTools: any[] = []
+        let contextHookFn: ((input: any) => Promise<void>) | undefined
+        let isSubAgentSession = false
+
+        const res = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async () => ({ dispose: async () => {} }),
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(tool: any) {
+                                addedTools.push(tool)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => addedTools,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+                session: {
+                    hook: async (hookName: string, fn: any) => {
+                        if (hookName === "context") {
+                            contextHookFn = fn
+                        }
+                        return { dispose: async () => {} }
+                    },
+                    get: async (arg: any) => ({
+                        id: typeof arg === "string" ? arg : (arg?.id ?? "ses_recall_1"),
+                        ...(isSubAgentSession ? { parentID: "ses_parent_root" } : {}),
+                        permission: [],
+                    }),
+                    context: async () => [
+                        {
+                            type: "user",
+                            id: "u1",
+                            time: { created: 1000 },
+                            text: "check logs",
+                        },
+                    ],
+                },
+            }),
+            {
+                configOverride: {
+                    prune: {
+                        enabled: true,
+                        permission: "allow",
+                        protectedSkills: [],
+                        nudge: {
+                            enabled: true,
+                            contextThreshold: 200000,
+                            minSavingsRatio: 0.2,
+                            growthTokens: 50000,
+                            olderThan: 1,
+                            tools: ["*"],
+                        },
+                    },
+                    delegatedCompress: {
+                        enabled: false,
+                        permission: "deny",
+                        llmTopics: false,
+                        showCompression: false,
+                        summaryBudget: 0,
+                        concurrency: 1,
+                        protectRecentTurns: 2,
+                        maxRangeTokens: 60000,
+                        nudge: {
+                            enabled: false,
+                            contextThreshold: 200000,
+                            staleTurns: 6,
+                            minStaleTokens: 10000,
+                            growthTokens: 30000,
+                        },
+                    },
+                },
+            },
+        )
+
+        const recallTool = addedTools.find((t) => t.name === "dcp_recall")
+        assert.ok(recallTool, "expected dcp_recall to be registered when prune is enabled")
+        assert.deepEqual(recallTool.options, { codemode: false })
+
+        // Subagent context hook hides dcp_compress & dcp_opportunity while keeping dcp_prune & dcp_recall
+        assert.ok(contextHookFn)
+        isSubAgentSession = true
+        const subagentTools: Record<string, any> = {
+            dcp_compress: { description: "compress" },
+            dcp_opportunity: { description: "opportunity" },
+            dcp_prune: { description: "prune" },
+            dcp_recall: { description: "recall" },
+            read: { description: "read" },
+        }
+        await contextHookFn({
+            sessionID: "ses_recall_sub_1",
+            agent: { name: "runner", permission: [] },
+            system: [],
+            messages: [
+                {
+                    type: "user",
+                    id: "u_sub_1",
+                    time: { created: 1000 },
+                    text: "subagent task",
+                },
+            ],
+            tools: subagentTools,
+            skills: [],
+        })
+        assert.equal("dcp_compress" in subagentTools, false)
+        assert.equal("dcp_opportunity" in subagentTools, false)
+        assert.equal("dcp_prune" in subagentTools, true)
+        assert.equal("dcp_recall" in subagentTools, true)
+
+        await res.cleanup()
+
+        // Omitted when both prune and delegatedCompress are disabled/denied
+        const disabledTools: any[] = []
+        const disabledRes = await setupDcpServer(
+            makeMockServerContext(tmpDir, {
+                tool: {
+                    list: async () => [],
+                    hook: async () => ({ dispose: async () => {} }),
+                    transform: async (cb: (editor: any) => void) => {
+                        cb({
+                            add(tool: any) {
+                                disabledTools.push(tool)
+                            },
+                            get: () => undefined,
+                            replace: () => {},
+                            remove: () => {},
+                            list: () => disabledTools,
+                        })
+                        return { dispose: async () => {} }
+                    },
+                },
+            }),
+            {
+                configOverride: {
+                    prune: {
+                        enabled: false,
+                        permission: "deny",
+                        protectedSkills: [],
+                        nudge: {
+                            enabled: false,
+                            contextThreshold: 200000,
+                            minSavingsRatio: 0.2,
+                            growthTokens: 50000,
+                            olderThan: 1,
+                            tools: ["*"],
+                        },
+                    },
+                    delegatedCompress: {
+                        enabled: false,
+                        permission: "deny",
+                        llmTopics: false,
+                        showCompression: false,
+                        summaryBudget: 0,
+                        concurrency: 1,
+                        protectRecentTurns: 2,
+                        maxRangeTokens: 60000,
+                        nudge: {
+                            enabled: false,
+                            contextThreshold: 200000,
+                            staleTurns: 6,
+                            minStaleTokens: 10000,
+                            growthTokens: 30000,
+                        },
+                    },
+                },
+            },
+        )
+        assert.equal(disabledTools.some((t) => t.name === "dcp_recall"), false)
+        await disabledRes.cleanup()
+    })
+
+    it("filterContextToolsAndSkillsInPlugin filters dcp_recall on explicit deny or dual deny while keeping it for prune-only subagents", () => {
+        const makeTools = () => ({
+            dcp_prune: { description: "Prune", input: {} },
+            dcp_compress: { description: "Compress", input: {} },
+            dcp_opportunity: { description: "Opportunity", input: {} },
+            dcp_recall: { description: "Recall", input: {} },
+            read: { description: "Read", input: {} },
+        })
+
+        // Subagent with dcp_prune allow + dcp_compress/dcp_opportunity deny keeps dcp_recall
+        const subagentContext = { agent: "runner", tools: makeTools() }
+        filterContextToolsAndSkillsInPlugin(subagentContext, {
+            global: {},
+            agents: {
+                runner: {
+                    dcp_prune: "allow" as const,
+                    dcp_compress: "deny" as const,
+                    dcp_opportunity: "deny" as const,
+                },
+            },
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        })
+        assert.equal("dcp_recall" in subagentContext.tools, true)
+        assert.equal("dcp_prune" in subagentContext.tools, true)
+        assert.equal("dcp_compress" in subagentContext.tools, false)
+        assert.equal("dcp_opportunity" in subagentContext.tools, false)
+
+        // Explicit dcp_recall: deny removes dcp_recall even when dcp_prune is allowed
+        const explicitDenyContext = { agent: "runner", tools: makeTools() }
+        filterContextToolsAndSkillsInPlugin(explicitDenyContext, {
+            global: { dcp_recall: "deny" as const },
+            agents: { runner: { dcp_prune: "allow" as const } },
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        })
+        assert.equal("dcp_recall" in explicitDenyContext.tools, false)
+        assert.equal("dcp_prune" in explicitDenyContext.tools, true)
+
+        // Dual deny of dcp_prune + dcp_compress removes dcp_recall
+        const dualDenyContext = { agent: "build", tools: makeTools() }
+        filterContextToolsAndSkillsInPlugin(dualDenyContext, {
+            global: {},
+            agents: { build: { dcp_prune: "deny" as const, dcp_compress: "deny" as const } },
+            mcpServers: [],
+            instructions: [],
+            agentPrompts: {},
+            seenToolDefinitions: new Map(),
+        })
+        assert.equal("dcp_recall" in dualDenyContext.tools, false)
+        assert.deepEqual(Object.keys(dualDenyContext.tools), ["read"])
+    })
 })

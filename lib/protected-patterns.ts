@@ -175,6 +175,7 @@ export const BREADCRUMB_INPUT_TOOLS = new Set([
     "serena_read_memory",
     "skill",
     "todoread",
+    "dcp_recall",
 ])
 export const WORKING_SET_OUTPUT_TOOLS = new Set([
     "read",

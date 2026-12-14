@@ -137,6 +137,20 @@ export const isToolDisabledByPermissions = (
             isToolDisabledByPermissions("dcp_compress", snapshot, agentName)
         )
     }
+    if (toolId === "dcp_recall") {
+        const explicitRecallRule = findLastMatchingRule(
+            getPermissionRules([
+                snapshot.global,
+                agentName ? snapshot.agents[agentName] : undefined,
+            ]),
+            (rule) => rule.permission === "dcp_recall" && rule.pattern === "*",
+        )
+        if (explicitRecallRule) return explicitRecallRule.action === "deny"
+        return (
+            isToolDisabledByPermissions("dcp_prune", snapshot, agentName) &&
+            isToolDisabledByPermissions("dcp_compress", snapshot, agentName)
+        )
+    }
     const permissionNames = getToolPermissionNames(toolId)
     const match = findLastMatchingRule(
         getPermissionRules([
@@ -214,5 +228,21 @@ export function resolveExplicitOpportunityPermission(
             sessionRules,
         ]),
         (rule) => rule.permission === "dcp_opportunity" && wildcardMatch("*", rule.pattern),
+    )?.action
+}
+
+/** Resolve explicit dcp_recall host/session rules when configured; no permission is mutated. */
+export function resolveExplicitRecallPermission(
+    snapshot: HostPermissionSnapshot,
+    agent?: string,
+    sessionRules: PermissionRule[] = [],
+): PermissionAction | undefined {
+    return findLastMatchingRule(
+        getPermissionRules([
+            snapshot.global,
+            agent ? snapshot.agents[agent] : undefined,
+            sessionRules,
+        ]),
+        (rule) => rule.permission === "dcp_recall" && wildcardMatch("*", rule.pattern),
     )?.action
 }

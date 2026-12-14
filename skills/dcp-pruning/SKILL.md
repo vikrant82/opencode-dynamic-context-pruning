@@ -1,14 +1,16 @@
 ---
 name: dcp-pruning
-description: Use when DCP emits a pruning or stale-topics opportunity, the human signals a new task or fresh start, high context calls for pruning old tool content or compressing finished topics, dcp_prune or dcp_compress is being considered, or the human asks about /dcp prune, /dcp topics, /dcp unprune, or /dcp decompress.
+description: Use when DCP emits a pruning or stale-topics opportunity, the human signals a new task or fresh start, high context calls for pruning old tool content or compressing finished topics, dcp_prune, dcp_compress, or dcp_recall is being considered, recalling pruned or compressed details is needed, or the human asks about /dcp prune, /dcp topics, /dcp unprune, or /dcp decompress.
 ---
 
 # DCP Pruning
 
 `dcp_opportunity`, `dcp_compress`, and loading `dcp-pruning` are primary-session
-only; subagents deny them and act directly on their 90%-budget `dcp_prune`
-opportunity reminder (`>= 20%` combined tool + reasoning savings) in one call
-without `--dry-run`, and never prune automatically on resume.
+only; `dcp_prune` and `dcp_recall` work in **both** primary sessions and
+subagents. Subagents deny `dcp_opportunity`/`dcp_compress`/`dcp-pruning`, act
+directly on their 90%-budget `dcp_prune` opportunity reminder (`>= 20%` combined
+tool + reasoning savings) in one call without `--dry-run`, and never prune
+automatically on resume.
 
 ## Choose the tool (complementary layers)
 
@@ -21,7 +23,9 @@ without `--dry-run`, and never prune automatically on resume.
   already injected an opportunity reminder — act directly from that reminder.
 
 `dcp_compress` and `dcp_prune` handle different parts of conversation history and
-work best together:
+work best together — pruning verbose logs or compressing concluded phases is safe
+because exact historical details remain losslessly recallable via `dcp_recall`
+without invalidating the prompt cache:
 
 1. **Compress finished earlier phases (`dcp_compress`)** when an investigation,
    implementation slice, or `subagent` wave is **concluded** and you only need
@@ -126,6 +130,23 @@ earlier in your context (`dcp_compress` prints a 1-line receipt naming the activ
 
 - **`--keep` (required)**: Selects what the summarizer preserves from the transcript without adding facts. Name concrete decisions/rationale, active file paths and symbols, test/benchmark numbers, open blockers, and ordering/causal constraints that later work depends on.
 - **`--drop` (recommended when noisy)**: Names exploratory dead ends, failed retries, redundant worker prompts, or verbose command logs to omit completely; disables summary minimum-length padding so predominantly noisy slices stay compact.
+
+## Recalling pruned or compressed details (`dcp_recall`)
+
+`dcp_recall` reads untouched raw session history and returns a bounded (`<= 12,000` chars) excerpt at the **tail** of your conversation — strictly read-only, with **zero prompt-cache prefix invalidation**.
+
+- **Prefer `dcp_recall` over `/dcp unprune` or `/dcp decompress`**: `/dcp unprune` and `/dcp decompress` rewrite earlier messages in place and invalidate the cached prefix; `dcp_recall` leaves history untouched and works in both primary sessions and subagents without approval prompts.
+- **When to reach for `dcp_recall`**: Use it for **provenance and exact wording** that summaries drop (*"who raised/claimed X?"*, *"why did we decide or reject Y?"*, *"what did the user, peer, or reviewer actually say?"*), and for **historical ephemeral outputs** (earlier test/command logs, tracebacks, pruned patch diffs, pre-edit snapshots) that disk or `git` cannot reproduce.
+- **When *not* to recall**: Skip `dcp_recall` when a `bN` summary, `### Artifact Trail`, or `### Pinned Human Constraints` already answers the question **verifiably without guessing**, or when you only need current workspace state (`read` / `git` is better for live files).
+
+| Call | Effect |
+| --- | --- |
+| `dcp_recall({})` | Overview index of active `bN` blocks and standalone pruned tool/peer refs |
+| `dcp_recall({ "query": "AssertionError" })` | 1-hop search across all active compressed `bN` blocks and pruned items (`query` accepts substring or `/regex/` e.g. `/foo\|bar/`, ranked conversation → work → reference docs) |
+| `dcp_recall({ "ref": "b1", "query": "pytest" })` | Scoped search inside `b1` (omit `query` for block TOC, or pass `lines: "1-80"` for transcript slice) |
+| `dcp_recall({ "ref": "call_...", "lines": "tail:40" })` | Read a line slice of a pruned/compressed tool call (`"1-80"`, `"80-"`, `"42"`, or `"tail:40"`; accepts `[mNNNN]` message refs too) |
+
+- **Prunable by design**: `dcp_recall` outputs are intentionally prunable by later `dcp_prune` sweeps so recalled excerpts never accumulate permanently, while `{ ref, query, lines }` input breadcrumbs stay preserved under `--tool-arguments`.
 
 ## Permission mode and consequences
 
